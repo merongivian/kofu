@@ -1,0 +1,1176 @@
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use jp_tv_core::addons::{
+    self, AddonStore, CatalogEntry, InstalledAddon, MetaDetail, MetaPreview, StreamResult,
+};
+use base64::engine::general_purpose::STANDARD as b64_engine;
+use base64::Engine as B64Engine;
+use jp_tv_core::dictionary::{self, CatalogEntry as DictionaryCatalogEntry};
+use jp_tv_core::identity::{self as media_identity, MediaIdentity};
+use jp_tv_core::subtitle_sources::{self, SubtitleCandidate};
+use jp_tv_core::{
+    mining, mpv, subtitles, Cue, DictionaryInfo, DictionaryStore, Engine, LookupResult, FileView, HlsServer, LineSelection, MineOutcome,
+    MinedCard, MiningStore, SessionView, TorrentView,
+};
+use serde::Serialize;
+use tauri::{AppHandle, Emitter, Manager};
+use tokio::sync::{Mutex, OnceCell, RwLock};
+
+struct AppState {
+    engine: OnceCell<Arc<Engine>>,
+    data_dir: PathBuf,
+    addons: RwLock<AddonStore>,
+    mining: Mutex<MiningStore>,
+    /// The mpv session currently driven by the app, if any.
+    player: Mutex<Option<Player>>,
+    /// In-app playback (HLS transcode server), started on first use.
+    hls: OnceCell<Arc<HlsServer>>,
+    dictionaries: Arc<DictionaryStore>,
+    settings: RwLock<AppSettings>,
+    /// What each player session is playing, for subtitle search.
+    sessions_identity: Mutex<std::collections::HashMap<String, PlayingIdentity>>,
+    /// Identities of library files ("<info_hash>:<file_id>"), so a file first
+    /// played from the catalog keeps its exact IDs when replayed.
+    library_identities: Mutex<std::collections::HashMap<String, MediaIdentity>>,
+}
+
+#[derive(Clone)]
+struct PlayingIdentity {
+    identity: MediaIdentity,
+    library_key: Option<String>,
+}
+
+/// Catalog context sent by the frontend when playing from Discover.
+#[derive(serde::Deserialize)]
+struct IdentityHint {
+    meta_type: String,
+    meta_id: String,
+    video_id: Option<String>,
+    title: String,
+}
+
+/// User settings persisted to `<app_data>/settings.json`.
+#[derive(Clone, Default, Serialize, serde::Deserialize)]
+struct AppSettings {
+    /// Personal key from jimaku.cc/account, for downloading Japanese subtitles.
+    #[serde(default)]
+    jimaku_api_key: Option<String>,
+}
+
+impl AppSettings {
+    fn load(path: &std::path::Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+}
+
+#[derive(Clone)]
+struct Player {
+    /// Unique per launch; see `mpv::new_socket_path`.
+    socket: PathBuf,
+    title: String,
+}
+
+impl AppState {
+    fn addons_path(&self) -> PathBuf {
+        self.data_dir.join("addons.json")
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.data_dir.join("settings.json")
+    }
+
+    async fn jimaku_key(&self) -> Option<String> {
+        self.settings
+            .read()
+            .await
+            .jimaku_api_key
+            .clone()
+            .filter(|key| !key.trim().is_empty())
+    }
+
+    fn identities_path(&self) -> PathBuf {
+        self.data_dir.join("identities.json")
+    }
+
+    async fn remember_identity(&self, key: &str, identity: &MediaIdentity) {
+        let mut store = self.library_identities.lock().await;
+        store.insert(key.to_string(), identity.clone());
+        if let Ok(bytes) = serde_json::to_vec_pretty(&*store) {
+            let _ = std::fs::write(self.identities_path(), bytes);
+        }
+    }
+
+    fn mining_dir(&self) -> PathBuf {
+        self.data_dir.join("mining")
+    }
+
+    fn cards_path(&self) -> PathBuf {
+        self.mining_dir().join("cards.json")
+    }
+
+    fn media_dir(&self) -> PathBuf {
+        self.mining_dir().join("media")
+    }
+}
+
+async fn hls(state: &AppState) -> Result<Arc<HlsServer>, String> {
+    state
+        .hls
+        .get_or_try_init(|| async { HlsServer::start(state.data_dir.join("hls")).await })
+        .await
+        .map(|server| server.clone())
+        .map_err(|err| format!("{err:#}"))
+}
+
+async fn engine(state: &AppState) -> Result<Arc<Engine>, String> {
+    state
+        .engine
+        .get_or_try_init(|| async { Engine::start(state.data_dir.join("downloads")).await })
+        .await
+        .map(|engine| engine.clone())
+        .map_err(|err| format!("{err:#}"))
+}
+
+#[derive(Serialize)]
+struct EngineInfo {
+    port: u16,
+    mpv_available: bool,
+    download_dir: String,
+}
+
+#[tauri::command]
+async fn engine_info(state: tauri::State<'_, AppState>) -> Result<EngineInfo, String> {
+    let engine = engine(&state).await?;
+    Ok(EngineInfo {
+        port: engine.port(),
+        mpv_available: mpv::mpv_available(),
+        download_dir: state.data_dir.join("downloads").display().to_string(),
+    })
+}
+
+#[tauri::command]
+async fn add_torrent(state: tauri::State<'_, AppState>, uri: String) -> Result<TorrentView, String> {
+    let engine = engine(&state).await?;
+    engine.add(&uri).await.map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn list_torrents(state: tauri::State<'_, AppState>) -> Result<Vec<TorrentView>, String> {
+    let engine = engine(&state).await?;
+    Ok(engine.list().await)
+}
+
+#[tauri::command]
+async fn play_file(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    torrent_id: usize,
+    file_id: usize,
+    title: String,
+) -> Result<u32, String> {
+    let engine = engine(&state).await?;
+    let url = engine
+        .stream_url(torrent_id, file_id)
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+
+    launch_mpv(&app, &state, &url, &title).await
+}
+
+/// Replace any running mpv with a new one on `url`, and start listening for
+/// the mine key in its window.
+async fn launch_mpv(app: &AppHandle, state: &AppState, url: &str, title: &str) -> Result<u32, String> {
+    let mut player = state.player.lock().await;
+    if let Some(previous) = player.take() {
+        mpv::quit_if_running(&previous.socket).await;
+        let _ = std::fs::remove_file(&previous.socket);
+    }
+
+    let socket = mpv::new_socket_path();
+    let pid = mpv::play_url(url, title, &socket).map_err(|err| format!("{err:#}"))?;
+
+    *player = Some(Player {
+        socket: socket.clone(),
+        title: title.to_string(),
+    });
+    spawn_mine_listener(app.clone(), socket);
+    Ok(pid)
+}
+
+/// Waits for mpv's socket, binds the mine key, then mines whenever it is
+/// pressed. Ends on its own when that mpv exits.
+fn spawn_mine_listener(app: AppHandle, socket: PathBuf) {
+    tauri::async_runtime::spawn(async move {
+        let mut ipc = None;
+        for _ in 0..120 {
+            if let Ok(connected) = mpv::MpvIpc::connect(&socket).await {
+                ipc = Some(connected);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+        }
+        let Some(mut ipc) = ipc else { return };
+
+        if let Err(err) = ipc.bind_mine_key().await {
+            let _ = app.emit("mining-error", format!("could not bind mine key: {err:#}"));
+            return;
+        }
+        let key = mpv::MINE_KEY.to_uppercase();
+        let _ = ipc
+            .show_text(&format!("Kotoba: press {key} to mine the current line"), 3000)
+            .await;
+
+        while let Ok(Some(event)) = ipc.next_event().await {
+            let is_mine = event.get("event").and_then(|e| e.as_str()) == Some("client-message")
+                && event
+                    .get("args")
+                    .and_then(|args| args.get(0))
+                    .and_then(|arg| arg.as_str())
+                    == Some(mpv::MINE_MESSAGE);
+            if !is_mine {
+                continue;
+            }
+
+            let _ = ipc.show_text("Mining…", 10_000).await;
+            match mine_and_store(&app).await {
+                Ok(outcome) => {
+                    let suffix = if outcome.warnings.is_empty() {
+                        String::new()
+                    } else {
+                        format!("\n({})", outcome.warnings.join("; "))
+                    };
+                    let _ = ipc
+                        .show_text(&format!("Mined: {}{suffix}", outcome.card.text), 3000)
+                        .await;
+                    let _ = app.emit("mined-card", &outcome);
+                }
+                Err(err) => {
+                    let _ = ipc.show_text(&format!("Mining failed: {err}"), 4000).await;
+                    let _ = app.emit("mining-error", err);
+                }
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------- add-ons ---
+
+#[tauri::command]
+async fn list_addons(state: tauri::State<'_, AppState>) -> Result<Vec<InstalledAddon>, String> {
+    Ok(state.addons.read().await.addons.clone())
+}
+
+#[tauri::command]
+async fn install_addon(
+    state: tauri::State<'_, AppState>,
+    url: String,
+) -> Result<InstalledAddon, String> {
+    let addon = addons::install(&url)
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+
+    let mut store = state.addons.write().await;
+    store.insert(addon.clone());
+    store
+        .save(&state.addons_path())
+        .map_err(|err| format!("{err:#}"))?;
+
+    Ok(addon)
+}
+
+#[tauri::command]
+async fn remove_addon(state: tauri::State<'_, AppState>, base_url: String) -> Result<(), String> {
+    let mut store = state.addons.write().await;
+    store.remove(&base_url);
+    store
+        .save(&state.addons_path())
+        .map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn addon_catalogs(state: tauri::State<'_, AppState>) -> Result<Vec<CatalogEntry>, String> {
+    Ok(state.addons.read().await.catalogs())
+}
+
+#[tauri::command]
+async fn addon_catalog(
+    state: tauri::State<'_, AppState>,
+    base_url: String,
+    ty: String,
+    id: String,
+    search: Option<String>,
+) -> Result<Vec<MetaPreview>, String> {
+    let addon = {
+        let store = state.addons.read().await;
+        store.get(&base_url).cloned()
+    }
+    .map_err(|err| format!("{err:#}"))?;
+
+    addons::fetch_catalog(&addon.base_url, &ty, &id, search.as_deref())
+        .await
+        .map_err(|err| format!("{err:#}"))
+}
+
+/// Episode list for a series. Torrent add-ons answer per-episode ids only, so
+/// the sheet needs this before it can ask for streams.
+#[tauri::command]
+async fn addon_meta(
+    state: tauri::State<'_, AppState>,
+    ty: String,
+    id: String,
+) -> Result<MetaDetail, String> {
+    let installed = state.addons.read().await.addons.clone();
+    let mut tasks = tokio::task::JoinSet::new();
+
+    for addon in installed {
+        let ty = ty.clone();
+        let id = id.clone();
+        tasks.spawn(async move { addons::fetch_meta(&addon, &ty, &id).await });
+    }
+
+    // Add-ons disagree about episode numbering, so take the richest answer
+    // instead of trusting install order.
+    let mut best = MetaDetail::default();
+    while let Some(joined) = tasks.join_next().await {
+        let Ok(Ok(meta)) = joined else { continue };
+        if meta.videos.len() > best.videos.len() {
+            best = meta;
+        }
+    }
+
+    Ok(best)
+}
+
+#[derive(Serialize)]
+struct StreamResults {
+    streams: Vec<StreamResult>,
+    /// Per-add-on failures, so one dead add-on does not blank the whole list.
+    errors: Vec<String>,
+}
+
+#[tauri::command]
+async fn addon_streams(
+    state: tauri::State<'_, AppState>,
+    ty: String,
+    id: String,
+) -> Result<StreamResults, String> {
+    let installed = state.addons.read().await.addons.clone();
+    let mut tasks = tokio::task::JoinSet::new();
+
+    for addon in installed {
+        let ty = ty.clone();
+        let id = id.clone();
+        tasks.spawn(async move {
+            let result = addons::fetch_streams(&addon, &ty, &id).await;
+            (addon.manifest.name, result)
+        });
+    }
+
+    let mut streams = Vec::new();
+    let mut errors = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        let Ok((name, result)) = joined else { continue };
+        match result {
+            Ok(mut found) => streams.append(&mut found),
+            Err(err) => errors.push(format!("{name}: {err:#}")),
+        }
+    }
+
+    // Torrents first: they are the ones we can mine, and they stream through
+    // the local engine rather than an expiring third-party URL.
+    streams.sort_by_key(|stream| stream.kind != jp_tv_core::StreamKind::Torrent);
+
+    Ok(StreamResults { streams, errors })
+}
+
+#[derive(Serialize)]
+struct PlayResult {
+    torrent_id: Option<usize>,
+    file_id: Option<usize>,
+    title: String,
+}
+
+/// A playable source: a direct URL as-is, or a torrent added to the engine
+/// and exposed through its local HTTP stream.
+async fn resolve_source(
+    state: &AppState,
+    magnet: Option<String>,
+    file_idx: Option<usize>,
+    url: Option<String>,
+) -> Result<(String, PlayResult), String> {
+    if let Some(uri) = url.filter(|u| !u.trim().is_empty()) {
+        return Ok((
+            uri.trim().to_string(),
+            PlayResult { torrent_id: None, file_id: None, title: String::new() },
+        ));
+    }
+
+    let Some(magnet) = magnet.filter(|m| !m.trim().is_empty()) else {
+        return Err("this source has neither a torrent nor a playable URL".to_string());
+    };
+
+    let engine = engine(state).await?;
+    let torrent = engine
+        .add(&magnet)
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+
+    let file = pick_file(&torrent, file_idx)
+        .ok_or_else(|| format!("{} has no playable video file", torrent.name))?;
+
+    let stream_url = engine
+        .stream_url(torrent.id, file.id)
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+
+    Ok((
+        stream_url,
+        PlayResult { torrent_id: Some(torrent.id), file_id: Some(file.id), title: String::new() },
+    ))
+}
+
+/// Plays a stream in external mpv (fallback for files the in-app player
+/// can't handle).
+#[tauri::command]
+async fn play_stream(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    magnet: Option<String>,
+    file_idx: Option<usize>,
+    url: Option<String>,
+    title: String,
+) -> Result<PlayResult, String> {
+    let (source, mut result) = resolve_source(&state, magnet, file_idx, url).await?;
+    launch_mpv(&app, &state, &source, &title).await?;
+    result.title = title;
+    Ok(result)
+}
+
+// ----------------------------------------------------------- in-app player ---
+
+/// Start in-app playback of an add-on stream or a library file. Only one
+/// session runs at a time, so this stops any previous one.
+#[tauri::command]
+async fn open_player(
+    state: tauri::State<'_, AppState>,
+    magnet: Option<String>,
+    file_idx: Option<usize>,
+    url: Option<String>,
+    torrent_id: Option<usize>,
+    file_id: Option<usize>,
+    title: String,
+    hint: Option<IdentityHint>,
+) -> Result<SessionView, String> {
+    let (source, torrent) = match (torrent_id, file_id) {
+        (Some(torrent_id), Some(file_id)) => (
+            engine(&state)
+                .await?
+                .stream_url(torrent_id, file_id)
+                .await
+                .map_err(|err| format!("{err:#}"))?,
+            Some((torrent_id, file_id)),
+        ),
+        _ => {
+            let (source, played) = resolve_source(&state, magnet, file_idx, url).await?;
+            (source, played.torrent_id.zip(played.file_id))
+        }
+    };
+
+    // Library key: the torrent's info hash + file, stable across restarts.
+    let library_key = match torrent {
+        Some((torrent_id, file_id)) => engine(&state)
+            .await?
+            .list()
+            .await
+            .into_iter()
+            .find(|t| t.id == torrent_id)
+            .map(|t| format!("{}:{file_id}", t.info_hash)),
+        None => None,
+    };
+
+    // Catalog IDs when played from Discover; else what we learned about this
+    // file before; else its release name.
+    let identity = match hint {
+        Some(hint) => MediaIdentity::from_stremio(&hint.meta_type, &hint.meta_id, hint.video_id.as_deref(), &hint.title),
+        None => match &library_key {
+            Some(key) => state.library_identities.lock().await.get(key).cloned(),
+            None => None,
+        }
+        .unwrap_or_else(|| MediaIdentity::from_filename(&title)),
+    };
+    if let (Some(key), "catalog") = (&library_key, identity.source.as_str()) {
+        state.remember_identity(key, &identity).await;
+    }
+
+    let server = hls(&state).await?;
+    server.close_all().await;
+    let session = server
+        .open(source, title)
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+    state
+        .sessions_identity
+        .lock()
+        .await
+        .insert(session.id.clone(), PlayingIdentity { identity, library_key });
+    Ok(session.view().await)
+}
+
+// -------------------------------------------------------------- subtitles ---
+
+#[tauri::command]
+async fn get_settings(state: tauri::State<'_, AppState>) -> Result<AppSettings, String> {
+    Ok(state.settings.read().await.clone())
+}
+
+#[tauri::command]
+async fn save_settings(state: tauri::State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+    let bytes = serde_json::to_vec_pretty(&settings).map_err(|err| err.to_string())?;
+    std::fs::write(state.settings_path(), bytes).map_err(|err| err.to_string())?;
+    *state.settings.write().await = settings;
+    Ok(())
+}
+
+#[derive(Serialize)]
+struct IdentityView {
+    identity: MediaIdentity,
+    label: String,
+}
+
+fn identity_view(identity: MediaIdentity) -> IdentityView {
+    IdentityView { label: identity.label(), identity }
+}
+
+#[tauri::command]
+async fn subtitle_context(state: tauri::State<'_, AppState>, id: String) -> Result<IdentityView, String> {
+    let identity = state
+        .sessions_identity
+        .lock()
+        .await
+        .get(&id)
+        .map(|p| p.identity.clone())
+        .unwrap_or_default();
+    Ok(identity_view(identity))
+}
+
+/// A correction typed into the 字幕 panel.
+#[derive(serde::Deserialize)]
+struct IdentityOverride {
+    title: String,
+    episode: Option<u32>,
+}
+
+#[derive(Serialize)]
+struct SubtitleSearchResult {
+    identity: MediaIdentity,
+    label: String,
+    candidates: Vec<SubtitleCandidate>,
+}
+
+/// Resolve the session's identity to database IDs (once), then search the
+/// free Kitsunekko mirror and, with a key, Jimaku. An override with a
+/// different title re-identifies the show from that title.
+#[tauri::command]
+async fn subtitle_search(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    over: Option<IdentityOverride>,
+) -> Result<SubtitleSearchResult, String> {
+    let Some(mut playing) = state.sessions_identity.lock().await.get(&id).cloned() else {
+        return Err("player session has ended".to_string());
+    };
+
+    if let Some(over) = over {
+        let title = over.title.trim();
+        if !title.is_empty() && !title.eq_ignore_ascii_case(playing.identity.title.trim()) {
+            playing.identity = MediaIdentity {
+                title: title.to_string(),
+                episode: over.episode,
+                source: "manual".into(),
+                ..Default::default()
+            };
+        } else {
+            playing.identity.episode = over.episode;
+        }
+    }
+    playing.identity = media_identity::resolve(playing.identity).await;
+    if let (Some(library_key), false) = (&playing.library_key, playing.identity.source == "filename") {
+        state.remember_identity(library_key, &playing.identity).await;
+    }
+    state.sessions_identity.lock().await.insert(id.clone(), playing.clone());
+
+    // Both sources in parallel; Jimaku (when keyed) is the more complete one.
+    let cache = state.data_dir.join("subtitle-mirror-index.json");
+    let key = state.jimaku_key().await;
+    let identity = &playing.identity;
+    let (jimaku, mirror) = tokio::join!(
+        async {
+            match &key {
+                Some(key) => subtitle_sources::search_jimaku(key, identity).await.map(Some),
+                None => Ok(None),
+            }
+        },
+        jp_tv_core::subtitle_mirror::search(identity, &cache),
+    );
+    let mut candidates = Vec::new();
+    let mut errors = Vec::new();
+    match jimaku {
+        Ok(found) => candidates.extend(found.unwrap_or_default()),
+        Err(err) => errors.push(format!("Jimaku: {err:#}")),
+    }
+    match mirror {
+        Ok(found) => {
+            // Same file offered by both: keep the first.
+            for candidate in found {
+                if !candidates.iter().any(|c| c.file_name == candidate.file_name) {
+                    candidates.push(candidate);
+                }
+            }
+        }
+        Err(err) => errors.push(format!("Kitsunekko mirror: {err:#}")),
+    }
+    if candidates.is_empty() && !errors.is_empty() {
+        return Err(errors.join(" · "));
+    }
+    Ok(SubtitleSearchResult {
+        label: playing.identity.label(),
+        identity: playing.identity,
+        candidates,
+    })
+}
+
+#[derive(Serialize)]
+struct LoadedSubtitles {
+    file_name: String,
+    lines: usize,
+}
+
+#[tauri::command]
+async fn subtitle_load(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    url: String,
+    file_name: String,
+) -> Result<LoadedSubtitles, String> {
+    let key = state.jimaku_key().await;
+    let episode = state.sessions_identity.lock().await.get(&id).and_then(|p| p.identity.episode);
+    let (file_name, cues) = subtitle_sources::load_candidate(key.as_deref(), &url, &file_name, episode)
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+    let lines = cues.len();
+    session(&state, &id).await?.set_external_subtitles(cues).await;
+    Ok(LoadedSubtitles { file_name, lines })
+}
+
+async fn session(state: &AppState, id: &str) -> Result<Arc<jp_tv_core::HlsSession>, String> {
+    hls(state)
+        .await?
+        .get(id)
+        .await
+        .ok_or_else(|| "player session has ended".to_string())
+}
+
+#[tauri::command]
+async fn player_cues(state: tauri::State<'_, AppState>, id: String) -> Result<Vec<Cue>, String> {
+    Ok(session(&state, &id).await?.cues().await)
+}
+
+#[tauri::command]
+async fn player_set_tracks(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    audio: Option<usize>,
+    subtitle: Option<usize>,
+) -> Result<SessionView, String> {
+    let session = session(&state, &id).await?;
+    session.set_tracks(audio, subtitle).await;
+    Ok(session.view().await)
+}
+
+/// Load a subtitle file (dropped onto the player) in place of embedded tracks.
+#[tauri::command]
+async fn player_load_subtitles(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    path: String,
+) -> Result<usize, String> {
+    let bytes = tokio::fs::read(&path)
+        .await
+        .map_err(|err| format!("reading {path}: {err}"))?;
+    let cues = subtitles::parse(&subtitle_sources::decode_text(&bytes));
+    if cues.is_empty() {
+        return Err("no subtitle lines found — is this an .ass/.srt/.vtt file?".to_string());
+    }
+    let count = cues.len();
+    session(&state, &id).await?.set_external_subtitles(cues).await;
+    Ok(count)
+}
+
+#[tauri::command]
+async fn player_mine(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    id: String,
+    mut line: LineSelection,
+) -> Result<MineOutcome, String> {
+    let session = session(&state, &id).await?;
+
+    // Word cards keep the whole lookup: every dictionary's definitions,
+    // frequencies, pitch, and every kanji in the word.
+    if let Some(target) = line.target.as_mut() {
+        if let Some(entry) = target.entry.take() {
+            let store = state.dictionaries.clone();
+            let word = target.word.clone();
+            let kanji = tauri::async_runtime::spawn_blocking(move || store.kanji(&word))
+                .await
+                .map_err(blocking_err)?
+                .unwrap_or_default();
+            let details = jp_tv_core::WordDetails::new(entry, kanji);
+            if let Some(first) = details.definitions.first() {
+                target.definition = first.text.clone();
+                target.dictionary = first.dictionary.clone();
+            }
+            target.details = Some(details);
+        }
+    }
+    let video = session
+        .info
+        .video
+        .as_ref()
+        .map(|track| track.index)
+        .ok_or("no video track")?;
+    let outcome = mining::mine_line(
+        &session.source,
+        video,
+        session.current_audio().await,
+        line,
+        &state.media_dir(),
+        Some(session.title.clone()),
+    )
+    .await
+    .map_err(|err| format!("{err:#}"))?;
+
+    let mut store = state.mining.lock().await;
+    store.cards.push(outcome.card.clone());
+    store
+        .save(&state.cards_path())
+        .map_err(|err| format!("saving card: {err:#}"))?;
+    let _ = app.emit("mined-card", &outcome);
+    Ok(outcome)
+}
+
+/// Find the offset (and fps scale) that lines the current subtitles up with
+/// speech in the audio around `around` seconds.
+#[tauri::command]
+async fn subtitle_autosync(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    id: String,
+    around: f64,
+) -> Result<jp_tv_core::subsync::SyncResult, String> {
+    let session = session(&state, &id).await?;
+    let cues = session.cues().await;
+    // The audio read is the slow part (torrent pieces downloading): report it.
+    let progress = |fraction: f32| {
+        let _ = app.emit("subsync-progress", serde_json::json!({ "id": id, "progress": fraction }));
+    };
+    jp_tv_core::subsync::auto_sync(
+        &session.source,
+        session.current_audio().await,
+        &cues,
+        around,
+        session.info.duration,
+        progress,
+    )
+    .await
+    .map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn close_player(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
+    state.sessions_identity.lock().await.remove(&id);
+    hls(&state).await?.close(&id).await;
+    Ok(())
+}
+
+// ---------------------------------------------------------------- mining ---
+
+async fn mine_and_store(app: &AppHandle) -> Result<MineOutcome, String> {
+    let state = app.state::<AppState>();
+    let Some(player) = state.player.lock().await.clone() else {
+        return Err("nothing is playing — start an episode first".to_string());
+    };
+
+    let outcome = mining::mine(&player.socket, &state.media_dir(), Some(player.title))
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+
+    let mut store = state.mining.lock().await;
+    store.cards.push(outcome.card.clone());
+    store
+        .save(&state.cards_path())
+        .map_err(|err| format!("saving card: {err:#}"))?;
+    Ok(outcome)
+}
+
+/// Same as pressing the mine key in mpv, for the button on the Mining page.
+#[tauri::command]
+async fn mine_current_subtitle(app: AppHandle) -> Result<MineOutcome, String> {
+    mine_and_store(&app).await
+}
+
+#[tauri::command]
+async fn mining_status(state: tauri::State<'_, AppState>) -> Result<MiningStatus, String> {
+    let player = state.player.lock().await.clone();
+    let playing = match &player {
+        Some(player) => mpv::MpvIpc::connect(&player.socket).await.is_ok(),
+        None => false,
+    };
+    Ok(MiningStatus {
+        playing,
+        title: player.filter(|_| playing).map(|p| p.title),
+        mine_key: mpv::MINE_KEY.to_uppercase(),
+    })
+}
+
+#[derive(Serialize)]
+struct MiningStatus {
+    playing: bool,
+    title: Option<String>,
+    mine_key: String,
+}
+
+/// Newest first.
+#[tauri::command]
+async fn list_mined_cards(state: tauri::State<'_, AppState>) -> Result<Vec<MinedCard>, String> {
+    let store = state.mining.lock().await;
+    Ok(store.cards.iter().rev().cloned().collect())
+}
+
+#[tauri::command]
+async fn update_mined_card(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    text: String,
+    note: String,
+) -> Result<MinedCard, String> {
+    let mut store = state.mining.lock().await;
+    let card = store.get_mut(&id).ok_or("card not found")?;
+    card.text = text;
+    card.note = note;
+    let card = card.clone();
+    store
+        .save(&state.cards_path())
+        .map_err(|err| format!("{err:#}"))?;
+    Ok(card)
+}
+
+#[tauri::command]
+async fn delete_mined_card(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
+    let mut store = state.mining.lock().await;
+    if let Some(card) = store.remove(&id) {
+        for name in [card.image, card.audio].into_iter().flatten() {
+            let _ = std::fs::remove_file(state.media_dir().join(name));
+        }
+    }
+    store
+        .save(&state.cards_path())
+        .map_err(|err| format!("{err:#}"))
+}
+
+/// A card's screenshot or audio clip as a data URL, so the webview needs no
+/// filesystem access.
+#[tauri::command]
+async fn mining_media(state: tauri::State<'_, AppState>, name: String) -> Result<String, String> {
+    if !mining::is_safe_media_name(&name) {
+        return Err("invalid media name".to_string());
+    }
+    let mime = match name.rsplit('.').next() {
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("png") => "image/png",
+        Some("mp3") => "audio/mpeg",
+        _ => "application/octet-stream",
+    };
+    let bytes = tokio::fs::read(state.media_dir().join(&name))
+        .await
+        .map_err(|err| format!("reading {name}: {err}"))?;
+    Ok(format!("data:{mime};base64,{}", b64_engine.encode(bytes)))
+}
+
+/// Writes `cards.json` + media into a new folder in Downloads and returns its path.
+#[tauri::command]
+async fn export_mined_cards(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+) -> Result<String, String> {
+    let parent = app
+        .path()
+        .download_dir()
+        .unwrap_or_else(|_| state.data_dir.join("exports"));
+    let store = state.mining.lock().await;
+    if store.cards.is_empty() {
+        return Err("no cards to export yet".to_string());
+    }
+    mining::export(&store.cards, &state.media_dir(), &parent)
+        .map(|path| path.display().to_string())
+        .map_err(|err| format!("{err:#}"))
+}
+
+// ----------------------------------------------------------- dictionaries ---
+
+fn blocking_err(err: tauri::Error) -> String {
+    format!("{err:#}")
+}
+
+#[tauri::command]
+async fn dictionary_list(state: tauri::State<'_, AppState>) -> Result<Vec<DictionaryInfo>, String> {
+    state.dictionaries.list().map_err(|err| format!("{err:#}"))
+}
+
+#[derive(Serialize)]
+struct CatalogView {
+    #[serde(flatten)]
+    entry: DictionaryCatalogEntry,
+    installed: bool,
+}
+
+#[tauri::command]
+async fn dictionary_catalog(state: tauri::State<'_, AppState>) -> Result<Vec<CatalogView>, String> {
+    let installed = state.dictionaries.list().map_err(|err| format!("{err:#}"))?;
+    Ok(dictionary::catalog()
+        .iter()
+        .map(|entry| CatalogView {
+            installed: installed.iter().any(|d| d.source_url.as_deref() == Some(entry.url.as_str())),
+            entry: entry.clone(),
+        })
+        .collect())
+}
+
+#[derive(Clone, Serialize)]
+struct DictionaryProgress {
+    /// The catalog URL or file path being installed.
+    key: String,
+    stage: &'static str,
+    /// 0..1, or -1 when unknown.
+    progress: f32,
+}
+
+fn emit_progress(app: &AppHandle, key: &str, stage: &'static str, progress: f32) {
+    let _ = app.emit(
+        "dictionary-progress",
+        DictionaryProgress { key: key.to_string(), stage, progress },
+    );
+}
+
+async fn import_with_progress(
+    app: AppHandle,
+    store: Arc<DictionaryStore>,
+    zip: PathBuf,
+    key: String,
+    source_url: Option<String>,
+) -> Result<DictionaryInfo, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut last = -1.0f32;
+        store.import_zip(&zip, source_url.as_deref(), |progress| {
+            if progress - last >= 0.02 || progress >= 1.0 {
+                last = progress;
+                emit_progress(&app, &key, "importing", progress);
+            }
+        })
+    })
+    .await
+    .map_err(blocking_err)?
+    .map_err(|err| format!("{err:#}"))
+}
+
+/// Download a dictionary from the built-in catalog and import it.
+#[tauri::command]
+async fn dictionary_install(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    url: String,
+) -> Result<DictionaryInfo, String> {
+    // Only catalog URLs: the list is curated and verified.
+    if !dictionary::catalog().iter().any(|entry| entry.url == url) {
+        return Err("unknown dictionary".to_string());
+    }
+    let dir = state.data_dir.join("downloads-tmp");
+    std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+    let zip = dir.join(format!(
+        "dict-{}.zip",
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis()
+    ));
+
+    let mut last = -1.0f32;
+    let download = dictionary::download(&url, &zip, |progress| {
+        if progress < 0.0 || progress - last >= 0.02 || progress >= 1.0 {
+            last = progress;
+            emit_progress(&app, &url, "downloading", progress);
+        }
+    })
+    .await;
+    if let Err(err) = download {
+        let _ = std::fs::remove_file(&zip);
+        return Err(format!("{err:#}"));
+    }
+
+    let result = import_with_progress(
+        app.clone(),
+        state.dictionaries.clone(),
+        zip.clone(),
+        url.clone(),
+        Some(url.clone()),
+    )
+    .await;
+    let _ = std::fs::remove_file(&zip);
+    result
+}
+
+/// Import a Yomitan dictionary `.zip` the user picked.
+#[tauri::command]
+async fn dictionary_import_file(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    path: String,
+) -> Result<DictionaryInfo, String> {
+    import_with_progress(app, state.dictionaries.clone(), PathBuf::from(&path), path, None).await
+}
+
+#[tauri::command]
+async fn dictionary_set_enabled(
+    state: tauri::State<'_, AppState>,
+    id: i64,
+    enabled: bool,
+) -> Result<(), String> {
+    state.dictionaries.set_enabled(id, enabled).map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn dictionary_move(state: tauri::State<'_, AppState>, id: i64, direction: i64) -> Result<(), String> {
+    state.dictionaries.move_by(id, direction).map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn dictionary_delete(state: tauri::State<'_, AppState>, id: i64) -> Result<(), String> {
+    let store = state.dictionaries.clone();
+    tauri::async_runtime::spawn_blocking(move || store.delete(id))
+        .await
+        .map_err(blocking_err)?
+        .map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn dictionary_lookup(state: tauri::State<'_, AppState>, text: String) -> Result<LookupResult, String> {
+    let store = state.dictionaries.clone();
+    tauri::async_runtime::spawn_blocking(move || store.lookup(&text))
+        .await
+        .map_err(blocking_err)?
+        .map_err(|err| format!("{err:#}"))
+}
+
+/// The add-on's `fileIdx` indexes the torrent's file list, which matches ours,
+/// but it is worth validating before handing a data file to mpv.
+fn pick_file(torrent: &TorrentView, file_idx: Option<usize>) -> Option<FileView> {
+    if let Some(idx) = file_idx {
+        if let Some(file) = torrent.files.iter().find(|f| f.id == idx && f.is_video) {
+            return Some(file.clone());
+        }
+    }
+    torrent
+        .files
+        .iter()
+        .filter(|f| f.is_video)
+        .max_by_key(|f| f.len)
+        .cloned()
+        .or_else(|| torrent.files.iter().max_by_key(|f| f.len).cloned())
+}
+
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_opener::init())
+        .plugin(tauri_plugin_dialog::init())
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            std::fs::create_dir_all(&data_dir)?;
+            let addons = AddonStore::load(&data_dir.join("addons.json"));
+            let mining = MiningStore::load(&data_dir.join("mining").join("cards.json"));
+            let dictionaries = Arc::new(DictionaryStore::open(&data_dir.join("dictionaries.db"))?);
+            let settings = AppSettings::load(&data_dir.join("settings.json"));
+            let identities = std::fs::read(data_dir.join("identities.json"))
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default();
+            app.manage(AppState {
+                engine: OnceCell::new(),
+                data_dir,
+                addons: RwLock::new(addons),
+                mining: Mutex::new(mining),
+                player: Mutex::new(None),
+                hls: OnceCell::new(),
+                dictionaries,
+                settings: RwLock::new(settings),
+                sessions_identity: Mutex::new(Default::default()),
+                library_identities: Mutex::new(identities),
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            engine_info,
+            add_torrent,
+            list_torrents,
+            play_file,
+            list_addons,
+            install_addon,
+            remove_addon,
+            addon_catalogs,
+            addon_catalog,
+            addon_meta,
+            addon_streams,
+            play_stream,
+            open_player,
+            player_cues,
+            player_set_tracks,
+            player_load_subtitles,
+            player_mine,
+            close_player,
+            get_settings,
+            save_settings,
+            subtitle_context,
+            subtitle_search,
+            subtitle_load,
+            subtitle_autosync,
+            dictionary_list,
+            dictionary_catalog,
+            dictionary_install,
+            dictionary_import_file,
+            dictionary_set_enabled,
+            dictionary_move,
+            dictionary_delete,
+            dictionary_lookup,
+            mine_current_subtitle,
+            mining_status,
+            list_mined_cards,
+            update_mined_card,
+            delete_mined_card,
+            mining_media,
+            export_mined_cards
+        ])
+        .build(tauri::generate_context!())
+        .expect("error while building tauri application")
+        .run(|app, event| {
+            // Don't leave ffmpeg transcodes running after the window closes.
+            if let tauri::RunEvent::Exit = event {
+                if let Some(server) = app.state::<AppState>().hls.get().cloned() {
+                    tauri::async_runtime::block_on(server.close_all());
+                }
+            }
+        });
+}

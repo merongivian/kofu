@@ -1,0 +1,440 @@
+import { useCallback, useEffect, useMemo, useState } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
+import { open } from "@tauri-apps/plugin-dialog";
+import { openUrl } from "@tauri-apps/plugin-opener";
+import type { DictionaryInfo } from "./dictionary";
+
+type CatalogItem = {
+  id: string;
+  family: string;
+  variant: string;
+  category: string;
+  description: string;
+  size_mb: number;
+  url: string;
+  recommended: boolean;
+  installed: boolean;
+};
+
+type Progress = { key: string; stage: "downloading" | "importing"; progress: number };
+
+type Props = {
+  onError: (message: string | null) => void;
+  onNotice: (message: string | null) => void;
+};
+
+const CATEGORY_ORDER = [
+  "Definitions",
+  "Monolingual (日本語)",
+  "Names",
+  "Kanji",
+  "Frequency",
+  "Kanji frequency",
+  "Pitch accent",
+];
+
+function formatSize(mb: number): string {
+  return mb >= 1 ? `${mb.toFixed(mb >= 10 ? 0 : 1)} MB` : `${Math.max(1, Math.round(mb * 1000))} KB`;
+}
+
+function describe(dictionary: DictionaryInfo): string {
+  const parts = [];
+  if (dictionary.terms) parts.push(`${dictionary.terms.toLocaleString()} terms`);
+  if (dictionary.meta) parts.push(`${dictionary.meta.toLocaleString()} frequency/pitch entries`);
+  if (dictionary.kanji) parts.push(`${dictionary.kanji.toLocaleString()} kanji`);
+  return parts.join(" · ");
+}
+
+function ProgressBar({ progress }: { progress?: Progress }) {
+  if (!progress) return null;
+  const label = progress.stage === "downloading" ? "Downloading" : "Importing";
+  const value = progress.progress < 0 ? null : Math.round(progress.progress * 100);
+  return (
+    <div className="dict-progress">
+      <div className="progress">
+        <div style={{ width: `${value ?? 30}%` }} className={value === null ? "indeterminate" : ""} />
+      </div>
+      <span className="muted">
+        {label}
+        {value !== null ? ` ${value}%` : "…"}
+      </span>
+    </div>
+  );
+}
+
+export default function SettingsPage({ onError, onNotice }: Props) {
+  const [installed, setInstalled] = useState<DictionaryInfo[]>([]);
+  const [catalog, setCatalog] = useState<CatalogItem[]>([]);
+  const [showCatalog, setShowCatalog] = useState(false);
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  const [progress, setProgress] = useState<Record<string, Progress>>({});
+  const [busy, setBusy] = useState<Set<string>>(new Set());
+  const [jimakuKey, setJimakuKey] = useState("");
+  const [savedKey, setSavedKey] = useState("");
+
+  useEffect(() => {
+    invoke<{ jimaku_api_key?: string | null }>("get_settings")
+      .then((settings) => {
+        setJimakuKey(settings.jimaku_api_key ?? "");
+        setSavedKey(settings.jimaku_api_key ?? "");
+      })
+      .catch(() => {});
+  }, []);
+
+  async function saveKey() {
+    try {
+      await invoke("save_settings", { settings: { jimaku_api_key: jimakuKey.trim() || null } });
+      setSavedKey(jimakuKey.trim());
+      onNotice("Jimaku key saved");
+    } catch (err) {
+      onError(String(err));
+    }
+  }
+
+  const reload = useCallback(async () => {
+    try {
+      const [list, items] = await Promise.all([
+        invoke<DictionaryInfo[]>("dictionary_list"),
+        invoke<CatalogItem[]>("dictionary_catalog"),
+      ]);
+      setInstalled(list);
+      setCatalog(items);
+    } catch (err) {
+      onError(String(err));
+    }
+  }, [onError]);
+
+  useEffect(() => {
+    reload();
+    const stop = listen<Progress>("dictionary-progress", ({ payload }) =>
+      setProgress((current) => ({ ...current, [payload.key]: payload })),
+    );
+    return () => {
+      stop.then((unlisten) => unlisten());
+    };
+  }, [reload]);
+
+  const markBusy = (key: string, on: boolean) =>
+    setBusy((current) => {
+      const next = new Set(current);
+      if (on) next.add(key);
+      else next.delete(key);
+      return next;
+    });
+
+  const clearProgress = (key: string) =>
+    setProgress((current) => {
+      const next = { ...current };
+      delete next[key];
+      return next;
+    });
+
+  async function install(item: CatalogItem) {
+    markBusy(item.url, true);
+    onError(null);
+    try {
+      const info = await invoke<DictionaryInfo>("dictionary_install", { url: item.url });
+      onNotice(`Installed ${info.title}`);
+    } catch (err) {
+      onError(`${item.family} (${item.variant}): ${err}`);
+    } finally {
+      markBusy(item.url, false);
+      clearProgress(item.url);
+      await reload();
+    }
+  }
+
+  async function installRecommended() {
+    for (const item of catalog.filter((c) => c.recommended && !c.installed)) {
+      await install(item);
+    }
+  }
+
+  async function importFile() {
+    const picked = await open({
+      multiple: true,
+      title: "Import Yomitan dictionaries",
+      filters: [{ name: "Yomitan dictionary", extensions: ["zip"] }],
+    });
+    const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
+    for (const path of paths) {
+      markBusy(path, true);
+      try {
+        const info = await invoke<DictionaryInfo>("dictionary_import_file", { path });
+        onNotice(`Imported ${info.title}`);
+      } catch (err) {
+        onError(`${path.split(/[\\/]/).pop()}: ${err}`);
+      } finally {
+        markBusy(path, false);
+        clearProgress(path);
+        await reload();
+      }
+    }
+  }
+
+  async function run(action: Promise<unknown>) {
+    try {
+      await action;
+    } catch (err) {
+      onError(String(err));
+    }
+    await reload();
+  }
+
+  async function remove(dictionary: DictionaryInfo) {
+    if (!window.confirm(`Remove ${dictionary.title}?`)) return;
+    markBusy(String(dictionary.id), true);
+    await run(invoke("dictionary_delete", { id: dictionary.id }));
+    markBusy(String(dictionary.id), false);
+  }
+
+  /** category → family → variants, in catalog order. */
+  const grouped = useMemo(() => {
+    const categories = new Map<string, Map<string, CatalogItem[]>>();
+    for (const item of catalog) {
+      const families = categories.get(item.category) ?? new Map<string, CatalogItem[]>();
+      families.set(item.family, [...(families.get(item.family) ?? []), item]);
+      categories.set(item.category, families);
+    }
+    const order = [...CATEGORY_ORDER, ...[...categories.keys()].filter((c) => !CATEGORY_ORDER.includes(c))];
+    return order
+      .filter((c) => categories.has(c))
+      .map((c) => [c, [...categories.get(c)!.entries()]] as const);
+  }, [catalog]);
+
+  const toggleFamily = (family: string) =>
+    setExpanded((current) => {
+      const next = new Set(current);
+      if (next.has(family)) next.delete(family);
+      else next.add(family);
+      return next;
+    });
+
+  const installButton = (item: CatalogItem) =>
+    item.installed ? (
+      <span className="badge ok">Installed</span>
+    ) : (
+      <button className="play" disabled={busy.has(item.url)} onClick={() => install(item)}>
+        {busy.has(item.url) ? "Installing…" : "Install"}
+      </button>
+    );
+
+  const recommendedMissing = catalog.filter((c) => c.recommended && !c.installed);
+  const importing = [...busy].filter((key) => !key.startsWith("http") && !/^\d+$/.test(key));
+
+  return (
+    <>
+      <section className="settings-block">
+        <h2>Subtitles</h2>
+        <div className="settings-field">
+          <label htmlFor="jimaku-key">
+            <strong>Jimaku API key (optional)</strong>
+            <span className="catalog-desc">Japanese subtitles download automatically without it; a key adds Jimaku's results.</span>
+          </label>
+          <div className="install-bar">
+            <input
+              id="jimaku-key"
+              type="password"
+              value={jimakuKey}
+              onChange={(event) => setJimakuKey(event.target.value)}
+              placeholder="Paste your key"
+              spellCheck={false}
+            />
+            <button type="button" disabled={jimakuKey.trim() === savedKey} onClick={saveKey}>
+              Save
+            </button>
+          </div>
+          <button className="link" onClick={() => openUrl("https://jimaku.cc/account")}>
+            Get a free key at jimaku.cc → Account
+          </button>
+        </div>
+      </section>
+
+      <section className="hero compact">
+        <div>
+          <p className="eyebrow">Settings</p>
+          <h2>Dictionaries</h2>
+          <p className="hero-sub">
+            Hover a subtitle to look words up. Kotoba reads Yomitan-format dictionaries: pick from
+            the list, or import any Yomitan <code>.zip</code> you already have. Order sets which
+            definitions show first.
+          </p>
+        </div>
+      </section>
+
+      <div className="settings-actions">
+        <button className="play" onClick={() => setShowCatalog(true)}>
+          ＋ Add dictionary
+        </button>
+        <button className="ghost" onClick={importFile}>
+          Import .zip…
+        </button>
+        {recommendedMissing.length > 0 && (
+          <button className="ghost" onClick={installRecommended} disabled={busy.size > 0}>
+            Install recommended ({recommendedMissing.map((c) => (c.id === "jitendex" ? "Jitendex" : c.family)).join(", ")})
+          </button>
+        )}
+      </div>
+
+      {importing.map((key) => (
+        <div key={key} className="dict-row">
+          <div className="dict-row-main">
+            <strong>{key.split(/[\\/]/).pop()}</strong>
+            <ProgressBar progress={progress[key] ?? { key, stage: "importing", progress: -1 }} />
+          </div>
+        </div>
+      ))}
+
+      <section className="dict-list">
+        {installed.length === 0 && importing.length === 0 && (
+          <div className="empty" onClick={() => setShowCatalog(true)}>
+            <div className="empty-mark">辞</div>
+            <h3>No dictionaries yet</h3>
+            <p>
+              Add at least one definitions dictionary (Jitendex for English, JMdict for Spanish
+              and others). A frequency list sorts results by how common words are.
+            </p>
+          </div>
+        )}
+
+        {installed.map((dictionary, index) => (
+          <article key={dictionary.id} className={`dict-row${dictionary.enabled ? "" : " disabled"}`}>
+            <div className="dict-order">
+              <button
+                className="ghost"
+                disabled={index === 0}
+                onClick={() => run(invoke("dictionary_move", { id: dictionary.id, direction: -1 }))}
+                title="Higher priority"
+              >
+                ↑
+              </button>
+              <button
+                className="ghost"
+                disabled={index === installed.length - 1}
+                onClick={() => run(invoke("dictionary_move", { id: dictionary.id, direction: 1 }))}
+                title="Lower priority"
+              >
+                ↓
+              </button>
+            </div>
+            <div className="dict-row-main">
+              <strong>{dictionary.title}</strong>
+              {catalog.find((c) => c.url === dictionary.source_url) && (
+                <span className="catalog-desc">
+                  {catalog.find((c) => c.url === dictionary.source_url)!.description}
+                </span>
+              )}
+              <span className="muted">
+                {describe(dictionary)}
+                {dictionary.revision ? ` · ${dictionary.revision}` : ""}
+              </span>
+              {dictionary.attribution && <span className="dict-attribution">{dictionary.attribution}</span>}
+            </div>
+            <label className="switch" title={dictionary.enabled ? "Enabled" : "Disabled"}>
+              <input
+                type="checkbox"
+                checked={dictionary.enabled}
+                onChange={(event) =>
+                  run(invoke("dictionary_set_enabled", { id: dictionary.id, enabled: event.target.checked }))
+                }
+              />
+              <span />
+            </label>
+            <button
+              className="ghost danger"
+              disabled={busy.has(String(dictionary.id))}
+              onClick={() => remove(dictionary)}
+            >
+              {busy.has(String(dictionary.id)) ? "Removing…" : "Remove"}
+            </button>
+          </article>
+        ))}
+      </section>
+
+      {showCatalog && (
+        <div className="sheet-backdrop" onClick={() => setShowCatalog(false)}>
+          <div className="sheet wide catalog-sheet" onClick={(event) => event.stopPropagation()}>
+            <header className="sheet-head">
+              <div>
+                <h2>Add dictionary</h2>
+              </div>
+              <button className="ghost" onClick={() => setShowCatalog(false)}>
+                Close
+              </button>
+            </header>
+
+            {grouped.map(([category, families]) => (
+              <section key={category} className="catalog-group">
+                <h3>{category}</h3>
+                {families.map(([family, variants]) => {
+                  if (variants.length === 1) {
+                    const item = variants[0];
+                    return (
+                      <div key={family} className="catalog-item">
+                        <div className="dict-row-main">
+                          <div className="catalog-title">
+                            <strong>{family}</strong>
+                            <span className="muted">{formatSize(item.size_mb)}</span>
+                            {item.recommended && !item.installed && <span className="badge ok">recommended</span>}
+                          </div>
+                          <span className="catalog-desc">{item.description}</span>
+                          <ProgressBar progress={progress[item.url]} />
+                        </div>
+                        {installButton(item)}
+                      </div>
+                    );
+                  }
+                  const open = expanded.has(family);
+                  const installedCount = variants.filter((v) => v.installed).length;
+                  return (
+                    <div key={family} className="catalog-family">
+                      <button className="catalog-item catalog-toggle" onClick={() => toggleFamily(family)}>
+                        <div className="catalog-title">
+                          <span className="chevron">{open ? "▾" : "▸"}</span>
+                          <strong>{family}</strong>
+                          <span className="muted">{variants.length} options</span>
+                          {installedCount > 0 && <span className="badge ok">{installedCount} installed</span>}
+                          {variants.some((v) => v.recommended && !v.installed) && (
+                            <span className="badge ok">recommended</span>
+                          )}
+                        </div>
+                        <span className="catalog-desc">{variants[0].description}</span>
+                      </button>
+                      {open &&
+                        variants.map((item) => (
+                          <div key={item.id} className="catalog-item catalog-variant">
+                            <div className="dict-row-main">
+                              <div className="catalog-title">
+                                <span>{item.variant}</span>
+                                <span className="muted">{formatSize(item.size_mb)}</span>
+                              </div>
+                              <ProgressBar progress={progress[item.url]} />
+                            </div>
+                            {installButton(item)}
+                          </div>
+                        ))}
+                    </div>
+                  );
+                })}
+              </section>
+            ))}
+
+            <p className="muted catalog-foot">
+              Other Yomitan dictionaries:{" "}
+              <button
+                className="link"
+                onClick={() => {
+                  setShowCatalog(false);
+                  importFile();
+                }}
+              >
+                Import .zip…
+              </button>
+            </p>
+          </div>
+        </div>
+      )}
+    </>
+  );
+}

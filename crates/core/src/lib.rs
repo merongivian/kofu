@@ -1,0 +1,30 @@
+//! Shared playback spine for the Japanese video player.
+//!
+//! Deliberately UI-free: the same crate is meant to back the desktop app and,
+//! later, a remote/companion client that just consumes the HTTP stream.
+
+pub mod addons;
+pub mod deinflect;
+pub mod dictionary;
+pub mod engine;
+pub mod hls;
+pub mod identity;
+pub mod media;
+pub mod mining;
+pub mod mpv;
+pub mod subsync;
+pub mod subtitle_mirror;
+pub mod subtitle_sources;
+pub mod subtitles;
+
+pub use addons::{
+    build_magnet, AddonManifest, AddonStore, CatalogDef, CatalogEntry, InstalledAddon, MetaDetail,
+    MetaPreview, ResourceKind, StreamKind, StreamResult, VideoEntry,
+};
+pub use dictionary::{DictionaryInfo, DictionaryStore, LookupResult};
+pub use engine::{Engine, FileView, TorrentView};
+pub use hls::{HlsServer, HlsSession, SessionView};
+pub use identity::{MediaIdentity, MediaKind};
+pub use mining::{LineSelection, MineOutcome, MinedCard, MiningStore, TargetWord, WordDetails};
+pub use subtitles::Cue;
+pub use mpv::{mpv_available, play_url, MpvIpc, SubtitleInfo};

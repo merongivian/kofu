@@ -1,0 +1,226 @@
+//! ffmpeg/ffprobe plumbing shared by in-app playback (HLS) and mining.
+
+use std::path::Path;
+use std::process::Stdio;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::Serialize;
+use serde_json::Value;
+
+pub fn ffmpeg_binary() -> String {
+    std::env::var("KOTOBA_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
+}
+
+pub fn ffprobe_binary() -> String {
+    std::env::var("KOTOBA_FFPROBE").unwrap_or_else(|_| "ffprobe".to_string())
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct Track {
+    /// Absolute stream index in the container (what `-map 0:N` takes).
+    pub index: usize,
+    pub codec: String,
+    pub language: Option<String>,
+    pub title: Option<String>,
+    pub default: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct MediaInfo {
+    pub duration: f64,
+    pub video: Option<Track>,
+    pub audio: Vec<Track>,
+    /// Text-based subtitle tracks only; image subs (PGS/VobSub) can't become
+    /// hoverable text without OCR.
+    pub subtitles: Vec<Track>,
+    /// Image-based subtitle tracks we skipped, so the UI can say why.
+    pub image_subtitles: usize,
+}
+
+const TEXT_SUBTITLE_CODECS: &[&str] = &["ass", "ssa", "subrip", "srt", "mov_text", "webvtt", "text"];
+
+fn is_japanese(language: Option<&str>) -> bool {
+    matches!(language, Some("jpn" | "ja" | "jp" | "japanese"))
+}
+
+impl MediaInfo {
+    /// The Japanese audio track if tagged, else the default, else the first.
+    pub fn preferred_audio(&self) -> Option<usize> {
+        self.audio
+            .iter()
+            .find(|t| is_japanese(t.language.as_deref()))
+            .or_else(|| self.audio.iter().find(|t| t.default))
+            .or_else(|| self.audio.first())
+            .map(|t| t.index)
+    }
+
+    /// Only a Japanese track: English subs are useless for mining, so the user
+    /// is better served by an empty overlay and a prompt to drop a file in.
+    pub fn preferred_subtitle(&self) -> Option<usize> {
+        self.subtitles
+            .iter()
+            .find(|t| is_japanese(t.language.as_deref()))
+            .map(|t| t.index)
+    }
+}
+
+pub async fn probe(input: &str) -> Result<MediaInfo> {
+    let output = tokio::process::Command::new(ffprobe_binary())
+        .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
+        .arg(input)
+        .stdin(Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let output = tokio::time::timeout(Duration::from_secs(60), output)
+        .await
+        .map_err(|_| anyhow!("ffprobe timed out — is the torrent downloading?"))?
+        .with_context(|| format!("launching {} — is ffmpeg installed?", ffprobe_binary()))?;
+    if !output.status.success() {
+        bail!(
+            "ffprobe failed: {}",
+            String::from_utf8_lossy(&output.stderr).trim()
+        );
+    }
+
+    let json: Value = serde_json::from_slice(&output.stdout).context("parsing ffprobe output")?;
+    let duration = json["format"]["duration"]
+        .as_str()
+        .and_then(|d| d.parse::<f64>().ok())
+        .filter(|d| *d > 0.0)
+        .ok_or_else(|| anyhow!("stream has no known duration"))?;
+
+    let mut info = MediaInfo {
+        duration,
+        video: None,
+        audio: Vec::new(),
+        subtitles: Vec::new(),
+        image_subtitles: 0,
+    };
+
+    for stream in json["streams"].as_array().into_iter().flatten() {
+        let codec = stream["codec_name"].as_str().unwrap_or("").to_string();
+        let track = Track {
+            index: stream["index"].as_u64().unwrap_or(0) as usize,
+            codec: codec.clone(),
+            language: stream["tags"]["language"].as_str().map(str::to_lowercase),
+            title: stream["tags"]["title"].as_str().map(str::to_string),
+            default: stream["disposition"]["default"].as_u64() == Some(1),
+        };
+        match stream["codec_type"].as_str() {
+            // Cover art shows up as a video stream; skip it.
+            Some("video") if stream["disposition"]["attached_pic"].as_u64() != Some(1) => {
+                if info.video.is_none() {
+                    info.video = Some(track);
+                }
+            }
+            Some("audio") => info.audio.push(track),
+            Some("subtitle") if TEXT_SUBTITLE_CODECS.contains(&codec.as_str()) => {
+                info.subtitles.push(track)
+            }
+            Some("subtitle") => info.image_subtitles += 1,
+            _ => {}
+        }
+    }
+
+    if info.video.is_none() {
+        bail!("no video stream found");
+    }
+    Ok(info)
+}
+
+/// An H.264 encoder that works on this machine. Output is always H.264 so
+/// every webview can play it; only the encoder doing the work varies.
+#[derive(Debug, Clone, Serialize)]
+pub struct Encoder {
+    pub name: String,
+    pub hardware: bool,
+    #[serde(skip)]
+    pub args: Vec<String>,
+}
+
+fn encoder(name: &str, hardware: bool, args: &[&str]) -> Encoder {
+    Encoder {
+        name: name.to_string(),
+        hardware,
+        args: args.iter().map(|a| a.to_string()).collect(),
+    }
+}
+
+fn candidates() -> Vec<Encoder> {
+    let mut list = Vec::new();
+    if cfg!(target_os = "macos") {
+        // Every Mac since ~2011 has a hardware H.264 encoder behind VideoToolbox.
+        list.push(encoder("h264_videotoolbox", true, &["-b:v", "8M", "-maxrate", "12M"]));
+    } else {
+        list.push(encoder("h264_nvenc", true, &["-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v", "0"]));
+        list.push(encoder("h264_qsv", true, &["-preset", "veryfast", "-global_quality", "21"]));
+        if cfg!(windows) {
+            list.push(encoder("h264_amf", true, &["-quality", "speed", "-rc", "cqp", "-qp_i", "21", "-qp_p", "21"]));
+        }
+    }
+    list.push(encoder("libx264", false, &["-preset", "veryfast", "-crf", "21"]));
+    list
+}
+
+/// Try each candidate on a tiny clip and return the first that encodes.
+/// `KOTOBA_HLS_ENCODER=libx264` (or another name) forces a choice.
+pub async fn detect_encoder() -> Encoder {
+    let all = candidates();
+    if let Ok(forced) = std::env::var("KOTOBA_HLS_ENCODER") {
+        if let Some(found) = all.iter().find(|e| e.name == forced) {
+            return found.clone();
+        }
+    }
+    for candidate in &all {
+        if encoder_works(candidate).await {
+            return candidate.clone();
+        }
+    }
+    all.last().cloned().expect("libx264 is always a candidate")
+}
+
+async fn encoder_works(candidate: &Encoder) -> bool {
+    let run = tokio::process::Command::new(ffmpeg_binary())
+        .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi"])
+        .args(["-i", "color=c=black:s=320x240:d=0.5"])
+        .args(["-vf", "format=yuv420p", "-c:v", &candidate.name])
+        .args(&candidate.args)
+        .args(["-f", "null", "-"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .status();
+    matches!(
+        tokio::time::timeout(Duration::from_secs(15), run).await,
+        Ok(Ok(status)) if status.success()
+    )
+}
+
+/// Grab one frame at `time` as a JPEG (no subtitles burned in).
+pub async fn screenshot(source: &str, video_index: usize, time: f64, output: &Path) -> Result<()> {
+    let run = tokio::process::Command::new(ffmpeg_binary())
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-ss", &format!("{:.3}", time.max(0.0))])
+        .arg("-i")
+        .arg(source)
+        .args(["-map", &format!("0:{video_index}"), "-frames:v", "1"])
+        .args(["-vf", "scale='min(1280,iw)':-2,format=yuvj420p", "-q:v", "3"])
+        .arg(output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .output();
+    let result = tokio::time::timeout(Duration::from_secs(30), run)
+        .await
+        .map_err(|_| anyhow!("ffmpeg screenshot timed out"))??;
+    if !result.status.success() || !output.exists() {
+        bail!(
+            "ffmpeg screenshot failed: {}",
+            String::from_utf8_lossy(&result.stderr).lines().last().unwrap_or("unknown error")
+        );
+    }
+    Ok(())
+}

@@ -1,0 +1,15 @@
+[workspace]
+resolver = "2"
+members = ["crates/core", "desktop/src-tauri"]
+
+[profile.release]
+codegen-units = 1
+lto = true
+opt-level = 3
+panic = "abort"
+strip = true
+
+# Dependencies without debug info in dev builds: much smaller target/ and
+# faster links. Our own crates keep full debug info.
+[profile.dev.package."*"]
+debug = false

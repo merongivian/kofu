@@ -1,0 +1,21 @@
+# Rust build output for the whole workspace (crates/core + desktop/src-tauri)
+/target/
+
+# Frontend dependencies and builds (also covered by desktop/.gitignore)
+node_modules/
+dist/
+
+# OS and editor files
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/*
+!.vscode/extensions.json
+*.swp
+*~
+
+# Logs and local environment / secrets
+*.log
+.env
+.env.*
+!.env.example

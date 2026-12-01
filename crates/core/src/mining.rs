@@ -1,0 +1,443 @@
+//! Sentence mining: turn a subtitle line into a card (from the in-app player,
+//! or from mpv's playhead), keep the cards on disk, and export them for the companion flashcard app.
+//!
+//! Layout under the mining directory:
+//!
+//! ```text
+//! mining/
+//! ├── cards.json        # MiningStore
+//! └── media/            # <card-id>.jpg / <card-id>.mp3
+//! ```
+
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use anyhow::{anyhow, bail, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::dictionary::{glossary_plain, Frequency, KanjiEntry, Pitch, TermGroup};
+
+use crate::mpv::MpvIpc;
+
+/// Bumped whenever the exported card shape changes incompatibly.
+pub const EXPORT_SCHEMA: &str = "kotoba.cards/v2";
+
+/// Audio padding around the line, so clips don't start mid-syllable.
+const AUDIO_PAD_SECS: f64 = 0.25;
+/// Clips longer than this are almost certainly bad timing, not a sentence.
+const AUDIO_MAX_SECS: f64 = 30.0;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MinedCard {
+    /// Unique, sortable id (milliseconds since the epoch, plus a suffix on collision).
+    pub id: String,
+    /// Unix seconds.
+    pub created_at: u64,
+    /// The sentence as shown on screen; editable afterwards.
+    pub text: String,
+    /// The raw ASS event text, when the track was ASS.
+    #[serde(default)]
+    pub ass_text: String,
+    /// What the user picked in Kotoba (episode/release title).
+    pub source_title: Option<String>,
+    /// mpv's media title (usually the file name inside the torrent).
+    pub media_title: Option<String>,
+    pub start: Option<f64>,
+    pub end: Option<f64>,
+    pub time_pos: f64,
+    /// File name inside the media directory.
+    pub image: Option<String>,
+    /// File name inside the media directory.
+    pub audio: Option<String>,
+    /// Free-form note, filled in on the Mining page.
+    #[serde(default)]
+    pub note: String,
+    /// The looked-up word this card is for (dictionary form), when mined
+    /// from the dictionary popup. Sentence-only cards leave these empty.
+    #[serde(default)]
+    pub word: Option<String>,
+    #[serde(default)]
+    pub reading: Option<String>,
+    /// Plain-text definition from the first dictionary.
+    #[serde(default)]
+    pub definition: Option<String>,
+    #[serde(default)]
+    pub dictionary: Option<String>,
+    /// Everything every enabled dictionary knew about the word when mined.
+    #[serde(default)]
+    pub details: Option<WordDetails>,
+}
+
+/// The full lookup for a mined word, so the flashcard app can show any of it.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct WordDetails {
+    /// Deinflection chain from the subtitle form, e.g. ["past", "negative"].
+    pub reasons: Vec<String>,
+    /// One per dictionary entry, in the user's dictionary order.
+    pub definitions: Vec<CardDefinition>,
+    pub frequencies: Vec<Frequency>,
+    pub pitches: Vec<Pitch>,
+    pub kanji: Vec<KanjiEntry>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CardDefinition {
+    pub dictionary: String,
+    /// Part-of-speech and usage tags ("v1", "vt", "uk"…).
+    pub tags: Vec<String>,
+    /// Meanings as plain text, senses joined with "; ".
+    pub text: String,
+    /// The dictionary's original Yomitan glossary (strings / structured content)
+    /// for rich rendering.
+    pub glossary: Value,
+}
+
+impl WordDetails {
+    pub fn new(entry: TermGroup, kanji: Vec<KanjiEntry>) -> Self {
+        Self {
+            reasons: entry.reasons,
+            definitions: entry
+                .definitions
+                .into_iter()
+                .map(|d| CardDefinition {
+                    text: glossary_plain(&d.glossary),
+                    dictionary: d.dictionary,
+                    tags: d.tags.into_iter().map(|t| t.name).collect(),
+                    glossary: d.glossary,
+                })
+                .collect(),
+            frequencies: entry.frequencies,
+            pitches: entry.pitches,
+            kanji,
+        }
+    }
+}
+
+/// The word picked in the dictionary popup.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TargetWord {
+    pub word: String,
+    pub reading: String,
+    #[serde(default)]
+    pub definition: String,
+    #[serde(default)]
+    pub dictionary: String,
+    /// The popup's lookup entry for this word, sent by the frontend.
+    #[serde(default)]
+    pub entry: Option<TermGroup>,
+    /// Filled by the backend from `entry` plus kanji lookups.
+    #[serde(skip)]
+    pub details: Option<WordDetails>,
+}
+
+#[derive(Debug, Default, Serialize, Deserialize)]
+pub struct MiningStore {
+    #[serde(default)]
+    pub cards: Vec<MinedCard>,
+}
+
+impl MiningStore {
+    pub fn load(path: &Path) -> Self {
+        std::fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+            .unwrap_or_default()
+    }
+
+    pub fn save(&self, path: &Path) -> Result<()> {
+        if let Some(parent) = path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        // Write-then-rename so a crash mid-save never truncates the deck.
+        let tmp = path.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec_pretty(self)?)?;
+        std::fs::rename(&tmp, path)?;
+        Ok(())
+    }
+
+    pub fn get_mut(&mut self, id: &str) -> Option<&mut MinedCard> {
+        self.cards.iter_mut().find(|card| card.id == id)
+    }
+
+    /// Removes the card and returns it, so the caller can delete its media.
+    pub fn remove(&mut self, id: &str) -> Option<MinedCard> {
+        let index = self.cards.iter().position(|card| card.id == id)?;
+        Some(self.cards.remove(index))
+    }
+}
+
+fn now() -> Duration {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+}
+
+use crate::media::ffmpeg_binary;
+
+/// Unique, sortable card id; doubles as the media file stem.
+fn new_card_id(media_dir: &Path, elapsed: Duration) -> String {
+    let mut id = elapsed.as_millis().to_string();
+    while media_dir.join(format!("{id}.jpg")).exists() || media_dir.join(format!("{id}.mp3")).exists() {
+        id.push('a');
+    }
+    id
+}
+
+/// A line picked in the in-app player. Times are on the video's timeline
+/// (subtitle offset already applied).
+#[derive(Debug, Clone, Deserialize)]
+pub struct LineSelection {
+    pub text: String,
+    pub start: f64,
+    pub end: f64,
+    /// Playhead when mining; the screenshot is taken here.
+    pub time: f64,
+    #[serde(default)]
+    pub target: Option<TargetWord>,
+}
+
+/// Mine a line from the in-app player: screenshot and audio are cut straight
+/// from the source with ffmpeg, so they're independent of the HLS transcode.
+pub async fn mine_line(
+    source: &str,
+    video_index: usize,
+    audio_index: Option<usize>,
+    line: LineSelection,
+    media_dir: &Path,
+    source_title: Option<String>,
+) -> Result<MineOutcome> {
+    let text = line.text.trim().to_string();
+    if text.is_empty() {
+        bail!("no subtitle line to mine");
+    }
+    std::fs::create_dir_all(media_dir)?;
+    let elapsed = now();
+    let id = new_card_id(media_dir, elapsed);
+    let mut warnings = Vec::new();
+
+    let image_name = format!("{id}.jpg");
+    let audio_name = format!("{id}.mp3");
+    let image_path = media_dir.join(&image_name);
+    let audio_path = media_dir.join(&audio_name);
+    let (image, audio) = tokio::join!(
+        crate::media::screenshot(source, video_index, line.time, &image_path),
+        extract_audio(source, audio_index.map(|i| i as u64), line.start, line.end, &audio_path),
+    );
+    let image = match image {
+        Ok(()) => Some(image_name),
+        Err(err) => {
+            warnings.push(format!("screenshot: {err:#}"));
+            None
+        }
+    };
+    let audio = match audio {
+        Ok(()) => Some(audio_name),
+        Err(err) => {
+            warnings.push(format!("audio: {err:#}"));
+            None
+        }
+    };
+
+    Ok(MineOutcome {
+        card: MinedCard {
+            id,
+            created_at: elapsed.as_secs(),
+            text,
+            ass_text: String::new(),
+            source_title,
+            media_title: None,
+            start: Some(line.start),
+            end: Some(line.end),
+            time_pos: line.time,
+            image,
+            audio,
+            note: String::new(),
+            word: line.target.as_ref().map(|t| t.word.clone()),
+            reading: line.target.as_ref().map(|t| t.reading.clone()).filter(|r| !r.is_empty()),
+            definition: line.target.as_ref().map(|t| t.definition.clone()).filter(|d| !d.is_empty()),
+            dictionary: line.target.as_ref().map(|t| t.dictionary.clone()).filter(|d| !d.is_empty()),
+            details: line.target.and_then(|t| t.details),
+        },
+        warnings,
+    })
+}
+
+/// Result of a mining attempt. Missing media is reported, not fatal: a card
+/// with just the sentence is still worth keeping.
+#[derive(Debug, Clone, Serialize)]
+pub struct MineOutcome {
+    pub card: MinedCard,
+    pub warnings: Vec<String>,
+}
+
+/// Grab the line under mpv's playhead with a screenshot and an audio clip.
+/// The caller stores the card.
+pub async fn mine(
+    socket: &Path,
+    media_dir: &Path,
+    source_title: Option<String>,
+) -> Result<MineOutcome> {
+    let mut ipc = MpvIpc::connect(socket).await?;
+    let Some(sub) = ipc.current_subtitle().await? else {
+        bail!("no subtitle on screen — enable a subtitle track, or pause on a line");
+    };
+
+    std::fs::create_dir_all(media_dir)?;
+    let elapsed = now();
+    let id = new_card_id(media_dir, elapsed);
+
+    let mut warnings = Vec::new();
+
+    let image_name = format!("{id}.jpg");
+    let image = match ipc.screenshot(&media_dir.join(&image_name)).await {
+        Ok(()) if media_dir.join(&image_name).exists() => Some(image_name),
+        Ok(()) => {
+            warnings.push("mpv reported success but wrote no screenshot".to_string());
+            None
+        }
+        Err(err) => {
+            warnings.push(format!("screenshot: {err:#}"));
+            None
+        }
+    };
+
+    let audio = match (sub.path.as_deref(), sub.start, sub.end) {
+        (Some(source), Some(start), Some(end)) => {
+            let audio_name = format!("{id}.mp3");
+            let output = media_dir.join(&audio_name);
+            match extract_audio(source, sub.audio_stream_index, start, end, &output).await {
+                Ok(()) => Some(audio_name),
+                Err(err) => {
+                    warnings.push(format!("audio: {err:#}"));
+                    None
+                }
+            }
+        }
+        _ => {
+            warnings.push("audio: mpv gave no line timing".to_string());
+            None
+        }
+    };
+
+    Ok(MineOutcome {
+        card: MinedCard {
+            id,
+            created_at: elapsed.as_secs(),
+            text: sub.text,
+            ass_text: sub.ass_text,
+            source_title,
+            media_title: sub.media_title,
+            start: sub.start,
+            end: sub.end,
+            time_pos: sub.time_pos,
+            image,
+            audio,
+            note: String::new(),
+            word: None,
+            reading: None,
+            definition: None,
+            dictionary: None,
+            details: None,
+        },
+        warnings,
+    })
+}
+
+/// Cut `[start, end]` (padded) out of `source` into an mp3. `source` is the
+/// local HTTP stream for torrents, so the bytes around the playhead are
+/// already downloaded and ffmpeg only range-requests what it needs.
+pub async fn extract_audio(
+    source: &str,
+    stream_index: Option<u64>,
+    start: f64,
+    end: f64,
+    output: &Path,
+) -> Result<()> {
+    let from = (start - AUDIO_PAD_SECS).max(0.0);
+    let duration = (end + AUDIO_PAD_SECS) - from;
+    if !(duration > 0.0 && duration <= AUDIO_MAX_SECS) {
+        bail!("implausible line length {duration:.1}s");
+    }
+
+    let mut command = tokio::process::Command::new(ffmpeg_binary());
+    command
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-ss", &format!("{from:.3}")])
+        .arg("-i")
+        .arg(source)
+        .args(["-t", &format!("{duration:.3}")])
+        .arg("-map")
+        .arg(stream_index.map_or_else(|| "0:a:0".to_string(), |index| format!("0:{index}")))
+        .args(["-vn", "-sn", "-ac", "2", "-c:a", "libmp3lame", "-q:a", "4"])
+        .arg(output)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+
+    let child = command
+        .spawn()
+        .with_context(|| format!("launching {} — is ffmpeg installed?", ffmpeg_binary()))?;
+    let result = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .await
+        .map_err(|_| anyhow!("ffmpeg timed out"))??;
+
+    if !result.status.success() || !output.exists() {
+        let _ = std::fs::remove_file(output);
+        let stderr = String::from_utf8_lossy(&result.stderr);
+        bail!("ffmpeg failed: {}", stderr.lines().last().unwrap_or("unknown error"));
+    }
+    Ok(())
+}
+
+/// Shape written by [`export`]; this is the contract with the flashcard app.
+#[derive(Serialize)]
+struct ExportFile<'a> {
+    schema: &'static str,
+    exported_at: u64,
+    /// Relative to the export directory.
+    media_dir: &'static str,
+    cards: &'a [MinedCard],
+}
+
+/// Write `cards.json` plus the referenced media into a new directory inside
+/// `parent`, and return that directory.
+pub fn export(cards: &[MinedCard], media_dir: &Path, parent: &Path) -> Result<PathBuf> {
+    let stamp = now().as_secs();
+    let out = parent.join(format!("kotoba-export-{stamp}"));
+    let out_media = out.join("media");
+    std::fs::create_dir_all(&out_media)
+        .with_context(|| format!("creating {}", out_media.display()))?;
+
+    for name in cards
+        .iter()
+        .flat_map(|card| [card.image.as_ref(), card.audio.as_ref()])
+        .flatten()
+    {
+        let from = media_dir.join(name);
+        if from.exists() {
+            std::fs::copy(&from, out_media.join(name))
+                .with_context(|| format!("copying {}", from.display()))?;
+        }
+    }
+
+    let file = ExportFile {
+        schema: EXPORT_SCHEMA,
+        exported_at: stamp,
+        media_dir: "media",
+        cards,
+    };
+    std::fs::write(out.join("cards.json"), serde_json::to_vec_pretty(&file)?)?;
+    Ok(out)
+}
+
+/// Guard for file names that come back from the frontend.
+pub fn is_safe_media_name(name: &str) -> bool {
+    !name.is_empty()
+        && !name.starts_with('.')
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
