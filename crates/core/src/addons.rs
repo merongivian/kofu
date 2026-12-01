@@ -154,8 +154,11 @@ pub struct MetaPreview {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VideoEntry {
     pub id: String,
+    /// Kitsu says `title`; Cinemeta says `name` (see [`MetaDetail::normalized`]).
     #[serde(default)]
     pub title: Option<String>,
+    #[serde(default, skip_serializing)]
+    pub name: Option<String>,
     #[serde(default)]
     pub season: Option<u32>,
     #[serde(default)]
@@ -170,6 +173,18 @@ pub struct VideoEntry {
 }
 
 /// The `meta` resource, trimmed to what playback needs: the episode list.
+impl MetaDetail {
+    /// Fill `title` from Cinemeta's `name` so every add-on looks the same.
+    pub fn normalized(mut self) -> Self {
+        for video in &mut self.videos {
+            if video.title.is_none() {
+                video.title = video.name.take();
+            }
+        }
+        self
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct MetaDetail {
     #[serde(default)]
@@ -191,6 +206,16 @@ pub struct CatalogEntry {
     pub id: String,
     pub name: String,
     pub searchable: bool,
+    /// Needs a search term (e.g. Kitsu's search catalog): search-only.
+    pub search_required: bool,
+    /// Values for the `genre` filter (genres, years, sort orders…).
+    pub genres: Vec<String>,
+    /// The catalog only works with a `genre` value (e.g. Cinemeta "New" by year).
+    pub genre_required: bool,
+    /// Supports `skip` paging.
+    pub pageable: bool,
+    /// Orders offered through a `sort` extra (first = default).
+    pub sorts: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -351,7 +376,7 @@ pub async fn fetch_meta(
         .await
         .with_context(|| format!("{} returned unreadable meta", addon.manifest.name))?;
 
-    Ok(parsed.meta.unwrap_or_default())
+    Ok(parsed.meta.unwrap_or_default().normalized())
 }
 
 #[derive(Deserialize)]
@@ -360,25 +385,44 @@ struct MetaResponse {
     meta: Option<MetaDetail>,
 }
 
-pub async fn fetch_catalog(
-    base_url: &str,
-    ty: &str,
-    id: &str,
-    search: Option<&str>,
-) -> Result<Vec<MetaPreview>> {
+/// Optional catalog extras (Stremio's `search`, `genre`, `skip`).
+#[derive(Debug, Clone, Default)]
+pub struct CatalogQuery {
+    pub search: Option<String>,
+    pub genre: Option<String>,
+    /// Order, for add-ons that declare a `sort` extra.
+    pub sort: Option<String>,
+    /// Items to skip, for paging (add-ons answer one page per request).
+    pub skip: usize,
+}
+
+impl CatalogQuery {
+    /// `search=…&genre=…&skip=…`, or empty when there are no extras.
+    fn path_segment(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(search) = self.search.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+            parts.push(format!("search={}", urlencoding::encode(search)));
+        }
+        if let Some(genre) = self.genre.as_deref().filter(|g| !g.is_empty()) {
+            parts.push(format!("genre={}", urlencoding::encode(genre)));
+        }
+        if let Some(sort) = self.sort.as_deref().filter(|s| !s.is_empty()) {
+            parts.push(format!("sort={}", urlencoding::encode(sort)));
+        }
+        if self.skip > 0 {
+            parts.push(format!("skip={}", self.skip));
+        }
+        parts.join("&")
+    }
+}
+
+pub async fn fetch_catalog(base_url: &str, ty: &str, id: &str, query: &CatalogQuery) -> Result<Vec<MetaPreview>> {
     let root = base_url.trim_end_matches('/');
-    let url = match search.map(str::trim).filter(|q| !q.is_empty()) {
-        Some(query) => format!(
-            "{root}/catalog/{}/{}/search={}.json",
-            urlencoding::encode(ty),
-            urlencoding::encode(id),
-            urlencoding::encode(query)
-        ),
-        None => format!(
-            "{root}/catalog/{}/{}.json",
-            urlencoding::encode(ty),
-            urlencoding::encode(id)
-        ),
+    let extra = query.path_segment();
+    let url = if extra.is_empty() {
+        format!("{root}/catalog/{}/{}.json", urlencoding::encode(ty), urlencoding::encode(id))
+    } else {
+        format!("{root}/catalog/{}/{}/{extra}.json", urlencoding::encode(ty), urlencoding::encode(id))
     };
 
     let response = client().get(&url).send().await.with_context(|| {
@@ -609,7 +653,25 @@ impl AddonStore {
                     .catalogs
                     .iter()
                     .filter(|catalog| !catalog.ty.is_empty() && !catalog.id.is_empty())
-                    .map(|catalog| CatalogEntry {
+                    // Catalogs needing other required extras (e.g. Cinemeta's
+                    // "last videos" by id list) can't be browsed.
+                    .filter(|catalog| {
+                        catalog
+                            .extra
+                            .iter()
+                            .all(|e| !e.is_required || matches!(e.name.as_str(), "genre" | "search"))
+                    })
+                    .map(|catalog| {
+                        let extra = |name: &str| catalog.extra.iter().find(|e| e.name == name);
+                        (
+                            catalog,
+                            extra("genre").cloned(),
+                            extra("search").map(|e| e.is_required),
+                            extra("skip").is_some(),
+                            extra("sort").map(|e| e.options.clone()).unwrap_or_default(),
+                        )
+                    })
+                    .map(|(catalog, genre, search_required, pageable, sorts)| CatalogEntry {
                         addon_id: addon.manifest.id.clone(),
                         addon_name: addon.manifest.name.clone(),
                         base_url: addon.base_url.clone(),
@@ -621,6 +683,11 @@ impl AddonStore {
                             catalog.name.clone()
                         },
                         searchable: catalog.supports_search(),
+                        search_required: search_required.unwrap_or(false),
+                        genres: genre.as_ref().map(|g| g.options.clone()).unwrap_or_default(),
+                        genre_required: genre.is_some_and(|g| g.is_required),
+                        pageable,
+                        sorts,
                     })
                     .collect::<Vec<_>>()
             })

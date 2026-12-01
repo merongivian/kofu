@@ -29,3 +29,4 @@ jp_tv_core = { path = "../../crates/core" }
 base64 = { version = "0.21" }
 tokio = { version = "1.54.1", features = ["sync"] }
 tauri-plugin-dialog = "2"
+anyhow = "1.0.105"

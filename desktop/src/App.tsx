@@ -7,9 +7,14 @@ import {
   type FormEvent,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import MiningPage from "./MiningPage";
 import SettingsPage from "./SettingsPage";
 import Player, { type SessionView } from "./Player";
+import OmniSearch from "./OmniSearch";
+import { PosterArt } from "./PosterArt";
+import SearchPage from "./SearchPage";
+import type { CatalogEntry, MetaPreview, SearchGroup } from "./types";
 import "./App.css";
 
 type FileView = {
@@ -66,25 +71,6 @@ type InstalledAddon = {
   manifest: AddonManifest;
 };
 
-type CatalogEntry = {
-  addon_id: string;
-  addon_name: string;
-  base_url: string;
-  ty: string;
-  id: string;
-  name: string;
-  searchable: boolean;
-};
-
-type MetaPreview = {
-  id: string;
-  type: string;
-  name: string;
-  poster?: string | null;
-  description?: string | null;
-  releaseInfo?: string | null;
-};
-
 type StreamResult = {
   addon_id: string;
   addon_name: string;
@@ -139,23 +125,17 @@ const NAV = [
   { key: "settings", label: "Settings", icon: "⚙" },
 ];
 
-// Verified live: manifest parses, and the catalog/stream endpoint answers.
+// Metadata-only catalogs (titles, posters, episode lists, IDs; no video).
+// Installed automatically on first launch; listed here to re-add if removed.
 const SUGGESTED_ADDONS = [
-  { name: "Example add-on (streams)", url: "https://addon.example.org/manifest.json" },
-  { name: "Example add-on B", url: "https://addon-b.example.org/manifest.json" },
+  { name: "Japan (dramas, reality, films)", url: "kotoba://japan" },
   { name: "Cinemeta (movies & TV)", url: "https://v3-cinemeta.strem.io/manifest.json" },
   { name: "Anime Kitsu (anime)", url: "https://anime-kitsu.strem.fun/manifest.json" },
-  {
-    name: "Torrent Catalogs (top seeded)",
-    url: "https://addon-d.example.org/manifest.json",
-  },
-  { name: "Example add-on C", url: "https://addon-c.example.org/manifest.json" },
 ];
 
 export default function App() {
   const [torrents, setTorrents] = useState<TorrentView[]>([]);
   const [info, setInfo] = useState<EngineInfo | null>(null);
-  const [magnet, setMagnet] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
@@ -169,7 +149,14 @@ export default function App() {
   const [activeCatalog, setActiveCatalog] = useState<string | null>(null);
   const [metas, setMetas] = useState<MetaPreview[]>([]);
   const [metaBusy, setMetaBusy] = useState(false);
-  const [query, setQuery] = useState("");
+  const [genre, setGenre] = useState<string | null>(null);
+  const [sort, setSort] = useState<string | null>(null);
+  /** Mirrors the "Has sources" toggle for the loaders (built-in catalogs filter server-side). */
+  const onlyAvailableRef = useRef(false);
+  const [hasMore, setHasMore] = useState(false);
+  const loadingMore = useRef(false);
+  const sentinelRef = useRef<HTMLDivElement>(null);
+  const [searchPage, setSearchPage] = useState<{ query: string; groups: SearchGroup[] | null } | null>(null);
   const [selected, setSelected] = useState<MetaPreview | null>(null);
   const [streams, setStreams] = useState<StreamResult[]>([]);
   const [streamErrors, setStreamErrors] = useState<string[]>([]);
@@ -206,12 +193,20 @@ export default function App() {
         if (current && entries.some((entry) => catalogKey(entry) === current)) {
           return current;
         }
-        return entries.length ? catalogKey(entries[0]) : null;
+        const browsable = entries.filter((entry) => !entry.search_required);
+        return browsable.length ? catalogKey(browsable[0]) : null;
       });
     } catch (err) {
       setError(String(err));
     }
   }, []);
+
+  useEffect(() => {
+    const stop = listen("addons-changed", () => loadAddons());
+    return () => {
+      stop.then((unlisten) => unlisten());
+    };
+  }, [loadAddons]);
 
   useEffect(() => {
     refresh();
@@ -236,21 +231,27 @@ export default function App() {
   );
 
   const loadCatalog = useCallback(
-    async (entry: CatalogEntry | null, search: string) => {
+    async (entry: CatalogEntry | null, search: string, filter: string | null, order: string | null = null) => {
       if (!entry) {
         setMetas([]);
         return;
       }
       setMetaBusy(true);
       setError(null);
+      setHasMore(false);
       try {
         const result = await invoke<MetaPreview[]>("addon_catalog", {
           baseUrl: entry.base_url,
           ty: entry.ty,
           id: entry.id,
           search: search.trim() || null,
+          genre: filter,
+          sort: order,
+          skip: 0,
+          onlyAvailable: onlyAvailableRef.current,
         });
         setMetas(result);
+        setHasMore(entry.pageable && result.length > 0);
       } catch (err) {
         setError(String(err));
         setMetas([]);
@@ -261,27 +262,71 @@ export default function App() {
     [],
   );
 
+  // New catalog: reset search; catalogs that need a filter (e.g. by year) start on the first one.
   useEffect(() => {
-    setQuery("");
-    loadCatalog(activeCatalogEntry, "");
+    const initial = activeCatalogEntry?.genre_required ? activeCatalogEntry.genres[0] ?? null : null;
+    setGenre(initial);
+    setSort(null);
+    loadCatalog(activeCatalogEntry, "", initial, null);
   }, [activeCatalogEntry, loadCatalog]);
 
-  async function addTorrent(event: FormEvent) {
-    event.preventDefault();
-    const uri = magnet.trim();
-    if (!uri || busy) return;
+  /** Next page as the grid scrolls (Stremio `skip` paging). */
+  const loadMore = useCallback(async () => {
+    const entry = activeCatalogEntry;
+    if (!entry || !hasMore || loadingMore.current || metaBusy) return;
+    loadingMore.current = true;
+    try {
+      const page = await invoke<MetaPreview[]>("addon_catalog", {
+        baseUrl: entry.base_url,
+        ty: entry.ty,
+        id: entry.id,
+        search: null,
+        genre,
+        sort,
+        skip: metas.length,
+        onlyAvailable: onlyAvailableRef.current,
+      });
+      const known = new Set(metas.map((m) => `${m.type}-${m.id}`));
+      const fresh = page.filter((m) => !known.has(`${m.type}-${m.id}`));
+      setMetas((current) => [...current, ...fresh]);
+      setHasMore(fresh.length > 0);
+    } catch {
+      setHasMore(false);
+    } finally {
+      loadingMore.current = false;
+    }
+  }, [activeCatalogEntry, genre, hasMore, metaBusy, metas, sort]);
+
+  useEffect(() => {
+    const sentinel = sentinelRef.current;
+    if (!sentinel) return;
+    const observer = new IntersectionObserver(
+      (entries) => {
+        if (entries.some((entry) => entry.isIntersecting)) loadMore();
+      },
+      { rootMargin: "800px" },
+    );
+    observer.observe(sentinel);
+    return () => observer.disconnect();
+  }, [loadMore, section]);
+
+  /** From the search box: magnet / .torrent URL / info hash. */
+  async function addTorrent(uri: string): Promise<boolean> {
+    if (!uri || busy) return false;
     setBusy(true);
     setError(null);
     setNotice(null);
     try {
       const added = await invoke<TorrentView>("add_torrent", { uri });
-      setMagnet("");
       setNotice(
         `${added.name} added — ${added.files.filter((f) => f.is_video).length} video file(s)`,
       );
+      setSection("library");
       await refresh();
+      return true;
     } catch (err) {
       setError(String(err));
+      return false;
     } finally {
       setBusy(false);
     }
@@ -323,7 +368,10 @@ export default function App() {
 
   async function installAddon(event: FormEvent) {
     event.preventDefault();
-    const url = manifestUrl.trim();
+    await installAddonUrl(manifestUrl.trim());
+  }
+
+  async function installAddonUrl(url: string) {
     if (!url || installing) return;
     setInstalling(true);
     setError(null);
@@ -351,10 +399,18 @@ export default function App() {
     }
   }
 
-  async function searchCatalog(event: FormEvent) {
-    event.preventDefault();
-    await loadCatalog(activeCatalogEntry, query);
-  }
+  const browsableCatalogs = useMemo(() => catalogs.filter((c) => !c.search_required), [catalogs]);
+
+  /** Same add-on and type, different order (e.g. Cinemeta Popular / Featured / New). */
+  const sortSiblings = useMemo(
+    () =>
+      activeCatalogEntry
+        ? browsableCatalogs.filter(
+            (c) => c.base_url === activeCatalogEntry.base_url && c.ty === activeCatalogEntry.ty,
+          )
+        : [],
+    [activeCatalogEntry, browsableCatalogs],
+  );
 
   async function loadStreams(ty: string, id: string) {
     setStreams([]);
@@ -489,11 +545,61 @@ export default function App() {
     [addons],
   );
 
-  const shownMetas = useMemo(() => {
-    if (!query.trim() || activeCatalogEntry?.searchable) return metas;
-    const needle = query.trim().toLowerCase();
-    return metas.filter((meta) => meta.name.toLowerCase().includes(needle));
-  }, [metas, query, activeCatalogEntry]);
+  // ------------------------------------------------ "has sources" filter --
+  const [onlyAvailable, setOnlyAvailable] = useState(() => {
+    try {
+      return localStorage.getItem("kotoba.onlyAvailable") === "1";
+    } catch {
+      return false;
+    }
+  });
+  /** id → number of sources found by stream add-ons. */
+  const [availability, setAvailability] = useState<Record<string, number>>({});
+  const checking = useRef(new Set<string>());
+  const [checkingCount, setCheckingCount] = useState(0);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem("kotoba.onlyAvailable", onlyAvailable ? "1" : "0");
+    } catch {
+      /* storage unavailable */
+    }
+  }, [onlyAvailable]);
+
+  // Built-in catalogs filter in the backend: reload when the toggle flips.
+  useEffect(() => {
+    const active = onlyAvailable && hasStreamAddon;
+    if (onlyAvailableRef.current === active) return;
+    onlyAvailableRef.current = active;
+    if (activeCatalogEntry?.base_url === "kotoba://japan") loadCatalog(activeCatalogEntry, "", genre, sort);
+    // Only the toggle should trigger this reload.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [onlyAvailable, hasStreamAddon]);
+
+
+  // Check newly loaded titles in small batches while the filter is on.
+  useEffect(() => {
+    if (!onlyAvailable || !hasStreamAddon) return;
+    const unknown = metas.filter((m) => availability[m.id] === undefined && !checking.current.has(m.id));
+    if (!unknown.length) return;
+    unknown.forEach((m) => checking.current.add(m.id));
+    setCheckingCount(checking.current.size);
+    for (let i = 0; i < unknown.length; i += 12) {
+      const batch = unknown.slice(i, i + 12);
+      invoke<Record<string, number>>("check_availability", {
+        items: batch.map((m) => ({ type: m.type, id: m.id })),
+      })
+        .then((found) => setAvailability((current) => ({ ...current, ...found })))
+        .catch(() => {})
+        .finally(() => {
+          batch.forEach((m) => checking.current.delete(m.id));
+          setCheckingCount(checking.current.size);
+        });
+    }
+  }, [availability, hasStreamAddon, metas, onlyAvailable]);
+
+  // Unknown titles stay (dimmed) until checked; only confirmed-empty ones hide.
+  const shownMetas = onlyAvailable && hasStreamAddon ? metas.filter((m) => availability[m.id] !== 0) : metas;
 
   const activeVideo = videos.find((video) => video.id === episodeId) ?? null;
 
@@ -506,7 +612,7 @@ export default function App() {
         <p className="muted">
           {hasStreamAddon
             ? "No sources for this episode. Torrent add-ons match by IMDb or Kitsu id, so obscure Japanese releases often come back empty."
-            : "Nothing to play yet: a catalog add-on only lists titles. Install a stream add-on in Sources, then reopen this title."}
+            : "Catalogs only list titles. To play from here, add a stream add-on by its manifest URL in Sources."}
         </p>
       )}
 
@@ -614,19 +720,16 @@ export default function App() {
 
       <main className="main">
         <header className="topbar">
-          <form className="searchbar" onSubmit={addTorrent}>
-            <span className="search-icon">⌕</span>
-            <input
-              ref={inputRef}
-              value={magnet}
-              onChange={(e) => setMagnet(e.target.value)}
-              placeholder="Paste a magnet link or .torrent URL"
-              spellCheck={false}
-            />
-            <button type="submit" disabled={busy || !magnet.trim()}>
-              {busy ? "Resolving…" : "Add"}
-            </button>
-          </form>
+          <OmniSearch
+            inputRef={inputRef}
+            busy={busy}
+            onOpen={openMeta}
+            onAddTorrent={addTorrent}
+            onSeeAll={(query, groups) => {
+              setSearchPage({ query, groups });
+              setSection("search");
+            }}
+          />
           <div className="chip">日本語 audio preferred</div>
         </header>
 
@@ -746,13 +849,13 @@ export default function App() {
                   <button className="link" onClick={() => setSection("sources")}>
                     Sources
                   </button>{" "}
-                  and paste the manifest URL of an add-on you choose.
+                  and add a catalog.
                 </p>
               </section>
             ) : (
               <>
                 <div className="catalog-row">
-                  {catalogs.map((entry) => (
+                  {browsableCatalogs.map((entry) => (
                     <button
                       key={catalogKey(entry)}
                       className={
@@ -769,58 +872,141 @@ export default function App() {
                   ))}
                 </div>
 
-                <form className="catalog-search" onSubmit={searchCatalog}>
-                  <input
-                    value={query}
-                    onChange={(e) => setQuery(e.target.value)}
-                    placeholder={
-                      activeCatalogEntry?.searchable
-                        ? "Search this catalog"
-                        : "Filter loaded titles"
-                    }
-                    spellCheck={false}
-                  />
-                  <button type="submit" disabled={metaBusy}>
-                    {metaBusy ? "Loading…" : "Search"}
-                  </button>
-                </form>
-
-                <section className="poster-grid">
-                  {shownMetas.map((meta) => (
-                    <button
-                      key={`${meta.type}-${meta.id}`}
-                      className="poster"
-                      onClick={() => openMeta(meta)}
-                      title={meta.name}
+                {activeCatalogEntry && (
+                  <div className="discover-toolbar">
+                    <label
+                      className={`toolbar-field availability-toggle${hasStreamAddon ? "" : " disabled"}`}
+                      title={
+                        hasStreamAddon
+                          ? "Hide titles your stream add-ons have no sources for"
+                          : "Add a stream add-on in Sources to check for sources"
+                      }
                     >
-                      <div className="poster-art">
-                        {meta.poster ? (
-                          <img src={meta.poster} alt="" loading="lazy" />
-                        ) : (
-                          <span>{meta.name.slice(0, 2)}</span>
-                        )}
-                      </div>
-                      <div className="poster-meta">
-                        <strong>{meta.name}</strong>
-                        <span>{meta.releaseInfo ?? meta.type}</span>
-                      </div>
-                    </button>
-                  ))}
+                      <span className="switch">
+                        <input
+                          type="checkbox"
+                          checked={onlyAvailable && hasStreamAddon}
+                          disabled={!hasStreamAddon}
+                          onChange={(event) => setOnlyAvailable(event.target.checked)}
+                        />
+                        <span />
+                      </span>
+                      <span>Has sources</span>
+                      {onlyAvailable && hasStreamAddon && (checkingCount > 0 || metaBusy) && (
+                        <span className="spinner" aria-label="Checking sources" />
+                      )}
+                    </label>
 
-                  {!metaBusy && shownMetas.length === 0 && (
-                    <div className="empty">
-                      <div className="empty-mark">∅</div>
-                      <h3>This catalog returned nothing</h3>
-                      <p>
-                        Try another catalog, or a search term — most add-ons index by their
-                        upstream site's titles.
-                      </p>
+                    {activeCatalogEntry.sorts.length > 0 ? (
+                      // The add-on sorts server-side: true ordering of the whole list.
+                      <label className="toolbar-field">
+                        <span>Sort</span>
+                        <select
+                          className="filter-select"
+                          value={sort ?? activeCatalogEntry.sorts[0]}
+                          onChange={(event) => {
+                            const next = event.target.value === activeCatalogEntry.sorts[0] ? null : event.target.value;
+                            setSort(next);
+                            loadCatalog(activeCatalogEntry, "", genre, next);
+                          }}
+                        >
+                          {activeCatalogEntry.sorts.map((option) => (
+                            <option key={option} value={option}>
+                              {option}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ) : (
+                      sortSiblings.length > 1 && (
+                        // Add-ons like Cinemeta/Kitsu expose each order as its own catalog.
+                        <label className="toolbar-field">
+                          <span>Sort</span>
+                          <select
+                            className="filter-select"
+                            value={activeCatalog ?? ""}
+                            onChange={(event) => setActiveCatalog(event.target.value)}
+                          >
+                            {sortSiblings.map((entry) => (
+                              <option key={catalogKey(entry)} value={catalogKey(entry)}>
+                                {entry.name.replace(/^Kitsu\s+/, "")}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      )
+                    )}
+
+                    {activeCatalogEntry.genres.length > 0 && (
+                      <label className="toolbar-field">
+                        <span>Show</span>
+                        <select
+                          className="filter-select"
+                          value={genre ?? ""}
+                          onChange={(event) => {
+                            const next = event.target.value || null;
+                            setGenre(next);
+                            loadCatalog(activeCatalogEntry, "", next, sort);
+                          }}
+                        >
+                          {!activeCatalogEntry.genre_required && <option value="">All</option>}
+                          {activeCatalogEntry.genres.map((option) => (
+                            <option key={option} value={option}>
+                              {option}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    )}
+                  </div>
+                )}
+
+                  <>
+                    <section className={`poster-grid${metaBusy ? "" : " fade-in"}`} key={metaBusy ? "loading" : "ready"}>
+                      {metaBusy &&
+                        Array.from({ length: 18 }, (_, i) => (
+                          <div key={`skeleton-${i}`} className="poster skeleton-poster">
+                            <span className="skeleton-art" />
+                            <span className="skeleton-line" />
+                            <span className="skeleton-line short" />
+                          </div>
+                        ))}
+                      {!metaBusy && shownMetas.map((meta) => (
+                        <button
+                          key={`${meta.type}-${meta.id}`}
+                          className={`poster${
+                            onlyAvailable && hasStreamAddon && availability[meta.id] === undefined ? " checking" : ""
+                          }`}
+                          onClick={() => openMeta(meta)}
+                          title={meta.name}
+                        >
+                          <PosterArt name={meta.name} poster={meta.poster} />
+                          <div className="poster-meta">
+                            <strong>{meta.name}</strong>
+                            <span>{meta.releaseInfo ?? meta.type}</span>
+                          </div>
+                        </button>
+                      ))}
+
+                      {!metaBusy && shownMetas.length === 0 && (
+                        <div className="empty">
+                          <div className="empty-mark">∅</div>
+                          <h3>Nothing here</h3>
+                          <p>Try another filter or catalog, or search all catalogs.</p>
+                        </div>
+                      )}
+                    </section>
+                    <div ref={sentinelRef} className="grid-sentinel">
+                      {hasMore && metas.length > 0 && <span className="muted">Loading more…</span>}
                     </div>
-                  )}
-                </section>
+                  </>
               </>
             )}
           </>
+        )}
+
+        {section === "search" && searchPage && (
+          <SearchPage query={searchPage.query} prefetched={searchPage.groups} onOpen={openMeta} />
         )}
 
         {section === "sources" && (
@@ -830,9 +1016,8 @@ export default function App() {
                 <p className="eyebrow">Add-on client</p>
                 <h2>Sources</h2>
                 <p className="hero-sub">
-                  Kotoba speaks the Stremio add-on protocol, so community add-ons and
-                  Asian-drama gateways all work. Nothing is bundled: only what you install
-                  appears here.
+                  Kotoba speaks the Stremio add-on protocol. Catalogs list shows and episodes;
+                  stream add-ons, which you add by URL, provide the video.
                 </p>
               </div>
             </section>
@@ -850,15 +1035,22 @@ export default function App() {
             </form>
 
             <div className="suggestions">
-              {SUGGESTED_ADDONS.map((suggestion) => (
-                <button
-                  key={suggestion.url}
-                  className="suggestion"
-                  onClick={() => setManifestUrl(suggestion.url)}
-                >
-                  + {suggestion.name}
-                </button>
-              ))}
+              {SUGGESTED_ADDONS.map((suggestion) => {
+                const installed = addons.some(
+                  (addon) => addon.base_url === suggestion.url.replace(/\/manifest\.json$/, ""),
+                );
+                return (
+                  <button
+                    key={suggestion.url}
+                    className={`suggestion${installed ? " installed" : ""}`}
+                    disabled={installed || installing}
+                    onClick={() => installAddonUrl(suggestion.url)}
+                    title={installed ? "Installed" : "Install"}
+                  >
+                    {installed ? "✓" : "+"} {suggestion.name}
+                  </button>
+                );
+              })}
             </div>
 
             <section className="addon-list">

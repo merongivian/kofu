@@ -7,7 +7,9 @@ use jp_tv_core::addons::{
 use base64::engine::general_purpose::STANDARD as b64_engine;
 use base64::Engine as B64Engine;
 use jp_tv_core::dictionary::{self, CatalogEntry as DictionaryCatalogEntry};
+use jp_tv_core::availability::{self, Availability};
 use jp_tv_core::identity::{self as media_identity, MediaIdentity};
+use jp_tv_core::japan_catalog::{self, JapanCatalog};
 use jp_tv_core::subtitle_sources::{self, SubtitleCandidate};
 use jp_tv_core::{
     mining, mpv, subtitles, Cue, DictionaryInfo, DictionaryStore, Engine, LookupResult, FileView, HlsServer, LineSelection, MineOutcome,
@@ -27,7 +29,11 @@ struct AppState {
     /// In-app playback (HLS transcode server), started on first use.
     hls: OnceCell<Arc<HlsServer>>,
     dictionaries: Arc<DictionaryStore>,
+    /// Built-in Japanese dramas / reality / films catalogs (no API key).
+    japan: Arc<JapanCatalog>,
     settings: RwLock<AppSettings>,
+    /// Per stream add-on source counts ("Has sources"), cached + pre-checked.
+    availability: Arc<Availability>,
     /// What each player session is playing, for subtitle search.
     sessions_identity: Mutex<std::collections::HashMap<String, PlayingIdentity>>,
     /// Identities of library files ("<info_hash>:<file_id>"), so a file first
@@ -56,6 +62,64 @@ struct AppSettings {
     /// Personal key from jimaku.cc/account, for downloading Japanese subtitles.
     #[serde(default)]
     jimaku_api_key: Option<String>,
+    /// The default catalogs were installed once; removing one later sticks.
+    #[serde(default)]
+    default_catalogs_installed: bool,
+    #[serde(default)]
+    japan_catalog_installed: bool,
+}
+
+/// Metadata-only catalogs (no video): Discover and exact-ID subtitle matching
+/// rely on them, so they are installed on first launch.
+const DEFAULT_CATALOGS: &[&str] = &[
+    "https://v3-cinemeta.strem.io/manifest.json",
+    "https://anime-kitsu.strem.fun/manifest.json",
+];
+
+async fn install_default_catalogs(app: AppHandle) {
+    let state = app.state::<AppState>();
+    state.japan.refresh_in_background();
+    if !state.settings.read().await.japan_catalog_installed {
+        {
+            let mut store = state.addons.write().await;
+            if !store.addons.iter().any(|a| a.base_url == japan_catalog::BASE_URL) {
+                // First, so its catalogs lead in Discover.
+                store.addons.insert(0, japan_catalog::addon());
+                let _ = store.save(&state.addons_path());
+            }
+        }
+        let mut settings = state.settings.write().await;
+        settings.japan_catalog_installed = true;
+        if let Ok(bytes) = serde_json::to_vec_pretty(&*settings) {
+            let _ = std::fs::write(state.settings_path(), bytes);
+        }
+        drop(settings);
+        let _ = app.emit("addons-changed", ());
+    }
+    if state.settings.read().await.default_catalogs_installed {
+        return;
+    }
+    let mut all_ok = true;
+    for url in DEFAULT_CATALOGS {
+        match addons::install(url).await {
+            Ok(addon) => {
+                let mut store = state.addons.write().await;
+                if !store.addons.iter().any(|a| a.base_url == addon.base_url) {
+                    store.insert(addon);
+                    let _ = store.save(&state.addons_path());
+                }
+            }
+            Err(_) => all_ok = false, // offline: try again next launch
+        }
+    }
+    if all_ok {
+        let mut settings = state.settings.write().await;
+        settings.default_catalogs_installed = true;
+        if let Ok(bytes) = serde_json::to_vec_pretty(&*settings) {
+            let _ = std::fs::write(state.settings_path(), bytes);
+        }
+    }
+    let _ = app.emit("addons-changed", ());
 }
 
 impl AppSettings {
@@ -266,19 +330,28 @@ async fn list_addons(state: tauri::State<'_, AppState>) -> Result<Vec<InstalledA
 
 #[tauri::command]
 async fn install_addon(
+    app: AppHandle,
     state: tauri::State<'_, AppState>,
     url: String,
 ) -> Result<InstalledAddon, String> {
-    let addon = addons::install(&url)
-        .await
-        .map_err(|err| format!("{err:#}"))?;
+    let addon = if url.trim() == japan_catalog::BASE_URL {
+        state.japan.refresh_in_background();
+        japan_catalog::addon()
+    } else {
+        addons::install(&url).await.map_err(|err| format!("{err:#}"))?
+    };
 
     let mut store = state.addons.write().await;
     store.insert(addon.clone());
     store
         .save(&state.addons_path())
         .map_err(|err| format!("{err:#}"))?;
+    drop(store);
 
+    // A new stream add-on: check the built-in catalogs against it.
+    if addon.manifest.provides(jp_tv_core::addons::ResourceKind::Stream) {
+        precheck_builtin(app);
+    }
     Ok(addon)
 }
 
@@ -288,7 +361,11 @@ async fn remove_addon(state: tauri::State<'_, AppState>, base_url: String) -> Re
     store.remove(&base_url);
     store
         .save(&state.addons_path())
-        .map_err(|err| format!("{err:#}"))
+        .map_err(|err| format!("{err:#}"))?;
+    drop(store);
+    // Its source counts no longer apply; nothing to re-check.
+    state.availability.drop_addon(&base_url).await;
+    Ok(())
 }
 
 #[tauri::command]
@@ -303,6 +380,10 @@ async fn addon_catalog(
     ty: String,
     id: String,
     search: Option<String>,
+    genre: Option<String>,
+    sort: Option<String>,
+    skip: Option<usize>,
+    only_available: Option<bool>,
 ) -> Result<Vec<MetaPreview>, String> {
     let addon = {
         let store = state.addons.read().await;
@@ -310,9 +391,152 @@ async fn addon_catalog(
     }
     .map_err(|err| format!("{err:#}"))?;
 
-    addons::fetch_catalog(&addon.base_url, &ty, &id, search.as_deref())
+    if addon.base_url == japan_catalog::BASE_URL {
+        state.japan.refresh_in_background();
+        // "Has sources": skip titles known to have none, so pages stay full.
+        let exclude = if only_available.unwrap_or(false) {
+            let addons = availability::stream_addons(&state.addons.read().await.addons);
+            let ids = state.japan.all_titles().await.into_iter().map(|(_, id)| id);
+            Some(state.availability.known_empty(ids, &addons).await)
+        } else {
+            None
+        };
+        let items = state
+            .japan
+            .catalog(&id, search.as_deref(), genre.as_deref(), sort.as_deref(), skip.unwrap_or(0), exclude.as_ref())
+            .await;
+        if items.is_empty() && search.is_none() && skip.unwrap_or(0) == 0 && state.japan.is_building().await {
+            return Err("Building the Japanese catalogs (first run only, a few minutes) — this list fills in as it goes. Try again shortly.".to_string());
+        }
+        return Ok(items);
+    }
+
+    let query = addons::CatalogQuery { search, genre, sort, skip: skip.unwrap_or(0) };
+    addons::fetch_catalog(&addon.base_url, &ty, &id, &query)
         .await
         .map_err(|err| format!("{err:#}"))
+}
+
+#[derive(serde::Deserialize)]
+struct AvailabilityQuery {
+    #[serde(rename = "type")]
+    ty: String,
+    id: String,
+}
+
+/// Source counts for titles on screen: cached counts, checking whatever is
+/// missing or stale. Titles not answered yet are left out of the result.
+#[tauri::command]
+async fn check_availability(
+    state: tauri::State<'_, AppState>,
+    items: Vec<AvailabilityQuery>,
+) -> Result<std::collections::HashMap<String, usize>, String> {
+    let addons = availability::stream_addons(&state.addons.read().await.addons);
+    if addons.is_empty() {
+        return Err("no stream add-on installed".to_string());
+    }
+    let items: Vec<(String, String)> = items.into_iter().map(|i| (i.ty, i.id)).collect();
+    Ok(state.availability.check_now(&items, &addons).await)
+}
+
+#[tauri::command]
+async fn availability_status(state: tauri::State<'_, AppState>) -> Result<availability::Progress, String> {
+    Ok(state.availability.progress().await)
+}
+
+/// Pre-check the built-in Japan catalogs against every stream add-on, in the
+/// background (only stale/missing counts; one pass at a time).
+fn precheck_builtin(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        let addons = availability::stream_addons(&state.addons.read().await.addons);
+        if addons.is_empty() {
+            return;
+        }
+        let titles = state.japan.all_titles().await;
+        let emitter = app.clone();
+        state
+            .availability
+            .precompute(titles, addons, move |progress| {
+                let _ = emitter.emit("availability-progress", &progress);
+            })
+            .await;
+    });
+}
+
+/// At startup: wait for the built-in catalogs to exist, then pre-check, and
+/// again daily (counts older than a week get refreshed).
+fn schedule_prechecks(app: AppHandle) {
+    tauri::async_runtime::spawn(async move {
+        let state = app.state::<AppState>();
+        state.availability.prune(&state.addons.read().await.addons).await;
+        for _ in 0..40 {
+            if !state.japan.is_building().await {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
+        }
+        loop {
+            precheck_builtin(app.clone());
+            tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
+        }
+    });
+}
+
+#[derive(Serialize)]
+struct SearchGroup {
+    catalog: CatalogEntry,
+    metas: Vec<MetaPreview>,
+}
+
+/// Search every searchable catalog at once (Stremio-style global search).
+/// Slow or failing add-ons are skipped after a timeout.
+#[tauri::command]
+async fn search_all(state: tauri::State<'_, AppState>, query: String) -> Result<Vec<SearchGroup>, String> {
+    let query = query.trim().to_string();
+    if query.is_empty() {
+        return Ok(Vec::new());
+    }
+    let catalogs: Vec<CatalogEntry> = state
+        .addons
+        .read()
+        .await
+        .catalogs()
+        .into_iter()
+        .filter(|c| c.searchable && !c.genre_required)
+        .collect();
+
+    let mut tasks = tokio::task::JoinSet::new();
+    for (index, catalog) in catalogs.into_iter().enumerate() {
+        let query = query.clone();
+        let japan = state.japan.clone();
+        tasks.spawn(async move {
+            let metas = if catalog.base_url == japan_catalog::BASE_URL {
+                Ok(japan.catalog(&catalog.id, Some(&query), None, None, 0, None).await)
+            } else {
+                let request = addons::CatalogQuery { search: Some(query), ..Default::default() };
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(12),
+                    addons::fetch_catalog(&catalog.base_url, &catalog.ty, &catalog.id, &request),
+                )
+                .await
+                {
+                    Ok(result) => result,
+                    Err(_) => Err(anyhow::anyhow!("timed out")),
+                }
+            };
+            (index, catalog, metas)
+        });
+    }
+    let mut groups = Vec::new();
+    while let Some(joined) = tasks.join_next().await {
+        let Ok((index, catalog, Ok(metas))) = joined else { continue };
+        if !metas.is_empty() {
+            groups.push((index, SearchGroup { catalog, metas: metas.into_iter().take(24).collect() }));
+        }
+    }
+    groups.sort_by_key(|(index, _)| *index); // add-on order, as in Discover
+    Ok(groups.into_iter().map(|(_, g)| g).collect())
 }
 
 /// Episode list for a series. Torrent add-ons answer per-episode ids only, so
@@ -329,6 +553,11 @@ async fn addon_meta(
     for addon in installed {
         let ty = ty.clone();
         let id = id.clone();
+        if addon.base_url == japan_catalog::BASE_URL {
+            let japan = state.japan.clone();
+            tasks.spawn(async move { japan.meta(&ty, &id).await });
+            continue;
+        }
         tasks.spawn(async move { addons::fetch_meta(&addon, &ty, &id).await });
     }
 
@@ -528,7 +757,13 @@ async fn get_settings(state: tauri::State<'_, AppState>) -> Result<AppSettings, 
 }
 
 #[tauri::command]
-async fn save_settings(state: tauri::State<'_, AppState>, settings: AppSettings) -> Result<(), String> {
+async fn save_settings(state: tauri::State<'_, AppState>, mut settings: AppSettings) -> Result<(), String> {
+    // Internal flags aren't edited by the UI; keep them.
+    {
+        let current = state.settings.read().await;
+        settings.default_catalogs_installed = current.default_catalogs_installed;
+        settings.japan_catalog_installed = current.japan_catalog_installed;
+    }
     let bytes = serde_json::to_vec_pretty(&settings).map_err(|err| err.to_string())?;
     std::fs::write(state.settings_path(), bytes).map_err(|err| err.to_string())?;
     *state.settings.write().await = settings;
@@ -1100,10 +1335,23 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
-            let addons = AddonStore::load(&data_dir.join("addons.json"));
+            let mut addons = AddonStore::load(&data_dir.join("addons.json"));
+            // The built-in add-on ships with the app: always use the current
+            // manifest, not the copy saved at install time (which may predate
+            // features like paging and filters).
+            let mut refreshed = false;
+            for addon in addons.addons.iter_mut().filter(|a| a.base_url == japan_catalog::BASE_URL) {
+                addon.manifest = japan_catalog::addon().manifest;
+                refreshed = true;
+            }
+            if refreshed {
+                let _ = addons.save(&data_dir.join("addons.json"));
+            }
             let mining = MiningStore::load(&data_dir.join("mining").join("cards.json"));
             let dictionaries = Arc::new(DictionaryStore::open(&data_dir.join("dictionaries.db"))?);
             let settings = AppSettings::load(&data_dir.join("settings.json"));
+            let japan = JapanCatalog::open(japan_catalog::cache_path(&data_dir));
+            let availability = Availability::open(data_dir.join("availability.json"));
             let identities = std::fs::read(data_dir.join("identities.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -1116,10 +1364,14 @@ pub fn run() {
                 player: Mutex::new(None),
                 hls: OnceCell::new(),
                 dictionaries,
+                japan,
                 settings: RwLock::new(settings),
                 sessions_identity: Mutex::new(Default::default()),
+                availability,
                 library_identities: Mutex::new(identities),
             });
+            tauri::async_runtime::spawn(install_default_catalogs(app.handle().clone()));
+            schedule_prechecks(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1132,6 +1384,9 @@ pub fn run() {
             remove_addon,
             addon_catalogs,
             addon_catalog,
+            search_all,
+            check_availability,
+            availability_status,
             addon_meta,
             addon_streams,
             play_stream,

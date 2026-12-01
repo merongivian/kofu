@@ -48,7 +48,7 @@ async fn main() -> anyhow::Result<()> {
                 &catalog_addon.base_url,
                 &catalog.ty,
                 &catalog.id,
-                None,
+                &addons::CatalogQuery::default(),
             )
             .await?;
             for meta in metas.iter().take(5) {
@@ -67,7 +67,7 @@ async fn main() -> anyhow::Result<()> {
             "\n== search [{}/{}] for \"love\"",
             catalog.ty, catalog.id
         );
-        match addons::fetch_catalog(&addon.base_url, &catalog.ty, &catalog.id, Some("love")).await {
+        match addons::fetch_catalog(&addon.base_url, &catalog.ty, &catalog.id, &addons::CatalogQuery { search: Some("love".into()), ..Default::default() }).await {
             Ok(metas) => {
                 for meta in metas.iter().take(5) {
                     println!("   {} ({})", meta.name, meta.id);

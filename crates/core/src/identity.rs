@@ -37,6 +37,8 @@ pub struct MediaIdentity {
     pub kitsu: Option<u64>,
     pub anilist: Option<u64>,
     pub mal: Option<u64>,
+    #[serde(default)]
+    pub tvmaze: Option<u64>,
     /// Season as the catalog numbers it (IMDb/TVDB season for series).
     pub season: Option<u32>,
     /// Episode within the season / within the AniList-Kitsu entry for anime.
@@ -70,6 +72,12 @@ impl MediaIdentity {
                 identity.kind = MediaKind::Anime;
                 identity.kitsu = id.parse().ok();
                 identity.episode = rest.first().and_then(|e| e.parse().ok());
+            }
+            ["tvmaze", id, rest @ ..] => {
+                identity.tvmaze = id.parse().ok();
+                identity.season = rest.first().and_then(|s| s.parse().ok());
+                identity.episode = rest.get(1).and_then(|e| e.parse().ok());
+                identity.kind = MediaKind::Series;
             }
             [imdb, season, episode] if imdb.starts_with("tt") => {
                 identity.imdb = Some(imdb.to_string());
@@ -255,6 +263,18 @@ async fn resolve_ids(mut identity: MediaIdentity) -> MediaIdentity {
         return identity;
     }
 
+    // TVmaze-only shows (from the built-in Japan catalog): TVmaze knows the
+    // IMDb/TVDB ids when they exist.
+    if let (Some(tvmaze), None) = (identity.tvmaze, &identity.imdb) {
+        if let Ok(show) = get_json(&format!("https://api.tvmaze.com/shows/{tvmaze}")).await {
+            identity.imdb = show["externals"]["imdb"].as_str().map(str::to_string);
+            identity.tvdb = identity.tvdb.or_else(|| as_u64(&show["externals"]["thetvdb"]));
+            if identity.title.is_empty() {
+                identity.title = show["name"].as_str().unwrap_or_default().to_string();
+            }
+        }
+    }
+
     // IMDb title: is it anime? ARM knows; otherwise Cinemeta gives TMDB/TVDB.
     if let Some(imdb) = identity.imdb.clone() {
         if let Ok(Value::Array(entries)) = get_json(&format!("https://arm.haglund.dev/api/v2/imdb?id={imdb}")).await {
@@ -307,6 +327,9 @@ mod tests {
 
         let id = MediaIdentity::from_stremio("series", "tt0877057", Some("tt0877057:1:3"), "Death Note");
         assert_eq!((id.imdb.as_deref(), id.season, id.episode), (Some("tt0877057"), Some(1), Some(3)));
+
+        let id = MediaIdentity::from_stremio("series", "tvmaze:8722", Some("tvmaze:8722:2:3"), "Terrace House");
+        assert_eq!((id.tvmaze, id.season, id.episode), (Some(8722), Some(2), Some(3)));
 
         let id = MediaIdentity::from_stremio("movie", "tt0245429", None, "Spirited Away");
         assert_eq!((id.kind, id.imdb.as_deref(), id.episode), (MediaKind::Movie, Some("tt0245429"), None));

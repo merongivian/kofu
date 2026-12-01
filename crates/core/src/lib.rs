@@ -4,11 +4,13 @@
 //! later, a remote/companion client that just consumes the HTTP stream.
 
 pub mod addons;
+pub mod availability;
 pub mod deinflect;
 pub mod dictionary;
 pub mod engine;
 pub mod hls;
 pub mod identity;
+pub mod japan_catalog;
 pub mod media;
 pub mod mining;
 pub mod mpv;
