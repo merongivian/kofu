@@ -234,7 +234,42 @@ pub async fn resolve(identity: MediaIdentity) -> MediaIdentity {
             identity.alt_titles = titles;
         }
     }
+    // Live action: subtitle archives name dramas in Japanese (あまちゃん), so
+    // fetch the Japanese and English names Wikidata keeps for the IMDb id.
+    if let (Some(imdb), None, true) = (identity.imdb.clone(), identity.anilist, identity.alt_titles.is_empty()) {
+        if let Ok(titles) = wikidata_titles(&imdb).await {
+            identity.alt_titles = titles;
+        }
+    }
     identity
+}
+
+/// Japanese and English labels and aliases of the Wikidata item for an IMDb id.
+async fn wikidata_titles(imdb: &str) -> Result<Vec<String>> {
+    const API: &str = "https://www.wikidata.org/w/api.php";
+    let search = get_json(&format!(
+        "{API}?action=query&list=search&srsearch=haswbstatement:P345={imdb}&srlimit=1&format=json"
+    ))
+    .await?;
+    let Some(item) = search["query"]["search"][0]["title"].as_str() else { return Ok(Vec::new()) };
+    let body = get_json(&format!(
+        "{API}?action=wbgetentities&ids={item}&props=labels|aliases&languages=ja|en&format=json"
+    ))
+    .await?;
+    let entity = &body["entities"][item];
+    let mut titles = Vec::new();
+    for lang in ["ja", "en"] {
+        if let Some(label) = entity["labels"][lang]["value"].as_str() {
+            titles.push(label.to_string());
+        }
+        for alias in entity["aliases"][lang].as_array().into_iter().flatten() {
+            if let Some(alias) = alias["value"].as_str() {
+                titles.push(alias.to_string());
+            }
+        }
+    }
+    titles.dedup();
+    Ok(titles)
 }
 
 async fn resolve_ids(mut identity: MediaIdentity) -> MediaIdentity {

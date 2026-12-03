@@ -193,6 +193,9 @@ pub struct MetaDetail {
     pub ty: String,
     #[serde(default)]
     pub name: String,
+    /// What the show is about.
+    #[serde(default)]
+    pub description: Option<String>,
     #[serde(default, deserialize_with = "null_to_default")]
     pub videos: Vec<VideoEntry>,
 }
@@ -234,6 +237,10 @@ pub struct StreamResult {
     pub filename: Option<String>,
     pub video_size: Option<u64>,
     pub source_label: Option<String>,
+    /// Japanese audio or not, from the release name.
+    pub audio: crate::release::Audio,
+    /// Audio and subtitle languages named in the release.
+    pub languages: crate::release::Languages,
 }
 
 // ---------------------------------------------------------------- manifest ---
@@ -548,6 +555,8 @@ pub async fn fetch_streams(
                 .map(str::to_string)
         });
 
+        let languages = crate::release::languages(&format!("{title}\n{}", hints.filename.as_deref().unwrap_or("")));
+        let audio = languages.verdict();
         out.push(StreamResult {
             addon_id: addon.manifest.id.clone(),
             addon_name: addon.manifest.name.clone(),
@@ -561,6 +570,8 @@ pub async fn fetch_streams(
             filename: hints.filename,
             video_size: hints.video_size,
             source_label,
+            audio,
+            languages,
         });
     }
 

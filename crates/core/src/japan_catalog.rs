@@ -4,8 +4,14 @@
 //!   series from its full index, ranked by TVmaze's popularity weight.
 //! * Reality & Variety — Wikidata (reality / variety / talk / game shows made
 //!   in Japan) plus TVmaze's Japanese reality/variety/talk/documentary shows.
-//! * Films — Wikidata: Japanese-language films made in Japan (not anime, not
-//!   English-language co-productions), ranked by Wikipedia coverage.
+//! * Films — Wikidata: films made (or co-made) in Japan whose only original
+//!   language is Japanese (not anime), ranked by Wikipedia coverage.
+//!
+//! The rule everywhere is "the audio is Japanese": a French film with a few
+//! Japanese scenes is out, a Japan–France co-production in Japanese is in.
+//! TVmaze tags shows with a single language, so its shows are cross-checked
+//! against Wikidata's original languages and dropped when Wikidata lists any
+//! other language.
 //!
 //! Everything is cached in one JSON file and refreshed weekly in the
 //! background; the TVmaze crawl (~300 requests, rate-limited) saves progress
@@ -37,7 +43,7 @@ pub const FILTERS: &[&str] = &["2020s", "2010s", "2000s", "1990s", "Older"];
 /// The built-in catalogs' orders (first = default).
 pub const SORTS: &[&str] = &["Popular", "Newest", "Oldest", "A–Z"];
 /// Bump when cached items need re-fetching (e.g. new poster sources).
-const DATA_VERSION: u32 = 2;
+const DATA_VERSION: u32 = 3;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Item {
@@ -84,6 +90,11 @@ struct Data {
     tvmaze_dramas_partial: Vec<Item>,
     #[serde(default)]
     tvmaze_reality_partial: Vec<Item>,
+    /// TVmaze shows Wikidata lists with a non-Japanese original language.
+    #[serde(default)]
+    foreign: Vec<String>,
+    #[serde(default)]
+    foreign_at: u64,
 }
 
 pub struct JapanCatalog {
@@ -169,6 +180,7 @@ impl JapanCatalog {
                     item.poster = Some(format!("https://images.metahub.space/poster/medium/{}/img", item.id));
                 }
             }
+            data.foreign_at = 0; // v3: language cross-check
             data.version = DATA_VERSION;
         }
         Arc::new(Self { path, data: RwLock::new(data), refreshing: Mutex::new(()) })
@@ -234,7 +246,44 @@ impl JapanCatalog {
         if crawling || now().saturating_sub(tvmaze_at) > REFRESH_AFTER.as_secs() {
             self.crawl_tvmaze().await?;
         }
+        let (tvmaze_at, foreign_at) = {
+            let data = self.data.read().await;
+            (data.tvmaze_at, data.foreign_at)
+        };
+        if tvmaze_at > 0 && (tvmaze_at > foreign_at || now().saturating_sub(foreign_at) > REFRESH_AFTER.as_secs()) {
+            self.check_languages().await;
+        }
         Ok(())
+    }
+
+    /// Ask Wikidata which TVmaze shows have a non-Japanese original language.
+    async fn check_languages(&self) {
+        let ids: Vec<String> = {
+            let data = self.data.read().await;
+            let mut seen = std::collections::HashSet::new();
+            data.dramas
+                .iter()
+                .chain(&data.reality_tvmaze)
+                .filter(|item| item.id.starts_with("tt") && seen.insert(item.id.clone()))
+                .map(|item| item.id.clone())
+                .collect()
+        };
+        let mut foreign = Vec::new();
+        for chunk in ids.chunks(100) {
+            match foreign_language(chunk).await {
+                Ok(found) => foreign.extend(found),
+                Err(err) => {
+                    eprintln!("wikidata languages: {err:#}");
+                    return; // try again next refresh
+                }
+            }
+            tokio::time::sleep(Duration::from_secs(1)).await; // one query at a time
+        }
+        let mut data = self.data.write().await;
+        data.foreign = foreign;
+        data.foreign_at = now();
+        drop(data);
+        self.save().await;
     }
 
     /// Walk TVmaze's whole show index, keeping Japanese live-action shows.
@@ -307,21 +356,8 @@ impl JapanCatalog {
         data.tvmaze_at == 0 || data.wikidata_at == 0
     }
 
-    /// Every title in the built-in catalogs as (type, id), for pre-checking sources.
-    pub async fn all_titles(&self) -> Vec<(String, String)> {
-        let data = self.data.read().await;
-        let mut seen = std::collections::HashSet::new();
-        [&data.dramas, &data.reality, &data.films]
-            .iter()
-            .flat_map(|list| list.iter())
-            .filter(|item| seen.insert(item.id.clone()))
-            .map(|item| (item.ty.clone(), item.id.clone()))
-            .collect()
-    }
-
     /// One page of a catalog. `filter` is one of [`FILTERS`], `sort` one of
-    /// [`SORTS`] (default: popularity). Ids in `exclude` (known to have no
-    /// sources) are skipped, so filtered pages stay full.
+    /// [`SORTS`] (default: popularity).
     pub async fn catalog(
         &self,
         id: &str,
@@ -329,9 +365,9 @@ impl JapanCatalog {
         filter: Option<&str>,
         sort: Option<&str>,
         skip: usize,
-        exclude: Option<&std::collections::HashSet<String>>,
     ) -> Vec<MetaPreview> {
         let data = self.data.read().await;
+        let foreign: std::collections::HashSet<&str> = data.foreign.iter().map(String::as_str).collect();
         let items: &[Item] = match id {
             "jp.dramas" => &data.dramas,
             "jp.reality" => &data.reality,
@@ -361,7 +397,9 @@ impl JapanCatalog {
                 }
             })
             .filter(|item| filter.is_none() || era(item))
-            .filter(|item| exclude.is_none_or(|ids| !ids.contains(&item.id)))
+            .filter(|item| !foreign.contains(item.id.as_str()))
+            // Stream add-ons look titles up by IMDb id; without one, nothing can play.
+            .filter(|item| item.id.starts_with("tt"))
             .collect();
         // Stable sorts: ties keep popularity order. Unknown years go last.
         match sort {
@@ -429,18 +467,23 @@ impl JapanCatalog {
                 id: id.to_string(),
                 ty: ty.to_string(),
                 name: body["name"].as_str().unwrap_or("").to_string(),
+                description: body["summary"].as_str().map(strip_html).filter(|s| !s.is_empty()),
                 videos,
             });
         }
         if id.starts_with("wikidata:") {
             let data = self.data.read().await;
-            let name = [&data.dramas, &data.reality, &data.films]
+            let item = [&data.dramas, &data.reality, &data.films]
                 .iter()
                 .flat_map(|list| list.iter())
-                .find(|item| item.id == id)
-                .map(|item| item.name.clone())
-                .unwrap_or_default();
-            return Ok(MetaDetail { id: id.to_string(), ty: ty.to_string(), name, videos: Vec::new() });
+                .find(|item| item.id == id);
+            return Ok(MetaDetail {
+                id: id.to_string(),
+                ty: ty.to_string(),
+                name: item.map(|i| i.name.clone()).unwrap_or_default(),
+                description: item.and_then(|i| i.description.clone()),
+                videos: Vec::new(),
+            });
         }
         Ok(MetaDetail::default())
     }
@@ -461,13 +504,15 @@ async fn imdb_meta(ty: &str, imdb: &str) -> Result<MetaDetail> {
         let meta: MetaDetail = serde_json::from_value::<MetaDetail>(body["meta"].clone())?.normalized();
         anyhow::Ok(meta)
     };
-    if let Ok(meta) = cinemeta.await {
+    let cinemeta = cinemeta.await.ok();
+    if let Some(meta) = &cinemeta {
         if !meta.videos.is_empty() || ty == "movie" {
-            return Ok(meta);
+            return Ok(meta.clone());
         }
     }
+    let cinemeta_description = cinemeta.and_then(|meta| meta.description);
     if ty == "movie" {
-        return Ok(MetaDetail { id: imdb.to_string(), ty: ty.to_string(), ..Default::default() });
+        return Ok(MetaDetail { id: imdb.to_string(), ty: ty.to_string(), description: cinemeta_description, ..Default::default() });
     }
 
     // TVmaze knows many Japanese dramas Cinemeta lacks episodes for.
@@ -509,6 +554,8 @@ async fn imdb_meta(ty: &str, imdb: &str) -> Result<MetaDetail> {
         id: imdb.to_string(),
         ty: ty.to_string(),
         name: show["name"].as_str().unwrap_or_default().to_string(),
+        description: cinemeta_description
+            .or_else(|| show["summary"].as_str().map(strip_html).filter(|s| !s.is_empty())),
         videos,
     })
 }
@@ -640,6 +687,22 @@ where
     }
 }
 
+/// Of `ids` (IMDb), those whose Wikidata entry lists an original language
+/// other than Japanese.
+async fn foreign_language(ids: &[String]) -> Result<Vec<String>> {
+    let values: Vec<String> = ids.iter().map(|id| format!("\"{id}\"")).collect();
+    let rows = sparql(&format!(
+        r#"SELECT DISTINCT ?imdb WHERE {{
+          VALUES ?imdb {{ {} }}
+          ?item wdt:P345 ?imdb; wdt:P364|wdt:P407 ?language.
+          FILTER(?language != wd:Q5287)
+        }}"#,
+        values.join(" ")
+    ))
+    .await?;
+    Ok(rows.iter().filter_map(|row| binding(row, "imdb")).collect())
+}
+
 async fn sparql(query: &str) -> Result<Vec<Value>> {
     let response = client()?
         .get("https://query.wikidata.org/sparql")
@@ -702,6 +765,8 @@ async fn wikidata_reality() -> Result<Vec<Item>> {
         r#"SELECT ?item ?itemLabel ?ja ?imdb ?image ?date ?links ?description WHERE {
           VALUES ?genre { wd:Q182415 wd:Q1257444 wd:Q622812 wd:Q217101 }
           ?item wdt:P136 ?genre; wdt:P495 wd:Q17; wikibase:sitelinks ?links.
+          # Japanese audio: no other original language listed.
+          FILTER NOT EXISTS { ?item wdt:P364|wdt:P407 ?other FILTER(?other != wd:Q5287) }
           OPTIONAL { ?item wdt:P345 ?imdb }
           OPTIONAL { ?item wdt:P18 ?image }
           OPTIONAL { ?item wdt:P580 ?date }
@@ -721,7 +786,8 @@ async fn wikidata_films() -> Result<Vec<Item>> {
           FILTER(?links > 6)
           ?item wdt:P345 ?imdb.
           FILTER NOT EXISTS { ?item wdt:P136 wd:Q1107 }
-          FILTER NOT EXISTS { ?item wdt:P364 wd:Q1860 }
+          # Japanese audio: Japanese is the only original language.
+          FILTER NOT EXISTS { ?item wdt:P364 ?other FILTER(?other != wd:Q5287) }
           OPTIONAL { ?item wdt:P577 ?released }
           OPTIONAL { ?item rdfs:label ?ja FILTER(LANG(?ja) = "ja") }
           SERVICE wikibase:label { bd:serviceParam wikibase:language "en,ja". }

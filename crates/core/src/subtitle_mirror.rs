@@ -107,7 +107,7 @@ fn normalize(text: &str) -> String {
 }
 
 /// 0..=100 similarity between a folder name and a title.
-fn score(folder: &str, title: &str) -> u32 {
+pub(crate) fn score(folder: &str, title: &str) -> u32 {
     let (a, b) = (normalize(folder), normalize(title));
     if a.is_empty() || b.is_empty() {
         return 0;

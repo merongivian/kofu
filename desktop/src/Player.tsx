@@ -55,6 +55,7 @@ type Hover = {
 };
 
 const MINE_KEY = "b";
+const SUBTITLE_SOURCES: Record<string, string> = { jimaku: "Jimaku", kitsunekko: "Kitsunekko", "jp-subtitles": "JP-Subtitles" };
 const SUBTITLE_FILE = /\.(ass|ssa|srt|vtt)$/i;
 
 function formatTime(seconds: number): string {
@@ -269,7 +270,7 @@ export default function Player({
         setCandidates(found);
         if (autoLoad && found.length) await loadSubtitle(found[0]);
         if (autoLoad && !found.length) {
-          showToast(`No Japanese subtitles on Jimaku for ${result.label}`, true);
+          showToast(`No Japanese subtitles found for ${result.label}`, true);
         }
       } catch (err) {
         setSubsError(String(err));
@@ -281,7 +282,7 @@ export default function Player({
     [loadSubtitle, session.id, showToast],
   );
 
-  // No Japanese track in the file: fetch subtitles from Jimaku automatically.
+  // No Japanese track in the file: fetch subtitles automatically.
   useEffect(() => {
     let alive = true;
     (async () => {
@@ -293,7 +294,7 @@ export default function Player({
       const hasKey = Boolean(settings?.jimaku_api_key);
       if (!alive) return;
       setHasJimakuKey(hasKey);
-      // Free mirror always; Jimaku too when a key is set.
+      // Free sources always; Jimaku too when a key is set.
       if (initial.subtitle == null) await searchSubtitles(null, true);
     })();
     return () => {
@@ -805,7 +806,7 @@ export default function Player({
                     >
                       <span className="subs-name">{candidate.file_name}</span>
                       <span className="muted subs-meta">
-                        <span className="subs-source">{candidate.source === "jimaku" ? "Jimaku" : "Kitsunekko"}</span>
+                        <span className="subs-source">{SUBTITLE_SOURCES[candidate.source] ?? candidate.source}</span>
                         {subsBusy === candidate.url
                           ? "loading…"
                           : loadedSub === candidate.url

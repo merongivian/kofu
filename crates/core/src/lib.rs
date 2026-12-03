@@ -4,7 +4,7 @@
 //! later, a remote/companion client that just consumes the HTTP stream.
 
 pub mod addons;
-pub mod availability;
+pub mod anime_catalog;
 pub mod deinflect;
 pub mod dictionary;
 pub mod engine;
@@ -14,8 +14,10 @@ pub mod japan_catalog;
 pub mod media;
 pub mod mining;
 pub mod mpv;
+pub mod release;
 pub mod subsync;
 pub mod subtitle_mirror;
+pub mod subtitle_repo;
 pub mod subtitle_sources;
 pub mod subtitles;
 

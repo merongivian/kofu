@@ -7,8 +7,8 @@ use jp_tv_core::addons::{
 use base64::engine::general_purpose::STANDARD as b64_engine;
 use base64::Engine as B64Engine;
 use jp_tv_core::dictionary::{self, CatalogEntry as DictionaryCatalogEntry};
-use jp_tv_core::availability::{self, Availability};
 use jp_tv_core::identity::{self as media_identity, MediaIdentity};
+use jp_tv_core::anime_catalog::{self, AnimeCatalog};
 use jp_tv_core::japan_catalog::{self, JapanCatalog};
 use jp_tv_core::subtitle_sources::{self, SubtitleCandidate};
 use jp_tv_core::{
@@ -31,9 +31,8 @@ struct AppState {
     dictionaries: Arc<DictionaryStore>,
     /// Built-in Japanese dramas / reality / films catalogs (no API key).
     japan: Arc<JapanCatalog>,
+    anime: Arc<AnimeCatalog>,
     settings: RwLock<AppSettings>,
-    /// Per stream add-on source counts ("Has sources"), cached + pre-checked.
-    availability: Arc<Availability>,
     /// What each player session is playing, for subtitle search.
     sessions_identity: Mutex<std::collections::HashMap<String, PlayingIdentity>>,
     /// Identities of library files ("<info_hash>:<file_id>"), so a file first
@@ -67,14 +66,25 @@ struct AppSettings {
     default_catalogs_installed: bool,
     #[serde(default)]
     japan_catalog_installed: bool,
+    #[serde(default)]
+    anime_catalog_installed: bool,
+    /// The Kitsu add-on (replaced by the built-in anime catalog) was removed.
+    #[serde(default)]
+    kitsu_removed: bool,
 }
 
 /// Metadata-only catalogs (no video): Discover and exact-ID subtitle matching
 /// rely on them, so they are installed on first launch.
-const DEFAULT_CATALOGS: &[&str] = &[
-    "https://v3-cinemeta.strem.io/manifest.json",
-    "https://anime-kitsu.strem.fun/manifest.json",
-];
+const DEFAULT_CATALOGS: &[&str] = &["https://v3-cinemeta.strem.io/manifest.json"];
+
+/// The Kitsu add-on, superseded by the built-in anime catalog.
+const KITSU_ADDON: &str = "https://anime-kitsu.strem.fun";
+
+fn save_settings_file(state: &AppState, settings: &AppSettings) {
+    if let Ok(bytes) = serde_json::to_vec_pretty(settings) {
+        let _ = std::fs::write(state.settings_path(), bytes);
+    }
+}
 
 async fn install_default_catalogs(app: AppHandle) {
     let state = app.state::<AppState>();
@@ -96,6 +106,34 @@ async fn install_default_catalogs(app: AppHandle) {
         drop(settings);
         let _ = app.emit("addons-changed", ());
     }
+
+    // Built-in anime catalog (once), replacing the Kitsu add-on (once).
+    state.anime.refresh_in_background();
+    let (install_anime, drop_kitsu) = {
+        let settings = state.settings.read().await;
+        (!settings.anime_catalog_installed, !settings.kitsu_removed)
+    };
+    if install_anime || drop_kitsu {
+        {
+            let mut store = state.addons.write().await;
+            if drop_kitsu {
+                store.addons.retain(|a| !a.base_url.starts_with(KITSU_ADDON));
+            }
+            if install_anime && !store.addons.iter().any(|a| a.base_url == anime_catalog::BASE_URL) {
+                // Right after the Japan catalogs in Discover.
+                let at = store.addons.iter().position(|a| a.base_url == japan_catalog::BASE_URL).map_or(0, |i| i + 1);
+                store.addons.insert(at, anime_catalog::addon());
+            }
+            let _ = store.save(&state.addons_path());
+        }
+        let mut settings = state.settings.write().await;
+        settings.anime_catalog_installed = true;
+        settings.kitsu_removed = true;
+        save_settings_file(&state, &settings);
+        drop(settings);
+        let _ = app.emit("addons-changed", ());
+    }
+
     if state.settings.read().await.default_catalogs_installed {
         return;
     }
@@ -330,13 +368,14 @@ async fn list_addons(state: tauri::State<'_, AppState>) -> Result<Vec<InstalledA
 
 #[tauri::command]
 async fn install_addon(
-    app: AppHandle,
     state: tauri::State<'_, AppState>,
     url: String,
 ) -> Result<InstalledAddon, String> {
     let addon = if url.trim() == japan_catalog::BASE_URL {
         state.japan.refresh_in_background();
         japan_catalog::addon()
+    } else if url.trim() == anime_catalog::BASE_URL {
+        anime_catalog::addon()
     } else {
         addons::install(&url).await.map_err(|err| format!("{err:#}"))?
     };
@@ -348,10 +387,6 @@ async fn install_addon(
         .map_err(|err| format!("{err:#}"))?;
     drop(store);
 
-    // A new stream add-on: check the built-in catalogs against it.
-    if addon.manifest.provides(jp_tv_core::addons::ResourceKind::Stream) {
-        precheck_builtin(app);
-    }
     Ok(addon)
 }
 
@@ -362,9 +397,6 @@ async fn remove_addon(state: tauri::State<'_, AppState>, base_url: String) -> Re
     store
         .save(&state.addons_path())
         .map_err(|err| format!("{err:#}"))?;
-    drop(store);
-    // Its source counts no longer apply; nothing to re-check.
-    state.availability.drop_addon(&base_url).await;
     Ok(())
 }
 
@@ -383,7 +415,6 @@ async fn addon_catalog(
     genre: Option<String>,
     sort: Option<String>,
     skip: Option<usize>,
-    only_available: Option<bool>,
 ) -> Result<Vec<MetaPreview>, String> {
     let addon = {
         let store = state.addons.read().await;
@@ -393,94 +424,27 @@ async fn addon_catalog(
 
     if addon.base_url == japan_catalog::BASE_URL {
         state.japan.refresh_in_background();
-        // "Has sources": skip titles known to have none, so pages stay full.
-        let exclude = if only_available.unwrap_or(false) {
-            let addons = availability::stream_addons(&state.addons.read().await.addons);
-            let ids = state.japan.all_titles().await.into_iter().map(|(_, id)| id);
-            Some(state.availability.known_empty(ids, &addons).await)
-        } else {
-            None
-        };
         let items = state
             .japan
-            .catalog(&id, search.as_deref(), genre.as_deref(), sort.as_deref(), skip.unwrap_or(0), exclude.as_ref())
+            .catalog(&id, search.as_deref(), genre.as_deref(), sort.as_deref(), skip.unwrap_or(0))
             .await;
         if items.is_empty() && search.is_none() && skip.unwrap_or(0) == 0 && state.japan.is_building().await {
             return Err("Building the Japanese catalogs (first run only, a few minutes) — this list fills in as it goes. Try again shortly.".to_string());
         }
         return Ok(items);
     }
+    if addon.base_url == anime_catalog::BASE_URL {
+        return state
+            .anime
+            .catalog(search.as_deref(), genre.as_deref(), sort.as_deref(), skip.unwrap_or(0))
+            .await
+            .map_err(|err| format!("{err:#}"));
+    }
 
     let query = addons::CatalogQuery { search, genre, sort, skip: skip.unwrap_or(0) };
     addons::fetch_catalog(&addon.base_url, &ty, &id, &query)
         .await
         .map_err(|err| format!("{err:#}"))
-}
-
-#[derive(serde::Deserialize)]
-struct AvailabilityQuery {
-    #[serde(rename = "type")]
-    ty: String,
-    id: String,
-}
-
-/// Source counts for titles on screen: cached counts, checking whatever is
-/// missing or stale. Titles not answered yet are left out of the result.
-#[tauri::command]
-async fn check_availability(
-    state: tauri::State<'_, AppState>,
-    items: Vec<AvailabilityQuery>,
-) -> Result<std::collections::HashMap<String, usize>, String> {
-    let addons = availability::stream_addons(&state.addons.read().await.addons);
-    if addons.is_empty() {
-        return Err("no stream add-on installed".to_string());
-    }
-    let items: Vec<(String, String)> = items.into_iter().map(|i| (i.ty, i.id)).collect();
-    Ok(state.availability.check_now(&items, &addons).await)
-}
-
-#[tauri::command]
-async fn availability_status(state: tauri::State<'_, AppState>) -> Result<availability::Progress, String> {
-    Ok(state.availability.progress().await)
-}
-
-/// Pre-check the built-in Japan catalogs against every stream add-on, in the
-/// background (only stale/missing counts; one pass at a time).
-fn precheck_builtin(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let state = app.state::<AppState>();
-        let addons = availability::stream_addons(&state.addons.read().await.addons);
-        if addons.is_empty() {
-            return;
-        }
-        let titles = state.japan.all_titles().await;
-        let emitter = app.clone();
-        state
-            .availability
-            .precompute(titles, addons, move |progress| {
-                let _ = emitter.emit("availability-progress", &progress);
-            })
-            .await;
-    });
-}
-
-/// At startup: wait for the built-in catalogs to exist, then pre-check, and
-/// again daily (counts older than a week get refreshed).
-fn schedule_prechecks(app: AppHandle) {
-    tauri::async_runtime::spawn(async move {
-        let state = app.state::<AppState>();
-        state.availability.prune(&state.addons.read().await.addons).await;
-        for _ in 0..40 {
-            if !state.japan.is_building().await {
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_secs(15)).await;
-        }
-        loop {
-            precheck_builtin(app.clone());
-            tokio::time::sleep(std::time::Duration::from_secs(24 * 3600)).await;
-        }
-    });
 }
 
 #[derive(Serialize)]
@@ -510,9 +474,12 @@ async fn search_all(state: tauri::State<'_, AppState>, query: String) -> Result<
     for (index, catalog) in catalogs.into_iter().enumerate() {
         let query = query.clone();
         let japan = state.japan.clone();
+        let anime = state.anime.clone();
         tasks.spawn(async move {
             let metas = if catalog.base_url == japan_catalog::BASE_URL {
-                Ok(japan.catalog(&catalog.id, Some(&query), None, None, 0, None).await)
+                Ok(japan.catalog(&catalog.id, Some(&query), None, None, 0).await)
+            } else if catalog.base_url == anime_catalog::BASE_URL {
+                anime.catalog(Some(&query), None, None, 0).await
             } else {
                 let request = addons::CatalogQuery { search: Some(query), ..Default::default() };
                 match tokio::time::timeout(
@@ -558,17 +525,32 @@ async fn addon_meta(
             tasks.spawn(async move { japan.meta(&ty, &id).await });
             continue;
         }
+        if addon.base_url == anime_catalog::BASE_URL {
+            if id.starts_with("kitsu:") {
+                let anime = state.anime.clone();
+                tasks.spawn(async move { anime.meta(&id).await });
+            }
+            continue;
+        }
         tasks.spawn(async move { addons::fetch_meta(&addon, &ty, &id).await });
     }
 
     // Add-ons disagree about episode numbering, so take the richest answer
     // instead of trusting install order.
     let mut best = MetaDetail::default();
+    let mut description = None;
     while let Some(joined) = tasks.join_next().await {
         let Ok(Ok(meta)) = joined else { continue };
-        if meta.videos.len() > best.videos.len() {
+        // Movies have no episodes: keep any answer's synopsis regardless.
+        if description.is_none() {
+            description = meta.description.clone();
+        }
+        if meta.videos.len() > best.videos.len() || (best.name.is_empty() && !meta.name.is_empty()) {
             best = meta;
         }
+    }
+    if best.description.is_none() {
+        best.description = description;
     }
 
     Ok(best)
@@ -763,6 +745,8 @@ async fn save_settings(state: tauri::State<'_, AppState>, mut settings: AppSetti
         let current = state.settings.read().await;
         settings.default_catalogs_installed = current.default_catalogs_installed;
         settings.japan_catalog_installed = current.japan_catalog_installed;
+        settings.anime_catalog_installed = current.anime_catalog_installed;
+        settings.kitsu_removed = current.kitsu_removed;
     }
     let bytes = serde_json::to_vec_pretty(&settings).map_err(|err| err.to_string())?;
     std::fs::write(state.settings_path(), bytes).map_err(|err| err.to_string())?;
@@ -807,7 +791,7 @@ struct SubtitleSearchResult {
 }
 
 /// Resolve the session's identity to database IDs (once), then search the
-/// free Kitsunekko mirror and, with a key, Jimaku. An override with a
+/// free Kitsunekko mirror and JP-Subtitles repo and, with a key, Jimaku. An override with a
 /// different title re-identifies the show from that title.
 #[tauri::command]
 async fn subtitle_search(
@@ -840,9 +824,10 @@ async fn subtitle_search(
 
     // Both sources in parallel; Jimaku (when keyed) is the more complete one.
     let cache = state.data_dir.join("subtitle-mirror-index.json");
+    let repo_cache = state.data_dir.join("jp-subtitles-index.json");
     let key = state.jimaku_key().await;
     let identity = &playing.identity;
-    let (jimaku, mirror) = tokio::join!(
+    let (jimaku, mirror, repo) = tokio::join!(
         async {
             match &key {
                 Some(key) => subtitle_sources::search_jimaku(key, identity).await.map(Some),
@@ -850,6 +835,7 @@ async fn subtitle_search(
             }
         },
         jp_tv_core::subtitle_mirror::search(identity, &cache),
+        jp_tv_core::subtitle_repo::search(identity, &repo_cache),
     );
     let mut candidates = Vec::new();
     let mut errors = Vec::new();
@@ -867,6 +853,16 @@ async fn subtitle_search(
             }
         }
         Err(err) => errors.push(format!("Kitsunekko mirror: {err:#}")),
+    }
+    match repo {
+        Ok(found) => {
+            for candidate in found {
+                if !candidates.iter().any(|c| c.file_name == candidate.file_name) {
+                    candidates.push(candidate);
+                }
+            }
+        }
+        Err(err) => errors.push(format!("JP-Subtitles: {err:#}")),
     }
     if candidates.is_empty() && !errors.is_empty() {
         return Err(errors.join(" · "));
@@ -1340,9 +1336,14 @@ pub fn run() {
             // manifest, not the copy saved at install time (which may predate
             // features like paging and filters).
             let mut refreshed = false;
-            for addon in addons.addons.iter_mut().filter(|a| a.base_url == japan_catalog::BASE_URL) {
-                addon.manifest = japan_catalog::addon().manifest;
-                refreshed = true;
+            for addon in addons.addons.iter_mut() {
+                if addon.base_url == japan_catalog::BASE_URL {
+                    addon.manifest = japan_catalog::addon().manifest;
+                    refreshed = true;
+                } else if addon.base_url == anime_catalog::BASE_URL {
+                    addon.manifest = anime_catalog::addon().manifest;
+                    refreshed = true;
+                }
             }
             if refreshed {
                 let _ = addons.save(&data_dir.join("addons.json"));
@@ -1351,7 +1352,7 @@ pub fn run() {
             let dictionaries = Arc::new(DictionaryStore::open(&data_dir.join("dictionaries.db"))?);
             let settings = AppSettings::load(&data_dir.join("settings.json"));
             let japan = JapanCatalog::open(japan_catalog::cache_path(&data_dir));
-            let availability = Availability::open(data_dir.join("availability.json"));
+            let anime = AnimeCatalog::open(anime_catalog::cache_path(&data_dir));
             let identities = std::fs::read(data_dir.join("identities.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -1365,13 +1366,12 @@ pub fn run() {
                 hls: OnceCell::new(),
                 dictionaries,
                 japan,
+                anime,
                 settings: RwLock::new(settings),
                 sessions_identity: Mutex::new(Default::default()),
-                availability,
                 library_identities: Mutex::new(identities),
             });
             tauri::async_runtime::spawn(install_default_catalogs(app.handle().clone()));
-            schedule_prechecks(app.handle().clone());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1385,8 +1385,6 @@ pub fn run() {
             addon_catalogs,
             addon_catalog,
             search_all,
-            check_availability,
-            availability_status,
             addon_meta,
             addon_streams,
             play_stream,

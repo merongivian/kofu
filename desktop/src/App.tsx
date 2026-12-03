@@ -84,7 +84,35 @@ type StreamResult = {
   filename?: string | null;
   video_size?: number | null;
   source_label?: string | null;
+  /** From the release name: Japanese, Japanese + other tracks, or no Japanese. */
+  audio: "japanese" | "multi" | "other";
+  /** Languages named in the release (ISO 639-1), split into audio and subtitles. */
+  languages: { audio: string[]; subs: string[]; multi_subs: boolean };
 };
+
+/** Subtitle language (ISO 639-1) → the country flag people associate with it. */
+const SUB_FLAGS: Record<string, string> = {
+  ja: "JP", en: "GB", fr: "FR", it: "IT", de: "DE", es: "ES", pt: "BR", ru: "RU", uk: "UA", hi: "IN",
+  ta: "IN", te: "IN", zh: "CN", ko: "KR", ar: "SA", th: "TH", vi: "VN", id: "ID", pl: "PL", tr: "TR",
+  el: "GR", cs: "CZ", hu: "HU", nl: "NL", sv: "SE", no: "NO", da: "DK", fi: "FI", he: "IL", ro: "RO",
+};
+
+// Windows' emoji font has no flags (it shows the two letters), so use codes there.
+const FLAG_EMOJI = !navigator.userAgent.includes("Windows");
+
+function flagOf(code: string): string {
+  const country = SUB_FLAGS[code];
+  if (!country || !FLAG_EMOJI) return code.toUpperCase();
+  return String.fromCodePoint(...[...country].map((c) => 0x1f1e6 + c.charCodeAt(0) - 65));
+}
+
+const LANGUAGE_NAMES = new Intl.DisplayNames(["en"], { type: "language" });
+
+/** Some add-ons' language line ("Dubbed / Dual Audio / 🇬🇧 / 🇮🇹") mixes audio and
+ * subtitles; the badges replace it. */
+function isLanguageLine(line: string): boolean {
+  return /^(?:\s*(?:Dubbed|Dual Audio|Multi Audio|Multi Subs|\p{RI}\p{RI})\s*\/?)+$/u.test(line.trim());
+}
 
 type StreamResults = { streams: StreamResult[]; errors: string[] };
 
@@ -100,7 +128,7 @@ type VideoEntry = {
   overview?: string | null;
 };
 
-type MetaDetail = { id: string; type: string; name: string; videos: VideoEntry[] };
+type MetaDetail = { id: string; type: string; name: string; description?: string | null; videos: VideoEntry[] };
 
 function formatBytes(bytes: number): string {
   if (!bytes) return "0 B";
@@ -129,8 +157,8 @@ const NAV = [
 // Installed automatically on first launch; listed here to re-add if removed.
 const SUGGESTED_ADDONS = [
   { name: "Japan (dramas, reality, films)", url: "kotoba://japan" },
+  { name: "Anime", url: "kotoba://anime" },
   { name: "Cinemeta (movies & TV)", url: "https://v3-cinemeta.strem.io/manifest.json" },
-  { name: "Anime Kitsu (anime)", url: "https://anime-kitsu.strem.fun/manifest.json" },
 ];
 
 export default function App() {
@@ -151,8 +179,6 @@ export default function App() {
   const [metaBusy, setMetaBusy] = useState(false);
   const [genre, setGenre] = useState<string | null>(null);
   const [sort, setSort] = useState<string | null>(null);
-  /** Mirrors the "Has sources" toggle for the loaders (built-in catalogs filter server-side). */
-  const onlyAvailableRef = useRef(false);
   const [hasMore, setHasMore] = useState(false);
   const loadingMore = useRef(false);
   const sentinelRef = useRef<HTMLDivElement>(null);
@@ -163,6 +189,9 @@ export default function App() {
   const [streamBusy, setStreamBusy] = useState(false);
   const [playingKey, setPlayingKey] = useState<string | null>(null);
   const [videos, setVideos] = useState<VideoEntry[]>([]);
+  /** What the show is about: from the catalog entry, else its full metadata. */
+  const [about, setAbout] = useState<string | null>(null);
+  const openedId = useRef<string | null>(null);
   const [season, setSeason] = useState(1);
   const [episodeId, setEpisodeId] = useState<string | null>(null);
   const [player, setPlayer] = useState<SessionView | null>(null);
@@ -248,7 +277,6 @@ export default function App() {
           genre: filter,
           sort: order,
           skip: 0,
-          onlyAvailable: onlyAvailableRef.current,
         });
         setMetas(result);
         setHasMore(entry.pageable && result.length > 0);
@@ -284,7 +312,6 @@ export default function App() {
         genre,
         sort,
         skip: metas.length,
-        onlyAvailable: onlyAvailableRef.current,
       });
       const known = new Set(metas.map((m) => `${m.type}-${m.id}`));
       const fresh = page.filter((m) => !known.has(`${m.type}-${m.id}`));
@@ -406,11 +433,29 @@ export default function App() {
     () =>
       activeCatalogEntry
         ? browsableCatalogs.filter(
-            (c) => c.base_url === activeCatalogEntry.base_url && c.ty === activeCatalogEntry.ty,
+            (c) =>
+              c.base_url === activeCatalogEntry.base_url && c.ty === activeCatalogEntry.ty && c.sorts.length === 0,
           )
         : [],
     [activeCatalogEntry, browsableCatalogs],
   );
+
+  /** One chip per add-on + type: alternative orders live in the Sort menu. */
+  const catalogChips = useMemo(() => {
+    const groups = new Map<string, CatalogEntry[]>();
+    for (const entry of browsableCatalogs) {
+      // Catalogs with their own sort option are distinct lists (e.g. Japan
+      // Dramas vs Reality); only sort-less ones are orders of the same list.
+      const key = entry.sorts.length > 0 ? catalogKey(entry) : `${entry.base_url}|${entry.ty}`;
+      groups.set(key, [...(groups.get(key) ?? []), entry]);
+    }
+    return [...groups.values()].map((members) => ({
+      first: members[0],
+      // A lone catalog keeps its name; a group of orders is named after its add-on.
+      label: members.length > 1 ? members[0].addon_name : members[0].name,
+      keys: new Set(members.map(catalogKey)),
+    }));
+  }, [browsableCatalogs]);
 
   async function loadStreams(ty: string, id: string) {
     setStreams([]);
@@ -432,14 +477,27 @@ export default function App() {
     setVideos([]);
     setEpisodeId(null);
     setError(null);
+    setAbout(meta.description || null);
+    openedId.current = meta.id;
 
     const ty = meta.type || activeCatalogEntry?.ty || "movie";
+    const isSeries = ty === "series" || ty === "anime";
+
+    // Movies skip the meta request below; fetch it on the side for the description.
+    if (!isSeries && !meta.description) {
+      invoke<MetaDetail>("addon_meta", { ty, id: meta.id })
+        .then((detail) => {
+          if (detail.description && openedId.current === meta.id) setAbout((current) => current ?? detail.description ?? null);
+        })
+        .catch(() => {});
+    }
 
     // Look for an episode list first: stream add-ons only answer per-episode ids.
-    if (ty === "series" || ty === "anime") {
+    if (isSeries) {
       setStreamBusy(true);
       try {
         const detail = await invoke<MetaDetail>("addon_meta", { ty, id: meta.id });
+        if (detail.description && openedId.current === meta.id) setAbout((current) => current ?? detail.description ?? null);
         const found = detail.videos ?? [];
         if (found.length > 0) {
           // Add-ons list extras as season 0; start on a real season when there is one.
@@ -545,68 +603,20 @@ export default function App() {
     [addons],
   );
 
-  // ------------------------------------------------ "has sources" filter --
-  const [onlyAvailable, setOnlyAvailable] = useState(() => {
-    try {
-      return localStorage.getItem("kotoba.onlyAvailable") === "1";
-    } catch {
-      return false;
-    }
-  });
-  /** id → number of sources found by stream add-ons. */
-  const [availability, setAvailability] = useState<Record<string, number>>({});
-  const checking = useRef(new Set<string>());
-  const [checkingCount, setCheckingCount] = useState(0);
-
-  useEffect(() => {
-    try {
-      localStorage.setItem("kotoba.onlyAvailable", onlyAvailable ? "1" : "0");
-    } catch {
-      /* storage unavailable */
-    }
-  }, [onlyAvailable]);
-
-  // Built-in catalogs filter in the backend: reload when the toggle flips.
-  useEffect(() => {
-    const active = onlyAvailable && hasStreamAddon;
-    if (onlyAvailableRef.current === active) return;
-    onlyAvailableRef.current = active;
-    if (activeCatalogEntry?.base_url === "kotoba://japan") loadCatalog(activeCatalogEntry, "", genre, sort);
-    // Only the toggle should trigger this reload.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onlyAvailable, hasStreamAddon]);
-
-
-  // Check newly loaded titles in small batches while the filter is on.
-  useEffect(() => {
-    if (!onlyAvailable || !hasStreamAddon) return;
-    const unknown = metas.filter((m) => availability[m.id] === undefined && !checking.current.has(m.id));
-    if (!unknown.length) return;
-    unknown.forEach((m) => checking.current.add(m.id));
-    setCheckingCount(checking.current.size);
-    for (let i = 0; i < unknown.length; i += 12) {
-      const batch = unknown.slice(i, i + 12);
-      invoke<Record<string, number>>("check_availability", {
-        items: batch.map((m) => ({ type: m.type, id: m.id })),
-      })
-        .then((found) => setAvailability((current) => ({ ...current, ...found })))
-        .catch(() => {})
-        .finally(() => {
-          batch.forEach((m) => checking.current.delete(m.id));
-          setCheckingCount(checking.current.size);
-        });
-    }
-  }, [availability, hasStreamAddon, metas, onlyAvailable]);
-
-  // Unknown titles stay (dimmed) until checked; only confirmed-empty ones hide.
-  const shownMetas = onlyAvailable && hasStreamAddon ? metas.filter((m) => availability[m.id] !== 0) : metas;
 
   const activeVideo = videos.find((video) => video.id === episodeId) ?? null;
+
+  // Only releases with a Japanese audio track (dubs and other languages are hidden).
+  const japaneseStreams = streams.filter((stream) => stream.audio !== "other");
 
   // Shared between the movie layout and the right-hand pane of a series.
   const streamPanel = (
     <>
       {streamBusy && <p className="muted">Asking your add-ons for sources…</p>}
+
+      {!streamBusy && streams.length > 0 && japaneseStreams.length === 0 && (
+        <p className="muted">Only dubbed or other-language sources for this episode.</p>
+      )}
 
       {!streamBusy && streams.length === 0 && (
         <p className="muted">
@@ -617,11 +627,11 @@ export default function App() {
       )}
 
       <ul className="stream-list">
-        {streams.map((stream) => (
+        {japaneseStreams.map((stream) => (
           <li key={streamKey(stream)}>
             <div className="stream-meta">
               <div className="stream-title">
-                {stream.title.split("\n").map((line, index) => (
+                {stream.title.split("\n").filter((line) => !isLanguageLine(line)).map((line, index) => (
                   <span key={index} className={index === 0 ? "" : "muted"}>
                     {line}
                   </span>
@@ -632,6 +642,24 @@ export default function App() {
                   {stream.kind === "torrent" ? "torrent" : "direct url"}
                 </span>
                 <span className="badge dim">{stream.addon_name}</span>
+                {stream.audio === "multi" && (
+                  <span className="badge dim" title="Also has other audio tracks, so the file is larger">
+                    + other audio
+                  </span>
+                )}
+                {stream.languages.subs.length > 0 && (
+                  <span
+                    className={`badge sub-flags${stream.languages.subs.includes("ja") ? " ok" : " dim"}`}
+                    title={`Subtitles: ${stream.languages.subs.map((code) => LANGUAGE_NAMES.of(code) ?? code).join(", ")}`}
+                  >
+                    {stream.languages.subs.map(flagOf).join(" ")}
+                  </span>
+                )}
+                {stream.languages.subs.length === 0 && stream.languages.multi_subs && (
+                  <span className="badge dim" title="Several subtitle languages (not named in the release)">
+                    Multi subs
+                  </span>
+                )}
                 {stream.video_size ? (
                   <span className="badge dim">{formatBytes(stream.video_size)}</span>
                 ) : null}
@@ -855,48 +883,27 @@ export default function App() {
             ) : (
               <>
                 <div className="catalog-row">
-                  {browsableCatalogs.map((entry) => (
+                  {catalogChips.map((chip) => (
                     <button
-                      key={catalogKey(entry)}
+                      key={catalogKey(chip.first)}
                       className={
-                        catalogKey(entry) === activeCatalog
+                        activeCatalog && chip.keys.has(activeCatalog)
                           ? "catalog-chip active"
                           : "catalog-chip"
                       }
-                      onClick={() => setActiveCatalog(catalogKey(entry))}
-                      title={entry.addon_name}
+                      onClick={() => {
+                        if (!activeCatalog || !chip.keys.has(activeCatalog)) setActiveCatalog(catalogKey(chip.first));
+                      }}
+                      title={chip.first.addon_name}
                     >
-                      {entry.name}
-                      <span className="catalog-type">{entry.ty}</span>
+                      {chip.label}
+                      <span className="catalog-type">{chip.first.ty}</span>
                     </button>
                   ))}
                 </div>
 
                 {activeCatalogEntry && (
                   <div className="discover-toolbar">
-                    <label
-                      className={`toolbar-field availability-toggle${hasStreamAddon ? "" : " disabled"}`}
-                      title={
-                        hasStreamAddon
-                          ? "Hide titles your stream add-ons have no sources for"
-                          : "Add a stream add-on in Sources to check for sources"
-                      }
-                    >
-                      <span className="switch">
-                        <input
-                          type="checkbox"
-                          checked={onlyAvailable && hasStreamAddon}
-                          disabled={!hasStreamAddon}
-                          onChange={(event) => setOnlyAvailable(event.target.checked)}
-                        />
-                        <span />
-                      </span>
-                      <span>Has sources</span>
-                      {onlyAvailable && hasStreamAddon && (checkingCount > 0 || metaBusy) && (
-                        <span className="spinner" aria-label="Checking sources" />
-                      )}
-                    </label>
-
                     {activeCatalogEntry.sorts.length > 0 ? (
                       // The add-on sorts server-side: true ordering of the whole list.
                       <label className="toolbar-field">
@@ -919,7 +926,7 @@ export default function App() {
                       </label>
                     ) : (
                       sortSiblings.length > 1 && (
-                        // Add-ons like Cinemeta/Kitsu expose each order as its own catalog.
+                        // Add-ons like Cinemeta expose each order as its own catalog.
                         <label className="toolbar-field">
                           <span>Sort</span>
                           <select
@@ -929,7 +936,7 @@ export default function App() {
                           >
                             {sortSiblings.map((entry) => (
                               <option key={catalogKey(entry)} value={catalogKey(entry)}>
-                                {entry.name.replace(/^Kitsu\s+/, "")}
+                                {entry.name}
                               </option>
                             ))}
                           </select>
@@ -971,12 +978,10 @@ export default function App() {
                             <span className="skeleton-line short" />
                           </div>
                         ))}
-                      {!metaBusy && shownMetas.map((meta) => (
+                      {!metaBusy && metas.map((meta) => (
                         <button
                           key={`${meta.type}-${meta.id}`}
-                          className={`poster${
-                            onlyAvailable && hasStreamAddon && availability[meta.id] === undefined ? " checking" : ""
-                          }`}
+                          className="poster"
                           onClick={() => openMeta(meta)}
                           title={meta.name}
                         >
@@ -988,7 +993,7 @@ export default function App() {
                         </button>
                       ))}
 
-                      {!metaBusy && shownMetas.length === 0 && (
+                      {!metaBusy && metas.length === 0 && (
                         <div className="empty">
                           <div className="empty-mark">∅</div>
                           <h3>Nothing here</h3>
@@ -1118,7 +1123,7 @@ export default function App() {
             onClick={(event) => event.stopPropagation()}
           >
             <header className="sheet-head">
-              <div className="sheet-title">
+              <div className={`sheet-title${about ? " with-desc" : ""}`}>
                 {selected.poster && (
                   <img className="sheet-poster" src={selected.poster} alt="" />
                 )}
@@ -1128,6 +1133,11 @@ export default function App() {
                     {selected.releaseInfo ? `${selected.releaseInfo} · ` : ""}
                     {selected.type || activeCatalogEntry?.ty} · {selected.id}
                   </p>
+                  {about && (
+                    <p className="sheet-desc" title={about}>
+                      {about}
+                    </p>
+                  )}
                 </div>
               </div>
               <button className="ghost" onClick={() => setSelected(null)}>
@@ -1198,12 +1208,7 @@ export default function App() {
                 </div>
               </div>
             ) : (
-              <>
-                {selected.description && (
-                  <p className="sheet-desc">{selected.description}</p>
-                )}
-                {streamPanel}
-              </>
+              streamPanel
             )}
           </div>
         </div>
