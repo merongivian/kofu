@@ -48,21 +48,36 @@ pub struct TorrentView {
     pub total_bytes: u64,
     pub download_speed: String,
     pub upload_speed: String,
+    /// Peers currently connected.
+    pub peers: usize,
     pub files: Vec<FileView>,
 }
 
 /// Owns the BitTorrent session and the local HTTP endpoint the player streams from.
+///
+/// Torrents are for watching, not keeping: each one downloads into its own
+/// folder under `streaming/`, which is deleted when the torrent is, and
+/// whatever a crash left there is cleared at the next start.
 pub struct Engine {
     session: Arc<Session>,
     port: u16,
     torrents: RwLock<HashMap<usize, Arc<ManagedTorrent>>>,
+    streaming_dir: PathBuf,
+    /// The one file each torrent is downloading.
+    focused: RwLock<HashMap<usize, usize>>,
 }
+
+/// Download folder of torrents being watched (only the engine writes here).
+const STREAMING: &str = "streaming";
 
 impl Engine {
     pub async fn start(download_dir: PathBuf) -> Result<Arc<Self>> {
         tokio::fs::create_dir_all(&download_dir)
             .await
             .with_context(|| format!("creating download dir {}", download_dir.display()))?;
+        // Leftovers from a crash or a forced quit.
+        let streaming_dir = download_dir.join(STREAMING);
+        let _ = tokio::fs::remove_dir_all(&streaming_dir).await;
 
         let session = Session::new_with_opts(download_dir, SessionOptions::default()).await?;
 
@@ -86,6 +101,8 @@ impl Engine {
             session,
             port,
             torrents: RwLock::new(HashMap::new()),
+            streaming_dir,
+            focused: RwLock::new(HashMap::new()),
         }))
     }
 
@@ -108,6 +125,11 @@ impl Engine {
                 AddTorrent::from_url(uri.to_owned()),
                 Some(AddTorrentOptions {
                     overwrite: true,
+                    // Nothing downloads until a file is picked (`stream_url`):
+                    // a season pack shouldn't fetch every episode.
+                    paused: true,
+                    // Own folder per torrent, so deleting it removes everything.
+                    sub_folder: Some(format!("{STREAMING}/{}", unique_name())),
                     ..Default::default()
                 }),
             ),
@@ -130,17 +152,85 @@ impl Engine {
         self.view(&handle)
     }
 
+    async fn focus(&self, handle: &Arc<ManagedTorrent>, file_id: usize) -> Result<()> {
+        let id = handle.id();
+        if self.focused.read().await.get(&id) != Some(&file_id) {
+            handle.wait_until_initialized().await?;
+            // A running torrent has to restart to reopen files for a new choice.
+            let was_running = !handle.is_paused();
+            if was_running {
+                self.session.pause(handle).await?;
+            }
+            self.session
+                .update_only_files(handle, &std::iter::once(file_id).collect())
+                .await
+                .context("choosing the file to download")?;
+            self.focused.write().await.insert(id, file_id);
+        }
+        if handle.is_paused() {
+            self.session.unpause(handle).await?;
+        }
+        Ok(())
+    }
+
+    /// Stop uploading (and downloading) without deleting anything.
+    pub async fn pause(&self, torrent_id: usize) -> Result<()> {
+        let handle = self.handle(torrent_id).await?;
+        if !handle.is_paused() {
+            self.session.pause(&handle).await?;
+        }
+        Ok(())
+    }
+
+    pub async fn resume(&self, torrent_id: usize) -> Result<()> {
+        let handle = self.handle(torrent_id).await?;
+        if handle.is_paused() {
+            self.session.unpause(&handle).await?;
+        }
+        Ok(())
+    }
+
+    /// Stop a torrent and delete its downloaded files.
+    pub async fn delete(&self, torrent_id: usize) -> Result<()> {
+        self.torrents.write().await.remove(&torrent_id);
+        self.focused.write().await.remove(&torrent_id);
+        self.session.delete(torrent_id.into(), true).await
+    }
+
+    /// Delete every torrent (on quit).
+    pub async fn delete_all(&self) {
+        let ids: Vec<usize> = self.torrents.read().await.keys().copied().collect();
+        for id in ids {
+            let _ = self.delete(id).await;
+        }
+        let _ = tokio::fs::remove_dir_all(&self.streaming_dir).await;
+    }
+
+    async fn handle(&self, torrent_id: usize) -> Result<Arc<ManagedTorrent>> {
+        self.torrents
+            .read()
+            .await
+            .get(&torrent_id)
+            .cloned()
+            .ok_or_else(|| anyhow!("unknown torrent {torrent_id}"))
+    }
+
+    /// One torrent's current state.
+    pub async fn get(&self, torrent_id: usize) -> Option<TorrentView> {
+        let handle = self.handle(torrent_id).await.ok()?;
+        self.view(&handle).ok()
+    }
+
     pub async fn list(&self) -> Vec<TorrentView> {
         let handles: Vec<_> = self.torrents.read().await.values().cloned().collect();
         handles.iter().filter_map(|h| self.view(h).ok()).collect()
     }
 
-    /// Stream URL for a specific file inside a managed torrent.
+    /// Stream URL for a file inside a managed torrent. The torrent then
+    /// downloads that file only (and starts, if it was waiting).
     pub async fn stream_url(&self, torrent_id: usize, file_id: usize) -> Result<String> {
-        let torrents = self.torrents.read().await;
-        let handle = torrents
-            .get(&torrent_id)
-            .ok_or_else(|| anyhow!("unknown torrent {torrent_id}"))?;
+        let handle = self.handle(torrent_id).await?;
+        self.focus(&handle, file_id).await?;
 
         let valid = handle
             .with_metadata(|meta| {
@@ -175,12 +265,13 @@ impl Engine {
         }
         .to_string();
 
-        let (download_speed, upload_speed) = match &stats.live {
+        let (download_speed, upload_speed, peers) = match &stats.live {
             Some(live) => (
                 live.download_speed.to_string(),
                 live.upload_speed.to_string(),
+                live.snapshot.peer_stats.live as usize,
             ),
-            None => ("—".to_string(), "—".to_string()),
+            None => ("—".to_string(), "—".to_string(), 0),
         };
 
         let files = handle
@@ -221,6 +312,7 @@ impl Engine {
             total_bytes: stats.total_bytes,
             download_speed,
             upload_speed,
+            peers,
             files,
         })
     }
@@ -250,4 +342,15 @@ fn bind_stream_listener() -> Result<(u16, TcpListener)> {
             .map(|e| e.to_string())
             .unwrap_or_else(|| "unknown error".into())
     ))
+}
+
+/// A folder name no other torrent in this run uses.
+fn unique_name() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("{nanos:x}-{}", NEXT.fetch_add(1, Ordering::Relaxed))
 }

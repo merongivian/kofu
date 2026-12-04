@@ -84,6 +84,16 @@ type MediaIdentity = {
 type IdentityView = { identity: MediaIdentity; label: string };
 type SearchResult = IdentityView & { candidates: SubtitleCandidate[] };
 
+/** Subtitles searched (and the best one loaded) while the player opened. */
+export type PreparedSubtitles = {
+  search: SearchResult | null;
+  /** [candidate URL, what was loaded] */
+  loaded: [string, { file_name: string; lines: number }] | null;
+  error: string | null;
+};
+
+export type OpenedPlayer = { session: SessionView; subtitles: PreparedSubtitles | null };
+
 type SubtitleCandidate = {
   source: string;
   entry: string;
@@ -97,10 +107,13 @@ const cueKey = (cue: Cue) => `${cue.start}-${cue.text}`;
 
 export default function Player({
   initial,
+  prepared,
   onClose,
   onOpenSettings,
 }: {
   initial: SessionView;
+  /** Subtitles fetched before playback; null = search after opening. */
+  prepared?: PreparedSubtitles | null;
   onClose: () => void;
   /** Leave the player and open Settings (to add the Jimaku key). */
   onOpenSettings: () => void;
@@ -133,6 +146,8 @@ export default function Player({
   const [subsBusy, setSubsBusy] = useState<string | null>(null);
   const [subsError, setSubsError] = useState<string | null>(null);
   const [loadedSub, setLoadedSub] = useState<string | null>(null);
+  /** File name of the subtitles loaded from outside the video (online or dropped). */
+  const [externalName, setExternalName] = useState<string | null>(null);
   const [hasJimakuKey, setHasJimakuKey] = useState(true);
   const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null);
   const [dragOver, setDragOver] = useState(false);
@@ -244,6 +259,7 @@ export default function Player({
           fileName: candidate.file_name,
         });
         setLoadedSub(candidate.url);
+        setExternalName(loaded.file_name);
         setSession((current) => ({ ...current, external_subtitles: true }));
         setCues(await invoke<Cue[]>("player_cues", { id: session.id }));
         showToast(`Subtitles: ${loaded.file_name} (${loaded.lines} lines)`);
@@ -294,8 +310,34 @@ export default function Player({
       const hasKey = Boolean(settings?.jimaku_api_key);
       if (!alive) return;
       setHasJimakuKey(hasKey);
-      // Free sources always; Jimaku too when a key is set.
-      if (initial.subtitle == null) await searchSubtitles(null, true);
+      if (initial.subtitle != null) return;
+      if (!prepared) {
+        // Free sources always; Jimaku too when a key is set.
+        await searchSubtitles(null, true);
+        return;
+      }
+      // Already searched (and loaded) while the player was opening.
+      if (prepared.search) {
+        setMatchLabel(prepared.search.label);
+        setSubQuery({
+          title: prepared.search.identity.title,
+          episode: prepared.search.identity.episode ?? null,
+        });
+        setCandidates(prepared.search.candidates);
+      }
+      if (prepared.loaded) {
+        const [url, loaded] = prepared.loaded;
+        setLoadedSub(url);
+        setExternalName(loaded.file_name);
+        setCues(await invoke<Cue[]>("player_cues", { id: session.id }).catch(() => []));
+        if (!alive) return;
+        afterSubtitlesLoadedRef.current?.(loaded.file_name);
+      } else if (prepared.error) {
+        setSubsError(prepared.error);
+        showToast(prepared.error, true);
+      } else if (prepared.search) {
+        showToast(`No Japanese subtitles found for ${prepared.search.label}`, true);
+      }
     })();
     return () => {
       alive = false;
@@ -483,6 +525,9 @@ export default function Player({
     setFullscreen(next);
   }, []);
 
+  /** The video reached its end (torrent paused until playback resumes). */
+  const finished = useRef(false);
+
   const close = useCallback(async () => {
     if (fullscreen) await getCurrentWindow().setFullscreen(false).catch(() => {});
     await invoke("close_player", { id: session.id }).catch(() => {});
@@ -618,6 +663,7 @@ export default function Player({
           setSession((current) => ({ ...current, external_subtitles: true }));
           setCues(await invoke<Cue[]>("player_cues", { id: session.id }));
           const name = path.split(/[\\/]/).pop() ?? path;
+          setExternalName(name);
           showToast(`Loaded ${count} lines from ${name}`);
           afterSubtitlesLoadedRef.current?.(name);
         } catch (err) {
@@ -666,7 +712,19 @@ export default function Player({
         playsInline
         onClick={() => (hover ? hideLookup() : togglePlay())}
         onDoubleClick={toggleFullscreen}
-        onPlay={() => setPaused(false)}
+        onPlay={() => {
+          setPaused(false);
+          // Resumed after the end (a seek back): the torrent may need more pieces.
+          if (finished.current) {
+            finished.current = false;
+            invoke("player_torrent_active", { active: true }).catch(() => {});
+          }
+        }}
+        onEnded={() => {
+          // Watched: stop sharing now; files go when the player closes.
+          finished.current = true;
+          invoke("player_torrent_active", { active: false }).catch(() => {});
+        }}
         onPause={() => setPaused(true)}
         onWaiting={() => setBuffering(true)}
         onPlaying={() => setBuffering(false)}
@@ -986,7 +1044,11 @@ export default function Player({
                 💬 {trackLabel(track)}
               </option>
             ))}
-            {session.external_subtitles && <option value="external">💬 Dropped file</option>}
+            {session.external_subtitles && (
+              <option value="external" title={externalName ?? undefined}>
+                💬 {shortName(externalName)}
+              </option>
+            )}
           </select>
           <button
             className={`player-btn${subsPanel ? " on" : ""}`}
@@ -1002,4 +1064,11 @@ export default function Player({
       </footer>
     </div>
   );
+}
+
+/** A subtitle file name short enough for the track menu. */
+function shortName(name: string | null): string {
+  if (!name) return "Loaded file";
+  const base = name.replace(/\.(ass|ssa|srt|vtt)$/i, "");
+  return base.length > 32 ? `${base.slice(0, 31)}…` : base;
 }

@@ -10,7 +10,8 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import MiningPage from "./MiningPage";
 import SettingsPage from "./SettingsPage";
-import Player, { type SessionView } from "./Player";
+import Player, { type OpenedPlayer } from "./Player";
+import PlayerLoading, { type Opening } from "./PlayerLoading";
 import OmniSearch from "./OmniSearch";
 import { PosterArt } from "./PosterArt";
 import SearchPage from "./SearchPage";
@@ -184,13 +185,16 @@ export default function App() {
   const [streamErrors, setStreamErrors] = useState<string[]>([]);
   const [streamBusy, setStreamBusy] = useState(false);
   const [playingKey, setPlayingKey] = useState<string | null>(null);
+  /** Loading screen shown while a player opens (null when none). */
+  const [opening, setOpening] = useState<Opening | null>(null);
+  const openRequest = useRef(0);
   const [videos, setVideos] = useState<VideoEntry[]>([]);
   /** What the show is about: from the catalog entry, else its full metadata. */
   const [about, setAbout] = useState<string | null>(null);
   const openedId = useRef<string | null>(null);
   const [season, setSeason] = useState(1);
   const [episodeId, setEpisodeId] = useState<string | null>(null);
-  const [player, setPlayer] = useState<SessionView | null>(null);
+  const [player, setPlayer] = useState<OpenedPlayer | null>(null);
   const [openingFile, setOpeningFile] = useState<string | null>(null);
   /** A pasted torrent with several videos (e.g. a season pack): pick one. */
   const [pack, setPack] = useState<TorrentView | null>(null);
@@ -235,15 +239,69 @@ export default function App() {
     loadAddons();
   }, [refresh, loadAddons]);
 
+  // Progress of the player being opened, for its loading screen.
+  useEffect(() => {
+    const unlisten = listen<{
+      request: number | null;
+      stage: string;
+      speed?: string;
+      peers?: number;
+      downloaded?: number;
+    }>("player-progress", ({ payload }) => {
+      setOpening((current) =>
+        current && payload.request === current.request
+          ? {
+              ...current,
+              stage: payload.stage,
+              speed: payload.speed ?? current.speed,
+              peers: payload.peers ?? current.peers,
+              downloaded: payload.downloaded ?? current.downloaded,
+            }
+          : current,
+      );
+    });
+    return () => {
+      unlisten.then((stop) => stop());
+    };
+  }, []);
+
+  /** Show the player's loading screen at once, then the player when ready. */
+  const openPlayback = useCallback(
+    async (args: Record<string, unknown>, show: Omit<Opening, "request" | "stage">) => {
+      const request = ++openRequest.current;
+      setError(null);
+      setOpening({ ...show, request, stage: "starting" });
+      try {
+        const opened = await invoke<OpenedPlayer>("open_player", { ...args, request });
+        if (openRequest.current !== request) {
+          // Closed while it was opening.
+          invoke("close_player", { id: opened.session.id }).catch(() => {});
+          return;
+        }
+        setPlayer(opened);
+      } catch (err) {
+        if (openRequest.current === request) setError(String(err));
+      } finally {
+        if (openRequest.current === request) setOpening(null);
+      }
+    },
+    [],
+  );
+
+  const cancelOpening = useCallback(() => {
+    openRequest.current++;
+    setOpening(null);
+    invoke("cancel_player_open").catch(() => {});
+  }, []);
+
   // Dev hook: `VITE_KOTOBA_AUTOPLAY=/path/to/video npm run tauri dev` opens
   // the in-app player on a local file at startup.
   useEffect(() => {
     const path = import.meta.env.DEV ? import.meta.env.VITE_KOTOBA_AUTOPLAY : undefined;
     if (!path) return;
-    invoke<SessionView>("open_player", { url: path, title: path.split("/").pop() ?? path })
-      .then(setPlayer)
-      .catch((err) => setError(String(err)));
-  }, []);
+    const title = path.split("/").pop() ?? path;
+    openPlayback({ url: path, title }, { title });
+  }, [openPlayback]);
 
   const activeCatalogEntry = useMemo(
     () => catalogs.find((entry) => catalogKey(entry) === activeCatalog) ?? null,
@@ -352,21 +410,19 @@ export default function App() {
     }
   }
 
+  /** Picker closed without playing: nothing to keep, delete the torrent. */
+  function closePack() {
+    if (pack) invoke("discard_torrent", { torrentId: pack.id }).catch(() => {});
+    setPack(null);
+  }
+
   async function play(torrent: TorrentView, file: FileView) {
     const key = `${torrent.id}:${file.id}`;
     setOpeningFile(key);
-    setError(null);
+    setPack(null);
+    const title = file.name.split("/").pop() ?? torrent.name;
     try {
-      setPack(null);
-      setPlayer(
-        await invoke<SessionView>("open_player", {
-          torrentId: torrent.id,
-          fileId: file.id,
-          title: file.name.split("/").pop() ?? torrent.name,
-        }),
-      );
-    } catch (err) {
-      setError(String(err));
+      await openPlayback({ torrentId: torrent.id, fileId: file.id, title }, { title });
     } finally {
       setOpeningFile(null);
     }
@@ -559,11 +615,20 @@ export default function App() {
 
   async function playStream(stream: StreamResult) {
     setPlayingKey(streamKey(stream));
-    setError(null);
     setNotice(null);
+    const episode = activeVideo
+      ? [
+          activeVideo.episode != null
+            ? `S${activeVideo.season ?? 1} · E${activeVideo.episode}`
+            : null,
+          activeVideo.title,
+        ]
+          .filter(Boolean)
+          .join(" — ")
+      : null;
     try {
-      setPlayer(
-        await invoke<SessionView>("open_player", {
+      await openPlayback(
+        {
           magnet: stream.magnet ?? null,
           fileIdx: stream.file_idx ?? null,
           url: stream.url ?? null,
@@ -577,10 +642,9 @@ export default function App() {
                 title: selected.name,
               }
             : null,
-        }),
+        },
+        { title: selected?.name ?? streamTitle(stream), subtitle: episode, art: selected?.poster },
       );
-    } catch (err) {
-      setError(String(err));
     } finally {
       setPlayingKey(null);
     }
@@ -988,13 +1052,13 @@ export default function App() {
       </main>
 
       {pack && (
-        <div className="sheet-backdrop" onClick={() => setPack(null)}>
+        <div className="sheet-backdrop" onClick={closePack}>
           <div className="sheet" onClick={(event) => event.stopPropagation()}>
             <header className="sheet-head">
               <div className="sheet-title">
                 <h2 title={pack.name}>{pack.name}</h2>
               </div>
-              <button className="ghost" onClick={() => setPack(null)}>
+              <button className="ghost" onClick={closePack}>
                 Close
               </button>
             </header>
@@ -1116,9 +1180,11 @@ export default function App() {
           </div>
         </div>
       )}
+      {opening && !player && <PlayerLoading opening={opening} onCancel={cancelOpening} />}
       {player && (
         <Player
-          initial={player}
+          initial={player.session}
+          prepared={player.subtitles}
           onClose={() => setPlayer(null)}
           onOpenSettings={() => {
             setPlayer(null);

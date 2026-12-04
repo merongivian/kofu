@@ -36,6 +36,11 @@ struct AppState {
     /// Identities of library files ("<info_hash>:<file_id>"), so a file first
     /// played from the catalog keeps its exact IDs when replayed.
     library_identities: Mutex<std::collections::HashMap<String, MediaIdentity>>,
+    /// Torrent behind the open player; deleted (files too) when it closes.
+    playing_torrent: Mutex<Option<usize>>,
+    /// Bumped by every `open_player` and by cancelling one: an open whose
+    /// number is no longer current stops and cleans up after itself.
+    open_generation: std::sync::atomic::AtomicU64,
 }
 
 #[derive(Clone)]
@@ -509,6 +514,7 @@ async fn resolve_source(
     magnet: Option<String>,
     file_idx: Option<usize>,
     url: Option<String>,
+    progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<(String, PlayResult), String> {
     if let Some(uri) = url.filter(|u| !u.trim().is_empty()) {
         return Ok((
@@ -522,6 +528,7 @@ async fn resolve_source(
     };
 
     let engine = engine(state).await?;
+    progress("connecting");
     let torrent = engine
         .add(&magnet)
         .await
@@ -543,11 +550,21 @@ async fn resolve_source(
 
 // ----------------------------------------------------------- in-app player ---
 
+const CANCELLED: &str = "cancelled";
+
+/// The loading screen was closed: stop the `open_player` in progress.
+#[tauri::command]
+fn cancel_player_open(state: tauri::State<'_, AppState>) {
+    state.open_generation.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+}
+
 /// Start in-app playback of an add-on stream or a library file. Only one
 /// session runs at a time, so this stops any previous one.
 #[tauri::command]
 async fn open_player(
+    app: AppHandle,
     state: tauri::State<'_, AppState>,
+    request: Option<u64>,
     magnet: Option<String>,
     file_idx: Option<usize>,
     url: Option<String>,
@@ -555,7 +572,13 @@ async fn open_player(
     file_id: Option<usize>,
     title: String,
     hint: Option<IdentityHint>,
-) -> Result<SessionView, String> {
+) -> Result<OpenedPlayer, String> {
+    use std::sync::atomic::Ordering;
+    // The UI shows the player right away; these events fill its loading screen.
+    let generation = state.open_generation.fetch_add(1, Ordering::SeqCst) + 1;
+    let progress = |stage: &str| {
+        let _ = app.emit("player-progress", serde_json::json!({ "request": request, "stage": stage }));
+    };
     let (source, torrent) = match (torrent_id, file_id) {
         (Some(torrent_id), Some(file_id)) => (
             engine(&state)
@@ -566,10 +589,20 @@ async fn open_player(
             Some((torrent_id, file_id)),
         ),
         _ => {
-            let (source, played) = resolve_source(&state, magnet, file_idx, url).await?;
+            let (source, played) = resolve_source(&state, magnet, file_idx, url, &progress).await?;
             (source, played.torrent_id.zip(played.file_id))
         }
     };
+    let stale = || state.open_generation.load(Ordering::SeqCst) != generation;
+    // Cancelled while connecting: this torrent was never shown, drop it.
+    if stale() {
+        if let Some((torrent_id, _)) = torrent {
+            if *state.playing_torrent.lock().await != Some(torrent_id) {
+                let _ = engine(&state).await?.delete(torrent_id).await;
+            }
+        }
+        return Err(CANCELLED.into());
+    }
 
     // Library key: the torrent's info hash + file, stable across restarts.
     let library_key = match torrent {
@@ -599,16 +632,148 @@ async fn open_player(
 
     let server = hls(&state).await?;
     server.close_all().await;
-    let session = server
-        .open(source, title)
-        .await
-        .map_err(|err| format!("{err:#}"))?;
+    // Watched torrents aren't kept: drop the previous one unless this is
+    // another file from the same torrent (next episode of a pack).
+    let now_playing = torrent.map(|(torrent_id, _)| torrent_id);
+    let previous = std::mem::replace(&mut *state.playing_torrent.lock().await, now_playing);
+    if let Some(previous) = previous.filter(|p| Some(*p) != now_playing) {
+        let _ = engine(&state).await?.delete(previous).await;
+    }
+    // Reading the start of the video is the slow part on a torrent: report
+    // its speed and peers meanwhile, and give up as soon as it's cancelled.
+    progress(if torrent.is_some() { "buffering" } else { "preparing" });
+    // Look for subtitles while the video buffers; only used if the video has
+    // no Japanese track of its own.
+    let subtitle_search = {
+        let app = app.clone();
+        let mut playing = PlayingIdentity { identity: identity.clone(), library_key: library_key.clone() };
+        tokio::spawn(async move {
+            let state = app.state::<AppState>();
+            let result = search_subtitles(&state, &mut playing).await;
+            (playing, result)
+        })
+    };
+    let ticker = torrent.map(|(torrent_id, _)| {
+        let app = app.clone();
+        let engine = state.engine.get().cloned();
+        tokio::spawn(async move {
+            let Some(engine) = engine else { return };
+            loop {
+                if let Some(view) = engine.get(torrent_id).await {
+                    let _ = app.emit(
+                        "player-progress",
+                        serde_json::json!({
+                            "request": request,
+                            "stage": "buffering",
+                            "speed": view.download_speed,
+                            "peers": view.peers,
+                            "downloaded": view.downloaded_bytes,
+                        }),
+                    );
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(700)).await;
+            }
+        })
+    });
+    let cancelled = async {
+        while !stale() {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+        }
+    };
+    let opened = tokio::select! {
+        opened = server.open(source, title) => Some(opened),
+        _ = cancelled => None,
+    };
+    if let Some(ticker) = ticker {
+        ticker.abort();
+    }
+    let session = match opened {
+        Some(Ok(session)) if !stale() => session,
+        other => {
+            subtitle_search.abort();
+            // Failed or cancelled: stop our session (only ours: a newer open
+            // may be running; a half-started one goes with the next open's
+            // close_all) and drop the torrent.
+            if let Some(Ok(session)) = &other {
+                server.close(&session.id).await;
+            }
+            let now_playing = torrent.map(|(torrent_id, _)| torrent_id);
+            let mut playing = state.playing_torrent.lock().await;
+            if now_playing.is_some() && *playing == now_playing {
+                *playing = None;
+                drop(playing);
+                let _ = engine(&state).await?.delete(now_playing.unwrap()).await;
+            }
+            return Err(match other {
+                Some(Err(err)) => format!("{err:#}"),
+                _ => CANCELLED.into(),
+            });
+        }
+    };
     state
         .sessions_identity
         .lock()
         .await
         .insert(session.id.clone(), PlayingIdentity { identity, library_key });
-    Ok(session.view().await)
+
+    let view = session.view().await;
+    if view.subtitle.is_some() {
+        subtitle_search.abort();
+        return Ok(OpenedPlayer { session: view, subtitles: None });
+    }
+    progress("subtitles");
+    let subtitles = prepare_subtitles(&state, &session, subtitle_search).await;
+    if stale() {
+        server.close(&session.id).await;
+        let now_playing = torrent.map(|(torrent_id, _)| torrent_id);
+        let mut playing = state.playing_torrent.lock().await;
+        if now_playing.is_some() && *playing == now_playing {
+            *playing = None;
+            drop(playing);
+            let _ = engine(&state).await?.delete(now_playing.unwrap()).await;
+        }
+        return Err(CANCELLED.into());
+    }
+    Ok(OpenedPlayer { session: session.view().await, subtitles: Some(subtitles) })
+}
+
+/// Finish the search started during buffering and load its best match into
+/// the session. Bounded, so slow sources can't hold the video back for long.
+async fn prepare_subtitles(
+    state: &AppState,
+    session: &jp_tv_core::HlsSession,
+    search: tokio::task::JoinHandle<(PlayingIdentity, Result<SubtitleSearchResult, String>)>,
+) -> PreparedSubtitles {
+    let failed = |error: String| PreparedSubtitles { search: None, loaded: None, error: Some(error) };
+    let (playing, result) = match tokio::time::timeout(std::time::Duration::from_secs(20), search).await {
+        Ok(Ok(found)) => found,
+        Ok(Err(_)) => return failed("subtitle search stopped".into()),
+        Err(_) => return failed("subtitle search took too long — try 字幕".into()),
+    };
+    // Keep the resolved identity: later searches from the panel start there.
+    state.sessions_identity.lock().await.insert(session.id.clone(), playing.clone());
+    let search = match result {
+        Ok(search) => search,
+        Err(error) => return failed(error),
+    };
+    let Some(best) = search.candidates.first().cloned() else {
+        return PreparedSubtitles { search: Some(search), loaded: None, error: None };
+    };
+    let key = state.jimaku_key().await;
+    let load = subtitle_sources::load_candidate(key.as_deref(), &best.url, &best.file_name, playing.identity.episode);
+    match tokio::time::timeout(std::time::Duration::from_secs(20), load).await {
+        Ok(Ok((file_name, cues))) => {
+            let lines = cues.len();
+            session.set_external_subtitles(cues).await;
+            PreparedSubtitles {
+                search: Some(search),
+                loaded: Some((best.url, LoadedSubtitles { file_name, lines })),
+                error: None,
+            }
+        }
+        Ok(Err(err)) => PreparedSubtitles { search: Some(search), loaded: None, error: Some(format!("{err:#}")) },
+        Err(_) => PreparedSubtitles { search: Some(search), loaded: None, error: Some("subtitle download took too long".into()) },
+    }
 }
 
 // -------------------------------------------------------------- subtitles ---
@@ -663,7 +828,7 @@ struct IdentityOverride {
     episode: Option<u32>,
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct SubtitleSearchResult {
     identity: MediaIdentity,
     label: String,
@@ -696,13 +861,19 @@ async fn subtitle_search(
             playing.identity.episode = over.episode;
         }
     }
-    playing.identity = media_identity::resolve(playing.identity).await;
+    let result = search_subtitles(&state, &mut playing).await;
+    state.sessions_identity.lock().await.insert(id.clone(), playing);
+    result
+}
+
+/// Resolve `playing`'s identity (in place) and search every subtitle source.
+async fn search_subtitles(state: &AppState, playing: &mut PlayingIdentity) -> Result<SubtitleSearchResult, String> {
+    playing.identity = media_identity::resolve(playing.identity.clone()).await;
     if let (Some(library_key), false) = (&playing.library_key, playing.identity.source == "filename") {
         state.remember_identity(library_key, &playing.identity).await;
     }
-    state.sessions_identity.lock().await.insert(id.clone(), playing.clone());
 
-    // Both sources in parallel; Jimaku (when keyed) is the more complete one.
+    // All sources in parallel; Jimaku (when keyed) is the more complete one.
     let cache = state.data_dir.join("subtitle-mirror-index.json");
     let repo_cache = state.data_dir.join("jp-subtitles-index.json");
     let key = state.jimaku_key().await;
@@ -749,7 +920,7 @@ async fn subtitle_search(
     }
     Ok(SubtitleSearchResult {
         label: playing.identity.label(),
-        identity: playing.identity,
+        identity: playing.identity.clone(),
         candidates,
     })
 }
@@ -758,6 +929,22 @@ async fn subtitle_search(
 struct LoadedSubtitles {
     file_name: String,
     lines: usize,
+}
+
+/// Subtitles fetched while the player was opening (video without a
+/// Japanese track): the search, and the best match already loaded.
+#[derive(Serialize)]
+struct PreparedSubtitles {
+    search: Option<SubtitleSearchResult>,
+    /// URL of the loaded candidate, with what was loaded.
+    loaded: Option<(String, LoadedSubtitles)>,
+    error: Option<String>,
+}
+
+#[derive(Serialize)]
+struct OpenedPlayer {
+    session: SessionView,
+    subtitles: Option<PreparedSubtitles>,
 }
 
 #[tauri::command]
@@ -905,7 +1092,29 @@ async fn subtitle_autosync(
 async fn close_player(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
     state.sessions_identity.lock().await.remove(&id);
     hls(&state).await?.close(&id).await;
+    if let Some(torrent) = state.playing_torrent.lock().await.take() {
+        engine(&state).await?.delete(torrent).await.map_err(|err| format!("{err:#}"))?;
+    }
     Ok(())
+}
+
+/// Delete a torrent that was added but not played (season-pack picker closed).
+#[tauri::command]
+async fn discard_torrent(state: tauri::State<'_, AppState>, torrent_id: usize) -> Result<(), String> {
+    if *state.playing_torrent.lock().await == Some(torrent_id) {
+        return Ok(());
+    }
+    engine(&state).await?.delete(torrent_id).await.map_err(|err| format!("{err:#}"))
+}
+
+/// Pause the playing torrent when the video ends (no more uploading) and
+/// resume it if playback continues (a seek back may need more pieces).
+#[tauri::command]
+async fn player_torrent_active(state: tauri::State<'_, AppState>, active: bool) -> Result<(), String> {
+    let Some(torrent) = *state.playing_torrent.lock().await else { return Ok(()) };
+    let engine = engine(&state).await?;
+    let result = if active { engine.resume(torrent).await } else { engine.pause(torrent).await };
+    result.map_err(|err| format!("{err:#}"))
 }
 
 // ---------------------------------------------------------------- mining ---
@@ -1166,6 +1375,10 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
+            // Player chunks a forced quit left behind (normally removed when
+            // the player closes), and the old mpv socket.
+            let _ = std::fs::remove_dir_all(data_dir.join("hls"));
+            let _ = std::fs::remove_file(data_dir.join("mpv.sock"));
             let mut addons = AddonStore::load(&data_dir.join("addons.json"));
             // The built-in add-on ships with the app: always use the current
             // manifest, not the copy saved at install time (which may predate
@@ -1204,6 +1417,8 @@ pub fn run() {
                 settings: RwLock::new(settings),
                 sessions_identity: Mutex::new(Default::default()),
                 library_identities: Mutex::new(identities),
+                playing_torrent: Mutex::new(None),
+                open_generation: std::sync::atomic::AtomicU64::new(0),
             });
             tauri::async_runtime::spawn(install_default_catalogs(app.handle().clone()));
             Ok(())
@@ -1226,6 +1441,9 @@ pub fn run() {
             player_load_subtitles,
             player_mine,
             close_player,
+            cancel_player_open,
+            player_torrent_active,
+            discard_torrent,
             get_settings,
             save_settings,
             subtitle_context,
@@ -1249,10 +1467,15 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
-            // Don't leave ffmpeg transcodes running after the window closes.
+            // Don't leave ffmpeg transcodes running after the window closes,
+            // nor watched torrents on disk.
             if let tauri::RunEvent::Exit = event {
-                if let Some(server) = app.state::<AppState>().hls.get().cloned() {
+                let state = app.state::<AppState>();
+                if let Some(server) = state.hls.get().cloned() {
                     tauri::async_runtime::block_on(server.close_all());
+                }
+                if let Some(engine) = state.engine.get().cloned() {
+                    tauri::async_runtime::block_on(engine.delete_all());
                 }
             }
         });

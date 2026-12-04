@@ -1304,6 +1304,78 @@ kbd {
   pointer-events: none;
 }
 
+/* Shown the moment play is pressed, until the player is ready. */
+.player-loading-art {
+  position: absolute;
+  inset: -40px;
+  width: calc(100% + 80px);
+  height: calc(100% + 80px);
+  object-fit: cover;
+  filter: blur(28px) brightness(0.32);
+  animation: player-loading-in 0.4s ease both;
+}
+
+.player-loading-body {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 0 24px;
+  text-align: center;
+  animation: player-loading-in 0.25s ease both;
+}
+
+.player-loading-ring {
+  width: 46px;
+  height: 46px;
+  margin-bottom: 14px;
+  border-radius: 50%;
+  border: 3px solid rgba(255, 255, 255, 0.16);
+  border-top-color: #fff;
+  animation: player-loading-spin 0.9s linear infinite;
+}
+
+.player-loading-episode {
+  margin: 0;
+  font-size: 15px;
+  font-weight: 600;
+  color: #fff;
+}
+
+.player-loading-stage {
+  margin: 0;
+  font-size: 13px;
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.player-loading-stats {
+  margin: 4px 0 0;
+  font-size: 12px;
+  color: rgba(255, 255, 255, 0.5);
+  font-variant-numeric: tabular-nums;
+}
+
+@keyframes player-loading-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@keyframes player-loading-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .player-loading-ring {
+    animation-duration: 2.4s;
+  }
+}
+
 /* Subtitles: real text, sized to the window, hoverable word by word. */
 .subtitle-box {
   position: absolute;
