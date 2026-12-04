@@ -291,7 +291,11 @@ impl HlsSession {
             return cues;
         }
         let Some(track) = track else { return Vec::new() };
+        self.track_cues(track)
+    }
 
+    /// Cues of one embedded text track (filled in as the encoder reads on).
+    pub fn track_cues(&self, track: usize) -> Vec<Cue> {
         let prefix = format!("subs-{track}-");
         let mut lists = Vec::new();
         if let Ok(entries) = std::fs::read_dir(&self.dir) {

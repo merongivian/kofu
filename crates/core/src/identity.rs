@@ -43,6 +43,10 @@ pub struct MediaIdentity {
     pub season: Option<u32>,
     /// Episode within the season / within the AniList-Kitsu entry for anime.
     pub episode: Option<u32>,
+    /// The episode as `season` counts it, when `episode` was remapped to an
+    /// anime entry's own numbering (S03E13 → Season 3 Part 2, episode 1).
+    #[serde(default)]
+    pub tv_episode: Option<u32>,
     /// True once `resolve` ran, so it isn't repeated.
     #[serde(default)]
     pub resolved: bool,
@@ -296,6 +300,9 @@ async fn remap_anime_episode(identity: &mut MediaIdentity) {
     identity.anilist = Some(anilist);
     identity.kitsu = entry.and_then(|e| as_u64(&e["kitsu"]));
     identity.mal = entry.and_then(|e| as_u64(&e["myanimelist"]));
+    if identity.season.is_some() {
+        identity.tv_episode = identity.episode;
+    }
     identity.episode = Some(number);
     // Titles of that entry ("… Season 3"), not of the first season.
     identity.alt_titles.clear();

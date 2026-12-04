@@ -16,7 +16,7 @@ pub fn ffprobe_binary() -> String {
     std::env::var("KOTOBA_FFPROBE").unwrap_or_else(|_| "ffprobe".to_string())
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct Track {
     /// Absolute stream index in the container (what `-map 0:N` takes).
     pub index: usize,
@@ -26,7 +26,7 @@ pub struct Track {
     pub default: bool,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Default, Serialize)]
 pub struct MediaInfo {
     pub duration: f64,
     pub video: Option<Track>,

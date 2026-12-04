@@ -1387,13 +1387,45 @@ kbd {
   transform: translateX(-50%);
   max-width: 88%;
   text-align: center;
-  transition: bottom 0.2s ease;
+  transition: bottom 0.2s ease, left 0.25s ease;
   z-index: 2;
   cursor: auto;
 }
 
 .subtitle-box.raised {
   bottom: 110px;
+}
+
+/* Second subtitles: Japanese on the left half, the other language on the right. */
+.subtitle-box.dual {
+  left: 26%;
+  max-width: 47%;
+}
+
+.subtitle-box.secondary-box {
+  left: 74%;
+  max-width: 47%;
+}
+
+/* Swapped: Japanese on the right, second subtitles on the left. */
+.subtitle-box.dual.swapped {
+  left: 74%;
+}
+
+.subtitle-box.secondary-box.swapped {
+  left: 26%;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .subtitle-box {
+    transition: none;
+  }
+}
+
+.subtitle-line.secondary-line {
+  font-family: inherit;
+  font-size: clamp(17px, 2.4vw, 38px);
+  font-weight: 600;
 }
 
 .subtitle-cue + .subtitle-cue {
@@ -2347,6 +2379,33 @@ div.gloss {
   font-size: 12.5px;
 }
 
+.settings-field + .settings-field {
+  margin-top: 18px;
+}
+
+.settings-field select {
+  align-self: flex-start;
+  min-width: 200px;
+}
+
+/* Checkbox beside its label and description. */
+.settings-field label.settings-check {
+  flex-direction: row;
+  align-items: flex-start;
+  gap: 10px;
+  cursor: pointer;
+}
+
+.settings-check input {
+  margin-top: 2px;
+}
+
+.settings-check > span {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
 .subs-match {
   color: #b9c3d8;
 }
@@ -2368,6 +2427,97 @@ div.gloss {
 
 .sync-panel {
   width: min(340px, calc(100% - 36px));
+}
+
+/* 訳 panel: second subtitles, set up right in the player. */
+.secondary-panel {
+  width: min(320px, calc(100% - 36px));
+  gap: 12px;
+}
+
+.panel-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+}
+
+.panel-row select {
+  min-width: 150px;
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.06);
+  color: var(--text);
+  font-size: 13px;
+}
+
+/* Two-option switch (Left | Right). */
+.segmented {
+  display: inline-flex;
+  padding: 2px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.04);
+}
+
+.segmented button {
+  min-width: 64px;
+  padding: 5px 12px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--muted);
+  font-size: 12.5px;
+  cursor: pointer;
+}
+
+.segmented button.on {
+  background: var(--accent);
+  color: #fff;
+}
+
+.subs-panel p.secondary-status {
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.subs-panel p.secondary-status.missing {
+  color: #e8b4b4;
+}
+
+/* Shown while machine-translated second subtitles are on screen. */
+.machine-note {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 9px 11px;
+  border-radius: 8px;
+  border: 1px solid rgba(240, 190, 90, 0.35);
+  background: rgba(240, 190, 90, 0.1);
+  color: #f1d59c;
+  font-size: 12.5px;
+  line-height: 1.4;
+}
+
+.machine-note span {
+  color: #d9c9a6;
+}
+
+.secondary-status .link {
+  font-size: inherit;
+}
+
+.secondary-error {
+  display: block;
+  color: #e8b4b4;
+}
+
+.secondary-status > .secondary-error:not(:first-child) {
+  margin-top: 4px;
 }
 
 .sync-value {

@@ -57,6 +57,46 @@ type Hover = {
 const MINE_KEY = "b";
 const FURIGANA_KEY = "r";
 const FURIGANA_STORAGE = "kotoba.furigana";
+const SECONDARY_KEY = "s";
+const LAST_LANGUAGE_STORAGE = "kotoba.secondary-last";
+
+function lastLanguage(): string | null {
+  try {
+    return localStorage.getItem(LAST_LANGUAGE_STORAGE);
+  } catch {
+    return null;
+  }
+}
+
+function storeLastLanguage(code: string) {
+  try {
+    localStorage.setItem(LAST_LANGUAGE_STORAGE, code);
+  } catch {
+    // Remembering is a convenience only.
+  }
+}
+/** "on" = Japanese on the right, second subtitles on the left. */
+const SWAP_STORAGE = "kotoba.dual-swap";
+
+/** Second subtitles beside the Japanese, in the language set in Settings. */
+type Secondary = {
+  /** "track" (inside the video), "opensubtitles", or "machine" (translated Japanese). */
+  source: "track" | "opensubtitles" | "machine";
+  label: string;
+  cues: Cue[];
+  /** More lines may come: ask again in a while. */
+  growing: boolean;
+  /** Machine translations: who translated the newest lines (null = from cache). */
+  service: string | null;
+};
+
+function storeFlag(key: string, on: boolean) {
+  try {
+    localStorage.setItem(key, on ? "on" : "off");
+  } catch {
+    // Remembering is a convenience only.
+  }
+}
 
 /** A piece of a subtitle line, with its reading when it has kanji. */
 type RubyPart = { text: string; reading?: string };
@@ -391,19 +431,262 @@ export default function Player({
 
   const toggleFurigana = useCallback(() => {
     setFurigana((on) => {
-      try {
-        localStorage.setItem(FURIGANA_STORAGE, on ? "off" : "on");
-      } catch {
-        // Remembering is a convenience only.
-      }
+      storeFlag(FURIGANA_STORAGE, !on);
       return !on;
     });
+  }, []);
+
+  // ------------------------------------------------------ second subtitles --
+  const [secondary, setSecondary] = useState<Secondary | null>(null);
+  /** Language chosen in the 訳 panel (null = off); saved with the settings. */
+  const [secondaryLanguage, setSecondaryLanguage] = useState<string | null>(null);
+  const [machineTranslation, setMachineTranslation] = useState(false);
+  const [languages, setLanguages] = useState<{ code: string; name: string; common: boolean }[]>([]);
+  const [secondaryPanel, setSecondaryPanel] = useState(false);
+  /** Languages with real subtitles for this video (null while checking). */
+  const [included, setIncluded] = useState<string[] | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    setIncluded(null);
+    invoke<string[]>("secondary_available", { id: session.id })
+      .then((codes) => alive && setIncluded(codes))
+      .catch(() => alive && setIncluded([]));
+    return () => {
+      alive = false;
+    };
+  }, [session.id]);
+  /** Why second subtitles failed last (e.g. translation service down). */
+  const [secondaryError, setSecondaryError] = useState<string | null>(null);
+  /** Service that machine-translated (kept when later lines come from cache). */
+  const [translationService, setTranslationService] = useState<string | null>(null);
+  /** null = not looked yet / looking; "none" = nothing for this video. */
+  const [secondaryStatus, setSecondaryStatus] = useState<"loading" | "found" | "none" | null>(null);
+  const showSecondary = secondaryLanguage !== null;
+  /** Automatic timing of downloaded second subtitles (synced to the audio). */
+  const [secondarySync, setSecondarySync] = useState({ offset: 0, scale: 1 });
+  /** Manual shifts made to the Japanese, applied to real second subtitles
+   *  too (machine translations follow the Japanese timing on their own). */
+  const [secondaryShift, setSecondaryShift] = useState(0);
+  const secondaryBusy = useRef(false);
+  const secondarySynced = useRef(false);
+  const secondarySource = useRef<Secondary["source"] | null>(null);
+  secondarySource.current = secondary?.source ?? null;
+
+  /** Line downloaded second subtitles up with the audio. */
+  const syncSecondary = useCallback(
+    async (around: number) => {
+      try {
+        const result = await invoke<{ offset: number; scale: number; confident: boolean }>("secondary_autosync", {
+          id: session.id,
+          around,
+        });
+        if (result.confident) setSecondarySync({ offset: result.offset, scale: result.scale });
+      } catch {
+        // Keep the timing it had.
+      }
+    },
+    [session.id],
+  );
+
+  /** A manual timing change to the Japanese: move real second subtitles along. */
+  const shiftSecondary = useCallback((delta: number) => {
+    if (secondarySource.current && secondarySource.current !== "machine") {
+      setSecondaryShift((current) => Math.round((current + delta) * 1000) / 1000);
+    }
+  }, []);
+
+  useEffect(() => {
+    invoke<{ secondary_language?: string | null; machine_translation?: boolean }>("get_settings")
+      .then((settings) => {
+        setSecondaryLanguage(settings.secondary_language ?? null);
+        setMachineTranslation(Boolean(settings.machine_translation));
+      })
+      .catch(() => {});
+    invoke<{ code: string; name: string; common: boolean }[]>("secondary_languages")
+      .then(setLanguages)
+      .catch(() => {});
+  }, []);
+
+  /** Save a second-subtitle choice (kept for the next videos too). */
+  const saveSecondary = useCallback(
+    async (change: { secondary_language?: string | null; machine_translation?: boolean }) => {
+      const settings = await invoke<Record<string, unknown>>("get_settings");
+      await invoke("save_settings", { settings: { ...settings, ...change } });
+      if ("secondary_language" in change) {
+        setSecondaryLanguage(change.secondary_language ?? null);
+        if (change.secondary_language) storeLastLanguage(change.secondary_language);
+      }
+      if ("machine_translation" in change) setMachineTranslation(Boolean(change.machine_translation));
+    },
+    [],
+  );
+
+  useEffect(() => {
+    setSecondary(null);
+    setSecondarySync({ offset: 0, scale: 1 });
+    setSecondaryShift(0);
+    setSecondaryError(null);
+    setTranslationService(null);
+    secondarySynced.current = false;
+    if (!secondaryLanguage) {
+      setSecondaryStatus(null);
+      return;
+    }
+    setSecondaryStatus("loading");
+    let alive = true;
+    let timer: number | undefined;
+    let lastError = "";
+    const load = async () => {
+      if (secondaryBusy.current) {
+        timer = window.setTimeout(load, 500);
+        return;
+      }
+      secondaryBusy.current = true;
+      try {
+        const found = await invoke<Secondary | null>("secondary_subtitles", { id: session.id });
+        if (!alive) return;
+        setSecondary(found);
+        setSecondaryStatus(found ? "found" : "none");
+        setSecondaryError(null);
+        lastError = "";
+        if (found?.service) setTranslationService(found.service);
+        if (found?.source === "opensubtitles" && !secondarySynced.current) {
+          secondarySynced.current = true;
+          syncSecondary(videoRef.current?.currentTime ?? 0);
+        }
+        if (found?.growing) timer = window.setTimeout(load, 4000);
+      } catch (err) {
+        // Translation failed (rate limit, bad key…): say why — again only if
+        // the reason changes — keep any lines already translated, retry later.
+        if (!alive) return;
+        const message = String(err);
+        setSecondaryError(message);
+        setSecondaryStatus((current) => (current === "found" ? current : "none"));
+        if (message !== lastError) showToast(`Second subtitles: ${message}`, true);
+        lastError = message;
+        timer = window.setTimeout(load, 30000);
+      } finally {
+        secondaryBusy.current = false;
+      }
+    };
+    load();
+    return () => {
+      alive = false;
+      window.clearTimeout(timer);
+    };
+  }, [session.id, secondaryLanguage, machineTranslation, showToast, syncSecondary]);
+
+  /** The language menu: what this video includes, then what can only be
+   *  machine-translated (common languages first in each). */
+  const languageGroups = useMemo(() => {
+    const ordered = [...languages].sort(
+      (a, b) => Number(b.common) - Number(a.common) || a.name.localeCompare(b.name),
+    );
+    if (included === null) {
+      return [{ label: "All languages (checking this video…)", list: ordered, machine: false, disabled: false }];
+    }
+    return [
+      {
+        label: "Included with this video",
+        list: ordered.filter((l) => included.includes(l.code)),
+        machine: false,
+        disabled: false,
+      },
+      {
+        label: machineTranslation ? "Machine translated" : "Machine translated (off in Settings)",
+        list: ordered.filter((l) => !included.includes(l.code)),
+        machine: true,
+        disabled: !machineTranslation,
+      },
+    ].filter((group) => group.list.length > 0);
+  }, [included, languages, machineTranslation]);
+
+  /** S: off, or back on in the last language used (or open the panel). */
+  const toggleSecondary = useCallback(() => {
+    if (secondaryLanguage) {
+      saveSecondary({ secondary_language: null }).catch((err) => showToast(String(err), true));
+      return;
+    }
+    const last = lastLanguage();
+    if (last) saveSecondary({ secondary_language: last }).catch((err) => showToast(String(err), true));
+    else setSecondaryPanel(true);
+  }, [saveSecondary, secondaryLanguage, showToast]);
+
+  /** Each second-subtitle line tied to the Japanese line it overlaps most,
+   *  so the two appear and disappear together; lines matching no Japanese
+   *  line ("orphans") keep their own timing. Recomputed only when the
+   *  subtitles or their timing change, not on every frame. */
+  const secondaryPairs = useMemo(() => {
+    if (!secondary || !showSecondary) return null;
+    const [shift, stretch] =
+      secondary.source === "machine"
+        ? [offset, scale] // follows the Japanese it was translated from
+        : secondary.source === "opensubtitles"
+          ? [secondarySync.offset + secondaryShift, secondarySync.scale]
+          : [secondaryShift, 1]; // a track inside the video: already timed to it
+    const japanese = dialogue
+      .map((cue) => ({ cue, start: cue.start * scale + offset, end: cue.end * scale + offset }))
+      .sort((a, b) => a.start - b.start);
+    const byJapanese = new Map<Cue, Cue[]>();
+    const orphans: { cue: Cue; start: number; end: number }[] = [];
+    let first = 0;
+    for (const cue of secondary.cues) {
+      if (cue.positioned) continue;
+      const start = cue.start * stretch + shift;
+      const end = cue.end * stretch + shift;
+      // Japanese lines are sorted by start; skip the ones long over.
+      while (first < japanese.length && japanese[first].end < start - 30) first++;
+      let best: (typeof japanese)[number] | null = null;
+      let bestOverlap = 0;
+      for (let j = first; j < japanese.length && japanese[j].start < end; j++) {
+        const overlap = Math.min(end, japanese[j].end) - Math.max(start, japanese[j].start);
+        if (overlap > bestOverlap) {
+          bestOverlap = overlap;
+          best = japanese[j];
+        }
+      }
+      // A real match covers a fair part of the shorter of the two lines.
+      if (best && bestOverlap >= 0.3 * Math.min(end - start, best.end - best.start)) {
+        const list = byJapanese.get(best.cue) ?? [];
+        list.push(cue);
+        byJapanese.set(best.cue, list);
+      } else {
+        orphans.push({ cue, start, end });
+      }
+    }
+    return { byJapanese, orphans };
+  }, [dialogue, offset, scale, secondary, secondaryShift, secondarySync, showSecondary]);
+  const dual = Boolean(secondary && showSecondary);
+  /** Japanese on the right instead of the left. */
+  const [swapped, setSwapped] = useState(() => {
+    try {
+      return localStorage.getItem(SWAP_STORAGE) === "on";
+    } catch {
+      return false;
+    }
+  });
+  /** Put the second subtitles on the left (Japanese right) or the right. */
+  const secondaryOnLeft = useCallback((left: boolean) => {
+    storeFlag(SWAP_STORAGE, left);
+    setSwapped(left);
   }, []);
 
   const active = useMemo(
     () => dialogue.filter((cue) => cue.start * scale + offset <= time && time < cue.end * scale + offset),
     [dialogue, offset, scale, time],
   );
+
+  /** Second-subtitle lines on screen now: those of the Japanese lines on
+   *  screen, plus unmatched ones that are due. */
+  const secondaryActive = useMemo(() => {
+    if (!secondaryPairs) return [];
+    const lines = active.flatMap((cue) => secondaryPairs.byJapanese.get(cue) ?? []);
+    for (const orphan of secondaryPairs.orphans) {
+      if (orphan.start <= time && time < orphan.end) lines.push(orphan.cue);
+    }
+    return [...new Set(lines)];
+  }, [active, secondaryPairs, time]);
 
   /** The line to mine: the one on screen, else the last one shown. */
   const currentLine = useCallback((): Cue | null => {
@@ -463,9 +746,10 @@ export default function Player({
       if (!target) return;
       const next = now - target.start * scale;
       setOffset(next);
+      shiftSecondary(next - offset);
       showToast(`Subtitle offset ${next >= 0 ? "+" : ""}${next.toFixed(3)}s`);
     },
-    [dialogue, offset, scale, showToast, time],
+    [dialogue, offset, scale, shiftSecondary, showToast, time],
   );
 
   const nudge = useCallback(
@@ -475,8 +759,9 @@ export default function Player({
         showToast(`Subtitle offset ${next >= 0 ? "+" : ""}${next.toFixed(3)}s`);
         return next;
       });
+      shiftSecondary(delta);
     },
-    [showToast],
+    [shiftSecondary, showToast],
   );
 
   // ---------------------------------------------------------------- sync --
@@ -515,6 +800,9 @@ export default function Player({
         if (result.confident) {
           setOffset(Math.round(result.offset * 1000) / 1000);
           setScale(result.scale);
+          // Second subtitles: drop manual shifts, re-sync a downloaded file.
+          setSecondaryShift(0);
+          if (secondarySource.current === "opensubtitles") syncSecondary(video?.currentTime ?? 0);
           const drift = result.scale !== 1 ? " (fps corrected)" : "";
           showToast(`Synced: ${result.offset >= 0 ? "+" : ""}${result.offset.toFixed(2)}s${drift}`);
         } else if (!quiet) {
@@ -526,7 +814,7 @@ export default function Player({
         setSyncing(false);
       }
     },
-    [session.id, showToast],
+    [session.id, showToast, syncSecondary],
   );
 
   /** New external subtitles: reuse remembered timing, else auto-sync. */
@@ -687,6 +975,7 @@ export default function Player({
       else if (event.key === "]") nudge(0.1);
       else if (event.key.toLowerCase() === "f") toggleFullscreen();
       else if (event.key.toLowerCase() === FURIGANA_KEY && !modifier) toggleFurigana();
+      else if (event.key.toLowerCase() === SECONDARY_KEY && !modifier) toggleSecondary();
       else if (event.key.toLowerCase() === MINE_KEY && !modifier) mine(currentLine());
       else if (event.key === "Escape") {
         if (hover) hideLookup();
@@ -696,7 +985,7 @@ export default function Player({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [alignTo, close, currentLine, fullscreen, hideLookup, hover, mine, nudge, seekBy, toggleFullscreen, toggleFurigana, togglePlay, wake]);
+  }, [alignTo, close, currentLine, fullscreen, hideLookup, hover, mine, nudge, seekBy, toggleFullscreen, toggleFurigana, toggleSecondary, togglePlay, wake]);
 
   // Drop a subtitle file (e.g. from jimaku.cc) anywhere on the player.
   useEffect(() => {
@@ -787,7 +1076,7 @@ export default function Player({
 
       {active.length > 0 && (
         <div
-          className={`subtitle-box${controls || paused ? " raised" : ""}${furigana ? " furigana" : ""}`}
+          className={`subtitle-box${controls || paused ? " raised" : ""}${furigana ? " furigana" : ""}${dual ? ` dual${swapped ? " swapped" : ""}` : ""}`}
           lang="ja"
           onMouseEnter={() => {
             keepOpen();
@@ -854,6 +1143,23 @@ export default function Player({
         </div>
       )}
 
+      {dual && secondaryActive.length > 0 && (
+        <div
+          className={`subtitle-box secondary-box${swapped ? " swapped" : ""}${controls || paused ? " raised" : ""}`}
+          title={secondary?.label}
+        >
+          {secondaryActive.map((cue) => (
+            <div key={cueKey(cue)} className="subtitle-cue">
+              {cue.text.split("\n").map((line, index) => (
+                <div key={index} className="subtitle-line secondary-line">
+                  {line}
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+
       {hover && (
         <div
           className="dict-popup"
@@ -885,6 +1191,105 @@ export default function Player({
             Search
           </button>{" "}
           or drop an .ass / .srt file here.
+        </div>
+      )}
+
+      {secondaryPanel && (
+        <div className="subs-panel secondary-panel" onClick={(event) => event.stopPropagation()}>
+          <header>
+            <strong>Second subtitles</strong>
+            <button className="player-btn" onClick={() => setSecondaryPanel(false)} aria-label="Close">
+              ✕
+            </button>
+          </header>
+
+          <div className="panel-row">
+            <label htmlFor="secondary-language">Language</label>
+            <select
+              id="secondary-language"
+              value={secondaryLanguage ?? ""}
+              onChange={(event) =>
+                saveSecondary({ secondary_language: event.target.value || null }).catch((err) =>
+                  showToast(String(err), true),
+                )
+              }
+            >
+              <option value="">Off</option>
+              {languageGroups.map((group) => (
+                <optgroup key={group.label} label={group.label}>
+                  {group.list.map((language) => (
+                    <option key={language.code} value={language.code} disabled={group.disabled}>
+                      {language.name}
+                      {group.machine && language.code === secondaryLanguage ? " · machine translated" : ""}
+                    </option>
+                  ))}
+                </optgroup>
+              ))}
+            </select>
+          </div>
+
+          {showSecondary && secondary?.source === "machine" && (
+            <div className="machine-note" role="note">
+              <strong>Machine translated</strong>
+              <span>
+                No {languages.find((l) => l.code === secondaryLanguage)?.name ?? ""} subtitles exist for this video,
+                so the Japanese is translated automatically. Expect some mistakes.
+              </span>
+            </div>
+          )}
+
+          {showSecondary && (
+            <div className="panel-row">
+              <span id="secondary-side">Show on</span>
+              <div className="segmented" role="radiogroup" aria-labelledby="secondary-side">
+                {[
+                  { left: true, label: "Left" },
+                  { left: false, label: "Right" },
+                ].map((side) => (
+                  <button
+                    key={side.label}
+                    role="radio"
+                    aria-checked={swapped === side.left}
+                    className={swapped === side.left ? "on" : ""}
+                    onClick={() => secondaryOnLeft(side.left)}
+                  >
+                    {side.label}
+                  </button>
+                ))}
+              </div>
+            </div>
+          )}
+
+          {showSecondary && (
+            <p className={`secondary-status${secondaryStatus === "none" ? " missing" : ""}`}>
+              {secondaryStatus === "loading" && "Looking for subtitles…"}
+              {secondaryStatus === "found" &&
+                secondary &&
+                (secondary.source === "track"
+                  ? "From the video itself"
+                  : secondary.source === "opensubtitles"
+                    ? "From OpenSubtitles, synced to the audio"
+                    : `Translated with ${translationService ?? "Google Translate or DeepL"}`)}
+              {secondaryError && (
+                <span className="secondary-error">
+                  {secondaryStatus === "found" ? "Newer lines couldn't be translated: " : ""}
+                  {secondaryError}
+                </span>
+              )}
+              {secondaryStatus === "none" &&
+                !secondaryError &&
+                (machineTranslation ? (
+                  "None for this video."
+                ) : (
+                  <>
+                    None for this video.{" "}
+                    <button className="link" onClick={openSettings}>
+                      Machine translation is off in Settings
+                    </button>
+                  </>
+                ))}
+            </p>
+          )}
         </div>
       )}
 
@@ -994,7 +1399,11 @@ export default function Player({
               type="number"
               step={0.1}
               value={Math.round(offset * 100) / 100}
-              onChange={(event) => setOffset(Number(event.target.value) || 0)}
+              onChange={(event) => {
+                const next = Number(event.target.value) || 0;
+                shiftSecondary(next - offset);
+                setOffset(next);
+              }}
               aria-label="Offset in seconds"
             />
             <span className="muted">s{scale !== 1 ? ` · ×${scale.toFixed(4)}` : ""}</span>
@@ -1016,6 +1425,7 @@ export default function Player({
               onClick={() => {
                 setOffset(0);
                 setScale(1);
+                setSecondaryShift(0);
               }}
             >
               Reset
@@ -1134,6 +1544,14 @@ export default function Player({
             title="Find subtitles online"
           >
             {subsBusy === "search" ? "字幕…" : "字幕"}
+          </button>
+          <button
+            className={`player-btn${showSecondary ? " on" : ""}`}
+            onClick={() => setSecondaryPanel((open) => !open)}
+            title={secondary ? `Second subtitles: ${secondary.label} (S)` : "Second subtitles (S)"}
+            lang="ja"
+          >
+            訳
           </button>
           <button
             className={`player-btn${furigana ? " on" : ""}`}

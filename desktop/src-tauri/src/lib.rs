@@ -41,6 +41,11 @@ struct AppState {
     /// Bumped by every `open_player` and by cancelling one: an open whose
     /// number is no longer current stops and cleans up after itself.
     open_generation: std::sync::atomic::AtomicU64,
+    /// Machine translation for second subtitles (with its on-disk cache).
+    translator: jp_tv_core::translate::Translator,
+    /// Where each player session's second subtitles come from, decided once
+    /// per session and language.
+    secondary: Mutex<std::collections::HashMap<(String, String), SecondarySource>>,
     /// Word splitter for furigana, loaded the first time it's needed.
     furigana: OnceCell<Arc<jp_tv_core::furigana::Furigana>>,
 }
@@ -61,11 +66,23 @@ struct IdentityHint {
 }
 
 /// User settings persisted to `<app_data>/settings.json`.
-#[derive(Clone, Default, Serialize, serde::Deserialize)]
+#[derive(Clone, Serialize, serde::Deserialize)]
 struct AppSettings {
     /// Personal key from jimaku.cc/account, for downloading Japanese subtitles.
     #[serde(default)]
     jimaku_api_key: Option<String>,
+    /// Language of the second subtitles shown beside the Japanese
+    /// (`secondary::LANGUAGES` code); None = off.
+    #[serde(default)]
+    secondary_language: Option<String>,
+    /// Machine-translate the Japanese subtitles when no real second
+    /// subtitles exist (Google Translate's free web service, then DeepL).
+    /// On unless turned off in Settings.
+    #[serde(default = "enabled")]
+    machine_translation: bool,
+    /// The user's DeepL API key, used when Google Translate fails.
+    #[serde(default)]
+    deepl_api_key: Option<String>,
     /// The default catalogs were installed once; removing one later sticks.
     #[serde(default)]
     default_catalogs_installed: bool,
@@ -76,6 +93,25 @@ struct AppSettings {
     /// The Kitsu add-on (replaced by the built-in anime catalog) was removed.
     #[serde(default)]
     kitsu_removed: bool,
+}
+
+fn enabled() -> bool {
+    true
+}
+
+impl Default for AppSettings {
+    fn default() -> Self {
+        Self {
+            jimaku_api_key: None,
+            secondary_language: None,
+            machine_translation: true,
+            deepl_api_key: None,
+            default_catalogs_installed: false,
+            japan_catalog_installed: false,
+            anime_catalog_installed: false,
+            kitsu_removed: false,
+        }
+    }
 }
 
 /// Metadata-only catalogs (no video): Discover and exact-ID subtitle matching
@@ -798,6 +834,9 @@ async fn save_settings(state: tauri::State<'_, AppState>, mut settings: AppSetti
     let bytes = serde_json::to_vec_pretty(&settings).map_err(|err| err.to_string())?;
     std::fs::write(state.settings_path(), bytes).map_err(|err| err.to_string())?;
     *state.settings.write().await = settings;
+    // Second-subtitle sources were picked under the old settings (e.g.
+    // "nothing found" before machine translation was turned on): pick again.
+    state.secondary.lock().await.clear();
     Ok(())
 }
 
@@ -1124,9 +1163,178 @@ async fn subtitle_autosync(
     .map_err(|err| format!("{err:#}"))
 }
 
+// ------------------------------------------------------ second subtitles ---
+
+#[derive(Clone)]
+enum SecondarySource {
+    /// A track inside the video (fills in as the encoder reads on).
+    Track(usize, String),
+    /// Downloaded from OpenSubtitles.
+    Fetched(String, Vec<Cue>),
+    /// The Japanese subtitles, machine-translated.
+    Machine,
+    None,
+}
+
+#[derive(Serialize)]
+struct SecondaryView {
+    /// "track", "opensubtitles" or "machine": how to time them (tracks and
+    /// translations follow the video / the Japanese; downloads need syncing).
+    source: &'static str,
+    label: String,
+    cues: Vec<Cue>,
+    /// More lines may come (track still being read, Japanese still growing).
+    growing: bool,
+    /// For machine translations: the service that translated the newest
+    /// lines ("Google Translate" / "DeepL"); None when all came from cache.
+    service: Option<&'static str>,
+}
+
+#[tauri::command]
+fn secondary_languages() -> Vec<jp_tv_core::secondary::Language> {
+    jp_tv_core::secondary::LANGUAGES.to_vec()
+}
+
+/// Second subtitles for a player session in the language chosen in
+/// Settings: the video's own track, else OpenSubtitles, else (if allowed) a
+/// machine translation of the Japanese. None when off or nothing exists.
+#[tauri::command]
+async fn secondary_subtitles(state: tauri::State<'_, AppState>, id: String) -> Result<Option<SecondaryView>, String> {
+    use jp_tv_core::secondary;
+    let settings = state.settings.read().await.clone();
+    let Some(language) = settings.secondary_language.as_deref().and_then(secondary::language) else {
+        return Ok(None);
+    };
+    let session = session(&state, &id).await?;
+    let key = (id.clone(), language.code.to_string());
+
+    let known = state.secondary.lock().await.get(&key).cloned();
+    let source = match known {
+        Some(source) => source,
+        None => {
+            let source = if let Some(track) = secondary::pick_track(&session.info, language) {
+                let title = session
+                    .info
+                    .subtitles
+                    .iter()
+                    .find(|t| t.index == track)
+                    .and_then(|t| t.title.clone())
+                    .unwrap_or_else(|| language.name.to_string());
+                SecondarySource::Track(track, title)
+            } else {
+                let playing = state.sessions_identity.lock().await.get(&id).cloned();
+                let fetched = match playing {
+                    Some(mut playing) => {
+                        playing.identity = media_identity::resolve(playing.identity).await;
+                        state.sessions_identity.lock().await.insert(id.clone(), playing.clone());
+                        secondary::opensubtitles(&playing.identity, language).await.ok().flatten()
+                    }
+                    None => None,
+                };
+                match fetched {
+                    Some((label, cues)) => SecondarySource::Fetched(label, cues),
+                    None if settings.machine_translation => SecondarySource::Machine,
+                    None => SecondarySource::None,
+                }
+            };
+            state.secondary.lock().await.insert(key, source.clone());
+            source
+        }
+    };
+
+    Ok(match source {
+        SecondarySource::Track(track, title) => Some(SecondaryView {
+            source: "track",
+            label: title,
+            cues: session.track_cues(track),
+            growing: true,
+            service: None,
+        }),
+        SecondarySource::Fetched(label, cues) => {
+            Some(SecondaryView { source: "opensubtitles", label, cues, growing: false, service: None })
+        }
+        SecondarySource::Machine => {
+            let japanese: Vec<Cue> = session.cues().await.into_iter().filter(|c| !c.positioned).collect();
+            let lines: Vec<String> = japanese.iter().map(|c| c.text.replace('\n', " ")).collect();
+            let deepl_key = settings.deepl_api_key.as_deref().filter(|k| !k.trim().is_empty());
+            let (translated, service) = state
+                .translator
+                .translate(&lines, language.code, deepl_key, language.deepl)
+                .await
+                .map_err(|err| format!("{err:#}"))?;
+            let cues = japanese
+                .into_iter()
+                .zip(translated)
+                .map(|(cue, text)| Cue { text, ..cue })
+                .collect();
+            Some(SecondaryView {
+                source: "machine",
+                label: format!("{} · machine translated", language.name),
+                cues,
+                growing: true,
+                service,
+            })
+        }
+        SecondarySource::None => None,
+    })
+}
+
+/// Languages with real second subtitles for this video (its own tracks and
+/// OpenSubtitles); the rest can only be machine-translated.
+#[tauri::command]
+async fn secondary_available(state: tauri::State<'_, AppState>, id: String) -> Result<Vec<String>, String> {
+    let session = session(&state, &id).await?;
+    let playing = state.sessions_identity.lock().await.get(&id).cloned();
+    let identity = match playing {
+        Some(mut playing) => {
+            playing.identity = media_identity::resolve(playing.identity).await;
+            state.sessions_identity.lock().await.insert(id.clone(), playing.clone());
+            Some(playing.identity)
+        }
+        None => None,
+    };
+    Ok(jp_tv_core::secondary::available_languages(&session.info, identity.as_ref())
+        .await
+        .into_iter()
+        .map(str::to_string)
+        .collect())
+}
+
+/// Line a downloaded second subtitle up with the audio (they're often timed
+/// for another release), like `subtitle_autosync` does for the Japanese.
+#[tauri::command]
+async fn secondary_autosync(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    around: f64,
+) -> Result<jp_tv_core::subsync::SyncResult, String> {
+    let session = session(&state, &id).await?;
+    let cues = {
+        let secondary = state.secondary.lock().await;
+        secondary
+            .iter()
+            .find_map(|((session_id, _), source)| match source {
+                SecondarySource::Fetched(_, cues) if *session_id == id => Some(cues.clone()),
+                _ => None,
+            })
+            .ok_or("no downloaded second subtitles to sync")?
+    };
+    jp_tv_core::subsync::auto_sync(
+        &session.source,
+        session.current_audio().await,
+        &cues,
+        around,
+        session.info.duration,
+        |_| {},
+    )
+    .await
+    .map_err(|err| format!("{err:#}"))
+}
+
 #[tauri::command]
 async fn close_player(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
     state.sessions_identity.lock().await.remove(&id);
+    state.secondary.lock().await.retain(|(session_id, _), _| *session_id != id);
     hls(&state).await?.close(&id).await;
     if let Some(torrent) = state.playing_torrent.lock().await.take() {
         engine(&state).await?.delete(torrent).await.map_err(|err| format!("{err:#}"))?;
@@ -1411,6 +1619,7 @@ pub fn run() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
+            let translator = jp_tv_core::translate::Translator::new(data_dir.join("translations"));
             // Player chunks a forced quit left behind (normally removed when
             // the player closes), and the old mpv socket.
             let _ = std::fs::remove_dir_all(data_dir.join("hls"));
@@ -1456,6 +1665,8 @@ pub fn run() {
                 playing_torrent: Mutex::new(None),
                 open_generation: std::sync::atomic::AtomicU64::new(0),
                 furigana: OnceCell::new(),
+                translator,
+                secondary: Mutex::new(std::collections::HashMap::new()),
             });
             tauri::async_runtime::spawn(install_default_catalogs(app.handle().clone()));
             Ok(())
@@ -1478,6 +1689,10 @@ pub fn run() {
             player_load_subtitles,
             player_mine,
             close_player,
+            secondary_languages,
+            secondary_subtitles,
+            secondary_available,
+            secondary_autosync,
             subtitle_furigana,
             cancel_player_open,
             player_torrent_active,

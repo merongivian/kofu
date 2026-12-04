@@ -63,6 +63,14 @@ function ProgressBar({ progress }: { progress?: Progress }) {
   );
 }
 
+type AppSettings = {
+  jimaku_api_key?: string | null;
+  secondary_language?: string | null;
+  machine_translation?: boolean;
+  deepl_api_key?: string | null;
+  [internal: string]: unknown;
+};
+
 export default function SettingsPage({ onError, onNotice }: Props) {
   const [installed, setInstalled] = useState<DictionaryInfo[]>([]);
   const [catalog, setCatalog] = useState<CatalogItem[]>([]);
@@ -72,24 +80,43 @@ export default function SettingsPage({ onError, onNotice }: Props) {
   const [busy, setBusy] = useState<Set<string>>(new Set());
   const [jimakuKey, setJimakuKey] = useState("");
   const [savedKey, setSavedKey] = useState("");
+  const [deeplKey, setDeeplKey] = useState("");
+  const [savedDeeplKey, setSavedDeeplKey] = useState("");
+  /** Every setting as loaded: saving sends them all back, changed or not. */
+  const [settings, setSettings] = useState<AppSettings | null>(null);
 
   useEffect(() => {
-    invoke<{ jimaku_api_key?: string | null }>("get_settings")
-      .then((settings) => {
-        setJimakuKey(settings.jimaku_api_key ?? "");
-        setSavedKey(settings.jimaku_api_key ?? "");
+    invoke<AppSettings>("get_settings")
+      .then((loaded) => {
+        setSettings(loaded);
+        setJimakuKey(loaded.jimaku_api_key ?? "");
+        setSavedKey(loaded.jimaku_api_key ?? "");
+        setDeeplKey(loaded.deepl_api_key ?? "");
+        setSavedDeeplKey(loaded.deepl_api_key ?? "");
       })
       .catch(() => {});
   }, []);
 
-  async function saveKey() {
+  async function saveSettings(change: Partial<AppSettings>, notice: string) {
+    if (!settings) return;
+    const next = { ...settings, ...change };
     try {
-      await invoke("save_settings", { settings: { jimaku_api_key: jimakuKey.trim() || null } });
-      setSavedKey(jimakuKey.trim());
-      onNotice("Jimaku key saved");
+      await invoke("save_settings", { settings: next });
+      setSettings(next);
+      onNotice(notice);
     } catch (err) {
       onError(String(err));
     }
+  }
+
+  async function saveKey() {
+    await saveSettings({ jimaku_api_key: jimakuKey.trim() || null }, "Jimaku key saved");
+    setSavedKey(jimakuKey.trim());
+  }
+
+  async function saveDeeplKey() {
+    await saveSettings({ deepl_api_key: deeplKey.trim() || null }, "DeepL key saved");
+    setSavedDeeplKey(deeplKey.trim());
   }
 
   const reload = useCallback(async () => {
@@ -247,6 +274,53 @@ export default function SettingsPage({ onError, onNotice }: Props) {
           </div>
           <button className="link" onClick={() => openUrl("https://jimaku.cc/account")}>
             Get a free key at jimaku.cc → Account
+          </button>
+        </div>
+
+        <div className="settings-field">
+          <label className="settings-check">
+            <input
+              type="checkbox"
+              checked={settings?.machine_translation ?? true}
+              disabled={!settings}
+              onChange={(event) =>
+                saveSettings(
+                  { machine_translation: event.target.checked },
+                  event.target.checked ? "Machine translation on" : "Machine translation off",
+                )
+              }
+            />
+            <span>
+              <strong>Machine-translate when no second subtitles exist</strong>
+              <span className="catalog-desc">
+                When there are no real subtitles in the language picked in the player's 訳 panel, the Japanese is
+                translated with Google Translate's free web service (unofficial, may stop working). A DeepL key below
+                takes over if it does.
+              </span>
+            </span>
+          </label>
+        </div>
+
+        <div className="settings-field">
+          <label htmlFor="deepl-key">
+            <strong>DeepL API key (optional)</strong>
+            <span className="catalog-desc">Used for machine translation when Google Translate doesn't work.</span>
+          </label>
+          <div className="install-bar">
+            <input
+              id="deepl-key"
+              type="password"
+              value={deeplKey}
+              onChange={(event) => setDeeplKey(event.target.value)}
+              placeholder="Paste your key"
+              spellCheck={false}
+            />
+            <button type="button" disabled={deeplKey.trim() === savedDeeplKey} onClick={saveDeeplKey}>
+              Save
+            </button>
+          </div>
+          <button className="link" onClick={() => openUrl("https://www.deepl.com/pro-api")}>
+            Get a free key at deepl.com (500,000 characters a month)
           </button>
         </div>
       </section>
