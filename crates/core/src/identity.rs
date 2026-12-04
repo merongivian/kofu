@@ -228,7 +228,13 @@ pub async fn resolve(identity: MediaIdentity) -> MediaIdentity {
     if identity.resolved {
         return identity;
     }
+    // A Kitsu id from the anime catalog already names the exact entry and
+    // its own episode; anything else may use TV-style season numbering.
+    let exact_entry = identity.kitsu.is_some();
     let mut identity = resolve_ids(identity).await;
+    if !exact_entry {
+        remap_anime_episode(&mut identity).await;
+    }
     if let (Some(anilist), true) = (identity.anilist, identity.alt_titles.is_empty()) {
         if let Ok(titles) = anilist_titles(anilist).await {
             identity.alt_titles = titles;
@@ -242,6 +248,73 @@ pub async fn resolve(identity: MediaIdentity) -> MediaIdentity {
         }
     }
     identity
+}
+
+/// Anime databases (AniList, Kitsu, and so Jimaku and Kitsunekko's folders)
+/// list each season, and each half of a split season, as its own show with
+/// its own episode 1. Files and TV databases instead say S03E13, or count
+/// episodes across the whole run (episode 50). Find the entry that episode
+/// really belongs to: ARM lists every anime entry filed under the same TVDB
+/// show, and ani.zip says which TVDB season/episode (and absolute number)
+/// each of their episodes is.
+async fn remap_anime_episode(identity: &mut MediaIdentity) {
+    if identity.kind != MediaKind::Anime {
+        return;
+    }
+    let (Some(tvdb), Some(episode)) = (identity.tvdb, identity.episode) else { return };
+    let Ok(Value::Array(entries)) = get_json(&format!("https://arm.haglund.dev/api/v2/thetvdb?id={tvdb}")).await else {
+        return;
+    };
+    let mut anilist_ids: Vec<u64> = entries.iter().filter_map(|e| as_u64(&e["anilist"])).collect();
+    anilist_ids.dedup();
+    anilist_ids.truncate(30);
+    let episodes = futures_util::future::join_all(anilist_ids.iter().map(|id| async move {
+        let body = get_json(&format!("https://api.ani.zip/mappings?anilist_id={id}")).await.ok()?;
+        Some((*id, body["episodes"].clone()))
+    }))
+    .await;
+    let episodes: Vec<(u64, Value)> = episodes.into_iter().flatten().collect();
+    let has_episode = |id: u64, number: u32| {
+        episodes.iter().any(|(entry, eps)| *entry == id && eps.get(number.to_string()).is_some())
+    };
+
+    let found = match identity.season {
+        // TVDB numbering: S03E13.
+        Some(season) => find_episode(&episodes, |ep| {
+            as_u64(&ep["seasonNumber"]) == Some(season.into()) && as_u64(&ep["episodeNumber"]) == Some(episode.into())
+        }),
+        // No season: fine if the matched entry has this episode, else it's
+        // counted across the whole show.
+        None if identity.anilist.is_some_and(|id| has_episode(id, episode)) => None,
+        None => find_episode(&episodes, |ep| as_u64(&ep["absoluteEpisodeNumber"]) == Some(episode.into())),
+    };
+    let Some((anilist, number)) = found else { return };
+    if identity.anilist == Some(anilist) && identity.episode == Some(number) {
+        return;
+    }
+    let entry = entries.iter().find(|e| as_u64(&e["anilist"]) == Some(anilist));
+    identity.anilist = Some(anilist);
+    identity.kitsu = entry.and_then(|e| as_u64(&e["kitsu"]));
+    identity.mal = entry.and_then(|e| as_u64(&e["myanimelist"]));
+    identity.episode = Some(number);
+    // Titles of that entry ("… Season 3"), not of the first season.
+    identity.alt_titles.clear();
+    if let Ok(titles) = anilist_titles(anilist).await {
+        if let Some(first) = titles.first() {
+            identity.title = first.clone();
+        }
+        identity.alt_titles = titles;
+    }
+}
+
+/// (AniList id, its own episode number) of the first episode matching `wanted`.
+fn find_episode(entries: &[(u64, Value)], wanted: impl Fn(&Value) -> bool) -> Option<(u64, u32)> {
+    entries.iter().find_map(|(id, episodes)| {
+        episodes.as_object()?.iter().find_map(|(key, ep)| {
+            let number: u32 = key.parse().ok()?; // skip specials ("S1")
+            wanted(ep).then_some((*id, number))
+        })
+    })
 }
 
 /// Japanese and English labels and aliases of the Wikidata item for an IMDb id.

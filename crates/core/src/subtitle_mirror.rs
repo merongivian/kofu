@@ -106,8 +106,52 @@ fn normalize(text: &str) -> String {
     text.chars().filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).collect()
 }
 
+/// Season spellings reduced to the bare number, the way archives name
+/// folders: "Season 3", "Season3", "3rd Season", "第3期" → "3".
+fn plain_seasons(text: &str) -> String {
+    let text: String = text
+        .chars()
+        .map(|c| match c {
+            '０'..='９' => char::from_u32(c as u32 - '０' as u32 + '0' as u32).unwrap_or(c),
+            _ => c,
+        })
+        .collect();
+    let text = text.replace('第', " ").replace('期', " ");
+    let words: Vec<&str> = text.split_whitespace().collect();
+    let ordinal = |w: &str| {
+        let lower = w.to_lowercase();
+        ["st", "nd", "rd", "th"]
+            .iter()
+            .find_map(|suffix| lower.strip_suffix(suffix).filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())).map(str::to_string))
+    };
+    let is_season = |w: &str| w.eq_ignore_ascii_case("season");
+    let mut out: Vec<String> = Vec::new();
+    let mut i = 0;
+    while i < words.len() {
+        let word = words[i];
+        let lower = word.to_lowercase();
+        let next = words.get(i + 1).copied();
+        if let Some(number) = ordinal(word).filter(|_| next.is_some_and(is_season)) {
+            out.push(number); // "3rd Season"
+            i += 2;
+        } else if is_season(word) && next.is_some_and(|n| n.chars().all(|c| c.is_ascii_digit())) {
+            out.push(next.unwrap_or_default().to_string()); // "Season 3"
+            i += 2;
+        } else if let Some(digits) = lower.strip_prefix("season").filter(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit())) {
+            out.push(digits.to_string()); // "Season3"
+            i += 1;
+        } else {
+            out.push(word.to_string());
+            i += 1;
+        }
+    }
+    out.join(" ")
+}
+
 /// 0..=100 similarity between a folder name and a title.
 pub(crate) fn score(folder: &str, title: &str) -> u32 {
+    let (folder, title) = (plain_seasons(folder), plain_seasons(title));
+    let (folder, title) = (folder.as_str(), title.as_str());
     let (a, b) = (normalize(folder), normalize(title));
     if a.is_empty() || b.is_empty() {
         return 0;
@@ -255,6 +299,17 @@ pub async fn search(identity: &MediaIdentity, cache: &Path) -> Result<Vec<Subtit
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn season_spellings_match() {
+        assert_eq!(score("Shingeki no Kyojin 3", "Shingeki no Kyojin Season 3"), 100);
+        assert_eq!(score("Shingeki no Kyojin 3 Part 2", "Shingeki no Kyojin Season 3 Part 2"), 100);
+        assert_eq!(score("Jujutsu Kaisen 2", "Jujutsu Kaisen 2nd Season"), 100);
+        assert_eq!(score("Oshi no Ko 2", "【推しの子】 第2期"), score("Oshi no Ko 2", "【推しの子】 2"));
+        assert_eq!(score("Kusuriya no Hitorigoto 2", "Kusuriya no Hitorigoto Season2"), 100);
+        // A different season is still a different show.
+        assert!(score("Shingeki no Kyojin 2", "Shingeki no Kyojin Season 3") < 80);
+    }
 
     #[test]
     fn episodes_from_subtitle_names() {
