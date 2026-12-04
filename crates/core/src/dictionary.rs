@@ -497,6 +497,24 @@ impl DictionaryStore {
         Ok(LookupResult { groups: result, kanji })
     }
 
+    /// Reading of an exact written form, from the highest-priority enabled
+    /// dictionary that has it (its best-ranked entry). For furigana on words
+    /// the furigana dictionary doesn't know.
+    pub fn reading_of(&self, expression: &str) -> Result<Option<String>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT t.reading FROM terms t JOIN dictionaries d ON d.id = t.dict
+             WHERE t.expression = ?1 AND d.enabled = 1 AND d.complete = 1
+               AND t.reading <> '' AND t.reading <> t.expression
+             ORDER BY d.priority, t.score DESC LIMIT 1",
+        )?;
+        let mut rows = stmt.query([expression])?;
+        Ok(match rows.next()? {
+            Some(row) => Some(row.get(0)?),
+            None => None,
+        })
+    }
+
     /// Kanji details for every distinct kanji in `text`, from enabled dictionaries.
     pub fn kanji(&self, text: &str) -> Result<Vec<KanjiEntry>> {
         let conn = self.lock();

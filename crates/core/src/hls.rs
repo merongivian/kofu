@@ -32,6 +32,12 @@ pub const SEGMENT_SECS: f64 = 4.0;
 /// ffmpeg there instead of waiting.
 const LOOKAHEAD_SEGMENTS: usize = 3;
 const SEGMENT_WAIT: Duration = Duration::from_secs(120);
+/// ffmpeg encodes at full speed until this far ahead of the player, then is
+/// suspended until the player gets within `RESUME_AHEAD` (Unix; elsewhere it
+/// just runs to the end). ffmpeg's own `-readrate` limiter was dropped: in
+/// ffmpeg 9 it can sleep forever mid-file, freezing playback.
+const MAX_AHEAD: usize = 60;
+const RESUME_AHEAD: usize = 30;
 
 pub struct HlsServer {
     port: u16,
@@ -100,6 +106,7 @@ impl HlsServer {
                 subtitle: info.preferred_subtitle(),
                 generation: 0,
                 job: None,
+                wanted: 0,
                 external: None,
             }),
             info,
@@ -108,6 +115,17 @@ impl HlsServer {
             port: self.port,
         });
         self.sessions.write().await.insert(id, session.clone());
+
+        // Keep the encoder a few minutes ahead of the player, no more.
+        let weak = Arc::downgrade(&session);
+        tokio::spawn(async move {
+            loop {
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                let Some(session) = weak.upgrade() else { break };
+                let mut state = session.state.lock().await;
+                session.throttle(&mut state);
+            }
+        });
         Ok(session)
     }
 
@@ -152,6 +170,8 @@ struct SessionState {
     /// so they live in a folder of their own and the player reloads.
     generation: u64,
     job: Option<Job>,
+    /// Segment the player asked for last: where it is watching.
+    wanted: usize,
     /// A subtitle file the user dropped in; replaces embedded tracks.
     external: Option<Vec<Cue>>,
 }
@@ -159,6 +179,25 @@ struct SessionState {
 struct Job {
     child: Child,
     start: usize,
+    /// Stopped by `throttle` (SIGSTOP) until the player catches up.
+    suspended: bool,
+}
+
+impl Job {
+    /// Pause or resume the ffmpeg process.
+    fn suspend(&mut self, suspend: bool) {
+        if self.suspended == suspend {
+            return;
+        }
+        #[cfg(unix)]
+        if let Some(pid) = self.child.id() {
+            let signal = if suspend { libc::SIGSTOP } else { libc::SIGCONT };
+            // SAFETY: sending a signal to our own child process.
+            if unsafe { libc::kill(pid as libc::pid_t, signal) } == 0 {
+                self.suspended = suspend;
+            }
+        }
+    }
 }
 
 /// What the frontend needs to drive the player.
@@ -268,6 +307,23 @@ impl HlsSession {
         subtitles::merge(lists)
     }
 
+    /// Suspend ffmpeg when it's far ahead of the player, resume it when the
+    /// player gets close (or asks for something not encoded yet).
+    fn throttle(&self, state: &mut SessionState) {
+        let dir = self.generation_dir(state.generation);
+        let wanted = state.wanted;
+        let Some(job) = state.job.as_mut() else { return };
+        if wanted < job.start {
+            return; // a restart for this request is coming
+        }
+        let ahead = self.frontier(&dir, job.start).saturating_sub(wanted);
+        if !job.suspended && ahead > MAX_AHEAD {
+            job.suspend(true);
+        } else if job.suspended && ahead < RESUME_AHEAD {
+            job.suspend(false);
+        }
+    }
+
     /// First segment at or after `start` that doesn't exist yet.
     fn frontier(&self, dir: &Path, start: usize) -> usize {
         (start..self.segment_count)
@@ -283,6 +339,15 @@ impl HlsSession {
         let dir = self.generation_dir(generation);
         let path = dir.join(format!("seg{n}.ts"));
         let deadline = Instant::now() + SEGMENT_WAIT;
+        // Note where the player is, even when the segment is ready: that's
+        // what lets a suspended encoder resume in time.
+        {
+            let mut state = self.state.lock().await;
+            if state.generation == generation {
+                state.wanted = n;
+                self.throttle(&mut state);
+            }
+        }
 
         loop {
             if path.exists() {
@@ -293,6 +358,8 @@ impl HlsSession {
                 if state.generation != generation {
                     bail!("stale playlist");
                 }
+                state.wanted = n;
+                self.throttle(&mut state);
                 let restart = match state.job.as_mut() {
                     None => true,
                     Some(job) => match job.child.try_wait() {
@@ -334,9 +401,7 @@ impl HlsSession {
 
         let mut cmd = tokio::process::Command::new(media::ffmpeg_binary());
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
-        // Encode in a burst, then at 2x real time: stays ahead of the viewer
-        // without pinning the CPU until the whole episode is converted.
-        cmd.args(["-readrate", "2", "-readrate_initial_burst", "20"]);
+        // Full speed; `throttle` keeps it from running far ahead.
         if n > 0 {
             cmd.args(["-ss", &offset]);
         }
@@ -377,7 +442,7 @@ impl HlsSession {
         let child = cmd
             .spawn()
             .with_context(|| format!("launching {} — is ffmpeg installed?", media::ffmpeg_binary()))?;
-        state.job = Some(Job { child, start: n });
+        state.job = Some(Job { child, start: n, suspended: false });
         Ok(())
     }
 

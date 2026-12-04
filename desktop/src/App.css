@@ -1295,12 +1295,14 @@ kbd {
   position: absolute;
   top: 50%;
   left: 50%;
-  transform: translate(-50%, -50%);
-  padding: 8px 16px;
-  border-radius: 999px;
-  background: rgba(0, 0, 0, 0.6);
-  font-size: 13px;
-  color: rgba(255, 255, 255, 0.8);
+  width: 46px;
+  height: 46px;
+  margin: -23px 0 0 -23px;
+  border-radius: 50%;
+  border: 3px solid rgba(255, 255, 255, 0.16);
+  border-top-color: #fff;
+  filter: drop-shadow(0 0 6px rgba(0, 0, 0, 0.5));
+  animation: player-loading-spin 0.9s linear infinite;
   pointer-events: none;
 }
 
@@ -1371,6 +1373,7 @@ kbd {
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .player-spinner,
   .player-loading-ring {
     animation-duration: 2.4s;
   }
@@ -1631,6 +1634,28 @@ kbd {
 .sub-char {
   cursor: default;
   border-radius: 3px;
+}
+
+/* Furigana: room above each line, readings small and out of the way of
+   hovering, selecting and copying. */
+.subtitle-box.furigana .subtitle-line {
+  line-height: 1.95;
+}
+
+.subtitle-line ruby {
+  ruby-position: over;
+  ruby-align: center;
+}
+
+.subtitle-line rt {
+  font-size: 0.46em;
+  font-weight: 600;
+  line-height: 1;
+  letter-spacing: 0;
+  -webkit-text-stroke: 0.2em rgba(0, 0, 0, 0.85);
+  pointer-events: none;
+  user-select: none;
+  -webkit-user-select: none;
 }
 
 .sub-char.lit {

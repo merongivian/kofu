@@ -10,6 +10,7 @@ encoding_rs = "0.8.44"
 futures-util = "0.3.34"
 # `tracing-subscriber-utils` is required alongside `http-api`: librqbit 9.1's
 # http_api handlers reference Api::api_log_lines_stream, which only exists with it.
+lindera = { version = "7.3", default-features = false }
 librqbit = { version = "9.1", features = ["http-api", "tracing-subscriber-utils"] }
 librqbit-dualstack-sockets = { version = "0.7", features = ["axum"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
@@ -17,8 +18,12 @@ rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustfft = "6.4.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+tar = { version = "0.4", default-features = false }
 tokio = { version = "1", features = ["full"] }
 urlencoding = "2"
 webrtc-vad = "0.4.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 zstd = "0.14.5"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"

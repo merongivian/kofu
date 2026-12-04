@@ -55,6 +55,19 @@ type Hover = {
 };
 
 const MINE_KEY = "b";
+const FURIGANA_KEY = "r";
+const FURIGANA_STORAGE = "kotoba.furigana";
+
+/** A piece of a subtitle line, with its reading when it has kanji. */
+type RubyPart = { text: string; reading?: string };
+
+function furiganaPreference(): boolean {
+  try {
+    return localStorage.getItem(FURIGANA_STORAGE) !== "off";
+  } catch {
+    return true;
+  }
+}
 const SUBTITLE_SOURCES: Record<string, string> = { jimaku: "Jimaku", kitsunekko: "Kitsunekko", "jp-subtitles": "JP-Subtitles" };
 const SUBTITLE_FILE = /\.(ass|ssa|srt|vtt)$/i;
 
@@ -146,6 +159,10 @@ export default function Player({
   const [subsBusy, setSubsBusy] = useState<string | null>(null);
   const [subsError, setSubsError] = useState<string | null>(null);
   const [loadedSub, setLoadedSub] = useState<string | null>(null);
+  /** Readings over kanji (on unless turned off in the player). */
+  const [furigana, setFurigana] = useState(furiganaPreference);
+  /** Subtitle line → its parts with readings. */
+  const [rubies, setRubies] = useState<Map<string, RubyPart[]>>(() => new Map());
   /** File name of the subtitles loaded from outside the video (online or dropped). */
   const [externalName, setExternalName] = useState<string | null>(null);
   const [hasJimakuKey, setHasJimakuKey] = useState(true);
@@ -348,6 +365,40 @@ export default function Player({
 
   // -------------------------------------------------------------- subtitles --
   const dialogue = useMemo(() => cues.filter((cue) => !cue.positioned), [cues]);
+
+  // Furigana for every line of the loaded subtitles, worked out in one batch.
+  useEffect(() => {
+    if (!furigana) return;
+    const missing = [
+      ...new Set(dialogue.flatMap((cue) => cue.text.split("\n")).filter((line) => /\p{sc=Han}/u.test(line))),
+    ].filter((line) => !rubies.has(line));
+    if (!missing.length) return;
+    let alive = true;
+    invoke<RubyPart[][]>("subtitle_furigana", { lines: missing })
+      .then((parts) => {
+        if (!alive) return;
+        setRubies((current) => {
+          const next = new Map(current);
+          missing.forEach((line, index) => next.set(line, parts[index]));
+          return next;
+        });
+      })
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [dialogue, furigana, rubies]);
+
+  const toggleFurigana = useCallback(() => {
+    setFurigana((on) => {
+      try {
+        localStorage.setItem(FURIGANA_STORAGE, on ? "off" : "on");
+      } catch {
+        // Remembering is a convenience only.
+      }
+      return !on;
+    });
+  }, []);
 
   const active = useMemo(
     () => dialogue.filter((cue) => cue.start * scale + offset <= time && time < cue.end * scale + offset),
@@ -635,6 +686,7 @@ export default function Player({
       } else if (event.key === "[") nudge(-0.1);
       else if (event.key === "]") nudge(0.1);
       else if (event.key.toLowerCase() === "f") toggleFullscreen();
+      else if (event.key.toLowerCase() === FURIGANA_KEY && !modifier) toggleFurigana();
       else if (event.key.toLowerCase() === MINE_KEY && !modifier) mine(currentLine());
       else if (event.key === "Escape") {
         if (hover) hideLookup();
@@ -644,7 +696,7 @@ export default function Player({
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [alignTo, close, currentLine, fullscreen, hideLookup, hover, mine, nudge, seekBy, toggleFullscreen, togglePlay, wake]);
+  }, [alignTo, close, currentLine, fullscreen, hideLookup, hover, mine, nudge, seekBy, toggleFullscreen, toggleFurigana, togglePlay, wake]);
 
   // Drop a subtitle file (e.g. from jimaku.cc) anywhere on the player.
   useEffect(() => {
@@ -731,11 +783,11 @@ export default function Player({
         onCanPlay={() => setBuffering(false)}
       />
 
-      {buffering && <div className="player-spinner">Loading…</div>}
+      {buffering && <div className="player-spinner" role="status" aria-label="Loading" />}
 
       {active.length > 0 && (
         <div
-          className={`subtitle-box${controls || paused ? " raised" : ""}`}
+          className={`subtitle-box${controls || paused ? " raised" : ""}${furigana ? " furigana" : ""}`}
           lang="ja"
           onMouseEnter={() => {
             keepOpen();
@@ -750,26 +802,52 @@ export default function Player({
             const key = cueKey(cue);
             return (
               <div key={key} className="subtitle-cue">
-                {cue.text.split("\n").map((line, lineIndex) => (
-                  <div key={lineIndex} className="subtitle-line">
-                    {[...line].map((char, index) => {
-                      const lit =
-                        hover?.cueKey === key &&
-                        hover.line === lineIndex &&
-                        index >= hover.start &&
-                        index < hover.start + hover.length;
-                      return (
-                        <span
-                          key={index}
-                          className={`sub-char${lit ? " lit" : ""}`}
-                          onMouseEnter={(event) => scan(cue, lineIndex, line, index, event.currentTarget)}
-                        >
-                          {char}
-                        </span>
-                      );
-                    })}
-                  </div>
-                ))}
+                {cue.text.split("\n").map((line, lineIndex) => {
+                  // One span per character (hover lookup scans from it).
+                  const char = (value: string, index: number) => {
+                    const lit =
+                      hover?.cueKey === key &&
+                      hover.line === lineIndex &&
+                      index >= hover.start &&
+                      index < hover.start + hover.length;
+                    return (
+                      <span
+                        key={index}
+                        className={`sub-char${lit ? " lit" : ""}`}
+                        onMouseEnter={(event) => scan(cue, lineIndex, line, index, event.currentTarget)}
+                      >
+                        {value}
+                      </span>
+                    );
+                  };
+                  const parts = furigana ? rubies.get(line) : undefined;
+                  if (!parts) {
+                    return (
+                      <div key={lineIndex} className="subtitle-line">
+                        {[...line].map(char)}
+                      </div>
+                    );
+                  }
+                  let offset = 0;
+                  return (
+                    <div key={lineIndex} className="subtitle-line">
+                      {parts.map((part, partIndex) => {
+                        const start = offset;
+                        const chars = [...part.text];
+                        offset += chars.length;
+                        const spans = chars.map((value, i) => char(value, start + i));
+                        return part.reading ? (
+                          <ruby key={partIndex}>
+                            {spans}
+                            <rt>{part.reading}</rt>
+                          </ruby>
+                        ) : (
+                          spans
+                        );
+                      })}
+                    </div>
+                  );
+                })}
               </div>
             );
           })}
@@ -1056,6 +1134,14 @@ export default function Player({
             title="Find subtitles online"
           >
             {subsBusy === "search" ? "字幕…" : "字幕"}
+          </button>
+          <button
+            className={`player-btn${furigana ? " on" : ""}`}
+            onClick={toggleFurigana}
+            title={`Furigana ${furigana ? "on" : "off"} (R)`}
+            lang="ja"
+          >
+            ふ
           </button>
           <button className="player-btn" onClick={toggleFullscreen} title="Fullscreen (F)">
             {fullscreen ? "⤡" : "⤢"}

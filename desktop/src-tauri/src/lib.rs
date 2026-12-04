@@ -41,6 +41,8 @@ struct AppState {
     /// Bumped by every `open_player` and by cancelling one: an open whose
     /// number is no longer current stops and cleans up after itself.
     open_generation: std::sync::atomic::AtomicU64,
+    /// Word splitter for furigana, loaded the first time it's needed.
+    furigana: OnceCell<Arc<jp_tv_core::furigana::Furigana>>,
 }
 
 #[derive(Clone)]
@@ -972,6 +974,40 @@ async fn session(state: &AppState, id: &str) -> Result<Arc<jp_tv_core::HlsSessio
         .ok_or_else(|| "player session has ended".to_string())
 }
 
+/// Furigana for subtitle lines: each line as parts with readings over kanji.
+#[tauri::command]
+async fn subtitle_furigana(
+    state: tauri::State<'_, AppState>,
+    lines: Vec<String>,
+) -> Result<Vec<Vec<jp_tv_core::furigana::Part>>, String> {
+    let data_dir = state.data_dir.clone();
+    let furigana = state
+        .furigana
+        .get_or_try_init(|| async move {
+            tokio::task::spawn_blocking(move || jp_tv_core::furigana::Furigana::open(&data_dir))
+                .await
+                .map_err(|err| err.to_string())?
+                .map(Arc::new)
+                .map_err(|err| format!("{err:#}"))
+        })
+        .await?
+        .clone();
+    // Words it doesn't know get their reading from the installed dictionaries.
+    let dictionaries = state.dictionaries.clone();
+    tokio::task::spawn_blocking(move || {
+        lines
+            .iter()
+            .map(|line| {
+                jp_tv_core::furigana::fill_unknown(furigana.annotate(line), |word| {
+                    dictionaries.reading_of(word).ok().flatten()
+                })
+            })
+            .collect()
+    })
+    .await
+    .map_err(|err| err.to_string())
+}
+
 #[tauri::command]
 async fn player_cues(state: tauri::State<'_, AppState>, id: String) -> Result<Vec<Cue>, String> {
     Ok(session(&state, &id).await?.cues().await)
@@ -1419,6 +1455,7 @@ pub fn run() {
                 library_identities: Mutex::new(identities),
                 playing_torrent: Mutex::new(None),
                 open_generation: std::sync::atomic::AtomicU64::new(0),
+                furigana: OnceCell::new(),
             });
             tauri::async_runtime::spawn(install_default_catalogs(app.handle().clone()));
             Ok(())
@@ -1441,6 +1478,7 @@ pub fn run() {
             player_load_subtitles,
             player_mine,
             close_player,
+            subtitle_furigana,
             cancel_player_open,
             player_torrent_active,
             discard_torrent,

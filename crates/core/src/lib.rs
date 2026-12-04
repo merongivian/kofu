@@ -17,6 +17,7 @@ pub mod release;
 pub mod subsync;
 pub mod subtitle_mirror;
 pub mod subtitle_repo;
+pub mod furigana;
 pub mod subtitle_sources;
 pub mod subtitles;
 
