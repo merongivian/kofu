@@ -40,7 +40,6 @@ type TorrentView = {
 
 type EngineInfo = {
   port: number;
-  mpv_available: boolean;
   download_dir: string;
 };
 
@@ -83,7 +82,6 @@ type StreamResult = {
   magnet?: string | null;
   filename?: string | null;
   video_size?: number | null;
-  source_label?: string | null;
   /** From the release name: Japanese, Japanese + other tracks, or no Japanese. */
   audio: "japanese" | "multi" | "other";
   /** Languages named in the release (ISO 639-1), split into audio and subtitles. */
@@ -146,7 +144,6 @@ const streamKey = (stream: StreamResult) =>
   `${stream.addon_id}|${stream.info_hash ?? stream.url ?? stream.title}|${stream.file_idx ?? ""}`;
 
 const NAV = [
-  { key: "library", label: "Library", icon: "▤" },
   { key: "discover", label: "Discover", icon: "⌕" },
   { key: "sources", label: "Sources", icon: "◈" },
   { key: "mining", label: "Mining", icon: "✎" },
@@ -162,12 +159,11 @@ const SUGGESTED_ADDONS = [
 ];
 
 export default function App() {
-  const [torrents, setTorrents] = useState<TorrentView[]>([]);
   const [info, setInfo] = useState<EngineInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
-  const [section, setSection] = useState("library");
+  const [section, setSection] = useState("discover");
   const inputRef = useRef<HTMLInputElement>(null);
 
   const [addons, setAddons] = useState<InstalledAddon[]>([]);
@@ -196,15 +192,12 @@ export default function App() {
   const [episodeId, setEpisodeId] = useState<string | null>(null);
   const [player, setPlayer] = useState<SessionView | null>(null);
   const [openingFile, setOpeningFile] = useState<string | null>(null);
+  /** A pasted torrent with several videos (e.g. a season pack): pick one. */
+  const [pack, setPack] = useState<TorrentView | null>(null);
 
   const refresh = useCallback(async () => {
     try {
-      const [list, engineInfo] = await Promise.all([
-        invoke<TorrentView[]>("list_torrents"),
-        invoke<EngineInfo>("engine_info"),
-      ]);
-      setTorrents(list);
-      setInfo(engineInfo);
+      setInfo(await invoke<EngineInfo>("engine_info"));
     } catch (err) {
       setError(String(err));
     }
@@ -240,8 +233,6 @@ export default function App() {
   useEffect(() => {
     refresh();
     loadAddons();
-    const timer = setInterval(refresh, 1500);
-    return () => clearInterval(timer);
   }, [refresh, loadAddons]);
 
   // Dev hook: `VITE_KOTOBA_AUTOPLAY=/path/to/video npm run tauri dev` opens
@@ -345,11 +336,13 @@ export default function App() {
     setNotice(null);
     try {
       const added = await invoke<TorrentView>("add_torrent", { uri });
-      setNotice(
-        `${added.name} added — ${added.files.filter((f) => f.is_video).length} video file(s)`,
-      );
-      setSection("library");
-      await refresh();
+      const videos = added.files.filter((f) => f.is_video);
+      if (videos.length === 0) {
+        setError(`${added.name} has no video files.`);
+        return false;
+      }
+      if (videos.length === 1) await play(added, videos[0]);
+      else setPack(added);
       return true;
     } catch (err) {
       setError(String(err));
@@ -364,6 +357,7 @@ export default function App() {
     setOpeningFile(key);
     setError(null);
     try {
+      setPack(null);
       setPlayer(
         await invoke<SessionView>("open_player", {
           torrentId: torrent.id,
@@ -375,19 +369,6 @@ export default function App() {
       setError(String(err));
     } finally {
       setOpeningFile(null);
-    }
-  }
-
-  async function playInMpv(torrent: TorrentView, file: FileView) {
-    setError(null);
-    try {
-      await invoke<number>("play_file", {
-        torrentId: torrent.id,
-        fileId: file.id,
-        title: `${torrent.name} — ${file.name}`,
-      });
-    } catch (err) {
-      setError(String(err));
     }
   }
 
@@ -508,6 +489,7 @@ export default function App() {
           const first = found.find((video) => (video.season ?? 1) === firstSeason);
           setVideos(found);
           setSeason(firstSeason);
+          fillEpisodeArt(meta.id, found);
           if (first) {
             setEpisodeId(first.id);
             await loadStreams(ty, first.id);
@@ -520,6 +502,34 @@ export default function App() {
     }
 
     await loadStreams(ty, meta.id);
+  }
+
+  /** Anime episodes AniList/ani.zip had no stills for: ask again for the
+   *  slower TVMaze ones in the background and swap them in. */
+  function fillEpisodeArt(showId: string, found: VideoEntry[]) {
+    if (!showId.startsWith("kitsu:") || found.every((video) => video.thumbnail)) return;
+    invoke<VideoEntry[]>("anime_episode_art", { id: showId })
+      .then((filled) => {
+        if (openedId.current !== showId) return;
+        const byId = new Map(filled.map((video) => [video.id, video]));
+        const byEpisode = new Map(filled.map((video) => [video.episode, video]));
+        // Another add-on's list may have won; match its episodes by number.
+        const singleSeason = new Set(found.map((video) => video.season ?? 1)).size === 1;
+        setVideos((current) =>
+          current.map((video) => {
+            const extra =
+              byId.get(video.id) ?? (singleSeason ? byEpisode.get(video.episode) : undefined);
+            if (!extra) return video;
+            return {
+              ...video,
+              thumbnail: video.thumbnail || extra.thumbnail,
+              title: video.title || extra.title,
+              overview: video.overview || extra.overview,
+            };
+          }),
+        );
+      })
+      .catch(() => {});
   }
 
   async function selectEpisode(video: VideoEntry) {
@@ -569,26 +579,6 @@ export default function App() {
             : null,
         }),
       );
-    } catch (err) {
-      setError(String(err));
-    } finally {
-      setPlayingKey(null);
-    }
-  }
-
-  async function playStreamInMpv(stream: StreamResult) {
-    setPlayingKey(streamKey(stream));
-    setError(null);
-    setNotice(null);
-    try {
-      await invoke("play_stream", {
-        magnet: stream.magnet ?? null,
-        fileIdx: stream.file_idx ?? null,
-        url: stream.url ?? null,
-        title: stream.filename ?? stream.title.split("\n")[0],
-      });
-      setNotice("Sending to mpv… press B in the player to mine a line.");
-      await refresh();
     } catch (err) {
       setError(String(err));
     } finally {
@@ -663,9 +653,6 @@ export default function App() {
                 {stream.video_size ? (
                   <span className="badge dim">{formatBytes(stream.video_size)}</span>
                 ) : null}
-                {stream.source_label && (
-                  <span className="badge dim">{stream.source_label}</span>
-                )}
               </div>
             </div>
             <div className="play-actions">
@@ -675,14 +662,6 @@ export default function App() {
                 onClick={() => playStream(stream)}
               >
                 {playingKey === streamKey(stream) ? "Starting…" : "▶ Play"}
-              </button>
-              <button
-                className="ghost"
-                disabled={playingKey === streamKey(stream)}
-                onClick={() => playStreamInMpv(stream)}
-                title="Open in external mpv"
-              >
-                mpv
               </button>
             </div>
           </li>
@@ -731,10 +710,6 @@ export default function App() {
             {info ? `stream :${info.port}` : "starting engine…"}
           </div>
           <div className="status-row">
-            <span className={info?.mpv_available ? "dot ok" : "dot bad"} />
-            {info?.mpv_available ? "mpv detected" : "mpv missing"}
-          </div>
-          <div className="status-row">
             <span className={addons.length ? "dot ok" : "dot"} />
             {addons.length
               ? `${addons.length} add-on${addons.length > 1 ? "s" : ""}`
@@ -758,114 +733,10 @@ export default function App() {
               setSection("search");
             }}
           />
-          <div className="chip">日本語 audio preferred</div>
         </header>
 
-        {info && !info.mpv_available && (
-          <div className="banner warn">
-            mpv isn't on your PATH. Install it (<code>brew install mpv</code>) or set{" "}
-            <code>KOTOBA_MPV</code>. Playback buttons will fail until then.
-          </div>
-        )}
         {error && <div className="banner error">{error}</div>}
         {notice && <div className="banner notice">{notice}</div>}
-
-        {section === "library" && (
-          <>
-            <section className="hero">
-              <div>
-                <p className="eyebrow">Now in the session</p>
-                <h2>
-                  {torrents.length
-                    ? `${torrents.length} torrent${torrents.length > 1 ? "s" : ""} loaded`
-                    : "Nothing playing yet"}
-                </h2>
-                <p className="hero-sub">
-                  Drop a release in, pick the video file, and playback opens in mpv — styled
-                  <code> .ass</code> subtitles intact.
-                </p>
-              </div>
-              <div className="hero-stats">
-                <div>
-                  <span>Download</span>
-                  <strong>{torrents[0]?.download_speed ?? "—"}</strong>
-                </div>
-                <div>
-                  <span>Upload</span>
-                  <strong>{torrents[0]?.upload_speed ?? "—"}</strong>
-                </div>
-              </div>
-            </section>
-
-            <section className="grid">
-              {torrents.length === 0 && (
-                <div className="empty" onClick={() => inputRef.current?.focus()}>
-                  <div className="empty-mark">＋</div>
-                  <h3>Add your first release</h3>
-                  <p>
-                    Paste a magnet link above, or browse the catalogs your add-ons provide in
-                    Discover.
-                  </p>
-                </div>
-              )}
-
-              {torrents.map((torrent) => (
-                <article className="card" key={torrent.id}>
-                  <div className="card-head">
-                    <div>
-                      <h3 title={torrent.name}>{torrent.name}</h3>
-                      <p className="muted">
-                        {torrent.state} · {formatBytes(torrent.downloaded_bytes)} /{" "}
-                        {formatBytes(torrent.total_bytes)}
-                      </p>
-                    </div>
-                    <span className={torrent.state === "live" ? "tag ok" : "tag"}>
-                      {Math.round(torrent.progress * 100)}%
-                    </span>
-                  </div>
-
-                  <div className="progress">
-                    <div style={{ width: `${Math.max(2, torrent.progress * 100)}%` }} />
-                  </div>
-
-                  <ul className="files">
-                    {torrent.files
-                      .filter((file) => file.is_video)
-                      .map((file) => (
-                        <li key={file.id}>
-                          <div className="file-meta">
-                            <span className="file-name" title={file.name}>
-                              {file.name.split("/").pop()}
-                            </span>
-                            <span className="muted">{formatBytes(file.len)}</span>
-                          </div>
-                          <div className="play-actions">
-                            <button
-                              className="play"
-                              disabled={openingFile === `${torrent.id}:${file.id}`}
-                              onClick={() => play(torrent, file)}
-                            >
-                              {openingFile === `${torrent.id}:${file.id}` ? "Starting…" : "▶ Play"}
-                            </button>
-                            <button
-                              className="ghost"
-                              onClick={() => playInMpv(torrent, file)}
-                              title="Open in external mpv"
-                            >
-                              mpv
-                            </button>
-                          </div>
-                        </li>
-                      ))}
-                    {torrent.files.filter((f) => f.is_video).length === 0 && (
-                      <li className="muted">No video files in this torrent.</li>
-                    )}
-                  </ul>
-                </article>
-              ))}
-            </section>
-          </>
-        )}
 
         {section === "discover" && (
           <>
@@ -1116,6 +987,43 @@ export default function App() {
         {section === "settings" && <SettingsPage onError={setError} onNotice={setNotice} />}
       </main>
 
+      {pack && (
+        <div className="sheet-backdrop" onClick={() => setPack(null)}>
+          <div className="sheet" onClick={(event) => event.stopPropagation()}>
+            <header className="sheet-head">
+              <div className="sheet-title">
+                <h2 title={pack.name}>{pack.name}</h2>
+              </div>
+              <button className="ghost" onClick={() => setPack(null)}>
+                Close
+              </button>
+            </header>
+            <ul className="files">
+              {pack.files
+                .filter((file) => file.is_video)
+                .sort((a, b) => a.name.localeCompare(b.name, undefined, { numeric: true }))
+                .map((file) => (
+                  <li key={file.id}>
+                    <div className="file-meta">
+                      <span className="file-name" title={file.name}>
+                        {file.name.split("/").pop()}
+                      </span>
+                      <span className="muted">{formatBytes(file.len)}</span>
+                    </div>
+                    <button
+                      className="play"
+                      disabled={openingFile === `${pack.id}:${file.id}`}
+                      onClick={() => play(pack, file)}
+                    >
+                      {openingFile === `${pack.id}:${file.id}` ? "Starting…" : "▶ Play"}
+                    </button>
+                  </li>
+                ))}
+            </ul>
+          </div>
+        </div>
+      )}
+
       {selected && (
         <div className="sheet-backdrop" onClick={() => setSelected(null)}>
           <div
@@ -1173,16 +1081,11 @@ export default function App() {
                           className={`episode-row${video.id === episodeId ? " active" : ""}`}
                           onClick={() => selectEpisode(video)}
                         >
-                          <span className="episode-thumb">
-                            {video.thumbnail ? (
-                              <img src={video.thumbnail} alt="" loading="lazy" />
-                            ) : (
-                              <span className="episode-thumb-fallback">
-                                {video.episode ?? "?"}
-                              </span>
-                            )}
-                            <em>{video.episode ?? "?"}</em>
-                          </span>
+                          <EpisodeThumb
+                            still={video.thumbnail}
+                            art={selected.poster}
+                            episode={video.episode}
+                          />
                           <span className="episode-body">
                             <strong>
                               {video.title || `Episode ${video.episode ?? ""}`}
@@ -1224,5 +1127,34 @@ export default function App() {
         />
       )}
     </div>
+  );
+}
+
+/** An episode still; without one (or if it fails to load), the show's
+ *  artwork dimmed behind the episode number. */
+function EpisodeThumb({
+  still,
+  art,
+  episode,
+}: {
+  still?: string | null;
+  art?: string | null;
+  episode?: number | null;
+}) {
+  const [broken, setBroken] = useState(false);
+  const number = episode ?? "?";
+  if (still && !broken) {
+    return (
+      <span className="episode-thumb">
+        <img src={still} alt="" loading="lazy" onError={() => setBroken(true)} />
+        <em>{number}</em>
+      </span>
+    );
+  }
+  return (
+    <span className="episode-thumb">
+      {art && <img className="episode-thumb-art" src={art} alt="" loading="lazy" />}
+      <span className="episode-thumb-fallback">{number}</span>
+    </span>
   );
 }

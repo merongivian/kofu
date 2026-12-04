@@ -1,5 +1,5 @@
-//! Sentence mining: turn a subtitle line into a card (from the in-app player,
-//! or from mpv's playhead), keep the cards on disk, and export them for the companion flashcard app.
+//! Sentence mining: turn a subtitle line from the in-app player into a card,
+//! keep the cards on disk, and export them for the companion flashcard app.
 //!
 //! Layout under the mining directory:
 //!
@@ -19,7 +19,6 @@ use serde_json::Value;
 
 use crate::dictionary::{glossary_plain, Frequency, KanjiEntry, Pitch, TermGroup};
 
-use crate::mpv::MpvIpc;
 
 /// Bumped whenever the exported card shape changes incompatibly.
 pub const EXPORT_SCHEMA: &str = "kotoba.cards/v2";
@@ -42,7 +41,7 @@ pub struct MinedCard {
     pub ass_text: String,
     /// What the user picked in Kotoba (episode/release title).
     pub source_title: Option<String>,
-    /// mpv's media title (usually the file name inside the torrent).
+    /// File name of the media; only set on cards mined by older versions.
     pub media_title: Option<String>,
     pub start: Option<f64>,
     pub end: Option<f64>,
@@ -270,79 +269,6 @@ pub async fn mine_line(
 pub struct MineOutcome {
     pub card: MinedCard,
     pub warnings: Vec<String>,
-}
-
-/// Grab the line under mpv's playhead with a screenshot and an audio clip.
-/// The caller stores the card.
-pub async fn mine(
-    socket: &Path,
-    media_dir: &Path,
-    source_title: Option<String>,
-) -> Result<MineOutcome> {
-    let mut ipc = MpvIpc::connect(socket).await?;
-    let Some(sub) = ipc.current_subtitle().await? else {
-        bail!("no subtitle on screen — enable a subtitle track, or pause on a line");
-    };
-
-    std::fs::create_dir_all(media_dir)?;
-    let elapsed = now();
-    let id = new_card_id(media_dir, elapsed);
-
-    let mut warnings = Vec::new();
-
-    let image_name = format!("{id}.jpg");
-    let image = match ipc.screenshot(&media_dir.join(&image_name)).await {
-        Ok(()) if media_dir.join(&image_name).exists() => Some(image_name),
-        Ok(()) => {
-            warnings.push("mpv reported success but wrote no screenshot".to_string());
-            None
-        }
-        Err(err) => {
-            warnings.push(format!("screenshot: {err:#}"));
-            None
-        }
-    };
-
-    let audio = match (sub.path.as_deref(), sub.start, sub.end) {
-        (Some(source), Some(start), Some(end)) => {
-            let audio_name = format!("{id}.mp3");
-            let output = media_dir.join(&audio_name);
-            match extract_audio(source, sub.audio_stream_index, start, end, &output).await {
-                Ok(()) => Some(audio_name),
-                Err(err) => {
-                    warnings.push(format!("audio: {err:#}"));
-                    None
-                }
-            }
-        }
-        _ => {
-            warnings.push("audio: mpv gave no line timing".to_string());
-            None
-        }
-    };
-
-    Ok(MineOutcome {
-        card: MinedCard {
-            id,
-            created_at: elapsed.as_secs(),
-            text: sub.text,
-            ass_text: sub.ass_text,
-            source_title,
-            media_title: sub.media_title,
-            start: sub.start,
-            end: sub.end,
-            time_pos: sub.time_pos,
-            image,
-            audio,
-            note: String::new(),
-            word: None,
-            reading: None,
-            definition: None,
-            dictionary: None,
-            details: None,
-        },
-        warnings,
-    })
 }
 
 /// Cut `[start, end]` (padded) out of `source` into an mp3. `source` is the

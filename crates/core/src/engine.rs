@@ -51,7 +51,7 @@ pub struct TorrentView {
     pub files: Vec<FileView>,
 }
 
-/// Owns the BitTorrent session and the local HTTP endpoint that mpv streams from.
+/// Owns the BitTorrent session and the local HTTP endpoint the player streams from.
 pub struct Engine {
     session: Arc<Session>,
     port: u16,

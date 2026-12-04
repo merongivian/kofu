@@ -2,7 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use jp_tv_core::addons::{
-    self, AddonStore, CatalogEntry, InstalledAddon, MetaDetail, MetaPreview, StreamResult,
+    self, AddonStore, CatalogEntry, InstalledAddon, MetaDetail, MetaPreview, StreamResult, VideoEntry,
 };
 use base64::engine::general_purpose::STANDARD as b64_engine;
 use base64::Engine as B64Engine;
@@ -12,7 +12,7 @@ use jp_tv_core::anime_catalog::{self, AnimeCatalog};
 use jp_tv_core::japan_catalog::{self, JapanCatalog};
 use jp_tv_core::subtitle_sources::{self, SubtitleCandidate};
 use jp_tv_core::{
-    mining, mpv, subtitles, Cue, DictionaryInfo, DictionaryStore, Engine, LookupResult, FileView, HlsServer, LineSelection, MineOutcome,
+    mining, subtitles, Cue, DictionaryInfo, DictionaryStore, Engine, LookupResult, FileView, HlsServer, LineSelection, MineOutcome,
     MinedCard, MiningStore, SessionView, TorrentView,
 };
 use serde::Serialize;
@@ -24,8 +24,6 @@ struct AppState {
     data_dir: PathBuf,
     addons: RwLock<AddonStore>,
     mining: Mutex<MiningStore>,
-    /// The mpv session currently driven by the app, if any.
-    player: Mutex<Option<Player>>,
     /// In-app playback (HLS transcode server), started on first use.
     hls: OnceCell<Arc<HlsServer>>,
     dictionaries: Arc<DictionaryStore>,
@@ -169,13 +167,6 @@ impl AppSettings {
     }
 }
 
-#[derive(Clone)]
-struct Player {
-    /// Unique per launch; see `mpv::new_socket_path`.
-    socket: PathBuf,
-    title: String,
-}
-
 impl AppState {
     fn addons_path(&self) -> PathBuf {
         self.data_dir.join("addons.json")
@@ -240,7 +231,6 @@ async fn engine(state: &AppState) -> Result<Arc<Engine>, String> {
 #[derive(Serialize)]
 struct EngineInfo {
     port: u16,
-    mpv_available: bool,
     download_dir: String,
 }
 
@@ -249,7 +239,6 @@ async fn engine_info(state: tauri::State<'_, AppState>) -> Result<EngineInfo, St
     let engine = engine(&state).await?;
     Ok(EngineInfo {
         port: engine.port(),
-        mpv_available: mpv::mpv_available(),
         download_dir: state.data_dir.join("downloads").display().to_string(),
     })
 }
@@ -258,105 +247,6 @@ async fn engine_info(state: tauri::State<'_, AppState>) -> Result<EngineInfo, St
 async fn add_torrent(state: tauri::State<'_, AppState>, uri: String) -> Result<TorrentView, String> {
     let engine = engine(&state).await?;
     engine.add(&uri).await.map_err(|err| format!("{err:#}"))
-}
-
-#[tauri::command]
-async fn list_torrents(state: tauri::State<'_, AppState>) -> Result<Vec<TorrentView>, String> {
-    let engine = engine(&state).await?;
-    Ok(engine.list().await)
-}
-
-#[tauri::command]
-async fn play_file(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-    torrent_id: usize,
-    file_id: usize,
-    title: String,
-) -> Result<u32, String> {
-    let engine = engine(&state).await?;
-    let url = engine
-        .stream_url(torrent_id, file_id)
-        .await
-        .map_err(|err| format!("{err:#}"))?;
-
-    launch_mpv(&app, &state, &url, &title).await
-}
-
-/// Replace any running mpv with a new one on `url`, and start listening for
-/// the mine key in its window.
-async fn launch_mpv(app: &AppHandle, state: &AppState, url: &str, title: &str) -> Result<u32, String> {
-    let mut player = state.player.lock().await;
-    if let Some(previous) = player.take() {
-        mpv::quit_if_running(&previous.socket).await;
-        let _ = std::fs::remove_file(&previous.socket);
-    }
-
-    let socket = mpv::new_socket_path();
-    let pid = mpv::play_url(url, title, &socket).map_err(|err| format!("{err:#}"))?;
-
-    *player = Some(Player {
-        socket: socket.clone(),
-        title: title.to_string(),
-    });
-    spawn_mine_listener(app.clone(), socket);
-    Ok(pid)
-}
-
-/// Waits for mpv's socket, binds the mine key, then mines whenever it is
-/// pressed. Ends on its own when that mpv exits.
-fn spawn_mine_listener(app: AppHandle, socket: PathBuf) {
-    tauri::async_runtime::spawn(async move {
-        let mut ipc = None;
-        for _ in 0..120 {
-            if let Ok(connected) = mpv::MpvIpc::connect(&socket).await {
-                ipc = Some(connected);
-                break;
-            }
-            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
-        }
-        let Some(mut ipc) = ipc else { return };
-
-        if let Err(err) = ipc.bind_mine_key().await {
-            let _ = app.emit("mining-error", format!("could not bind mine key: {err:#}"));
-            return;
-        }
-        let key = mpv::MINE_KEY.to_uppercase();
-        let _ = ipc
-            .show_text(&format!("Kotoba: press {key} to mine the current line"), 3000)
-            .await;
-
-        while let Ok(Some(event)) = ipc.next_event().await {
-            let is_mine = event.get("event").and_then(|e| e.as_str()) == Some("client-message")
-                && event
-                    .get("args")
-                    .and_then(|args| args.get(0))
-                    .and_then(|arg| arg.as_str())
-                    == Some(mpv::MINE_MESSAGE);
-            if !is_mine {
-                continue;
-            }
-
-            let _ = ipc.show_text("Mining…", 10_000).await;
-            match mine_and_store(&app).await {
-                Ok(outcome) => {
-                    let suffix = if outcome.warnings.is_empty() {
-                        String::new()
-                    } else {
-                        format!("\n({})", outcome.warnings.join("; "))
-                    };
-                    let _ = ipc
-                        .show_text(&format!("Mined: {}{suffix}", outcome.card.text), 3000)
-                        .await;
-                    let _ = app.emit("mined-card", &outcome);
-                }
-                Err(err) => {
-                    let _ = ipc.show_text(&format!("Mining failed: {err}"), 4000).await;
-                    let _ = app.emit("mining-error", err);
-                }
-            }
-        }
-    });
 }
 
 // ---------------------------------------------------------------- add-ons ---
@@ -506,6 +396,13 @@ async fn search_all(state: tauri::State<'_, AppState>, query: String) -> Result<
     Ok(groups.into_iter().map(|(_, g)| g).collect())
 }
 
+/// Built-in anime catalog: the episode list again with stills `addon_meta`
+/// didn't have yet (filled from TVMaze, which is slower, so it comes after).
+#[tauri::command]
+async fn anime_episode_art(state: tauri::State<'_, AppState>, id: String) -> Result<Vec<VideoEntry>, String> {
+    state.anime.episode_art(&id).await.map_err(|e| e.to_string())
+}
+
 /// Episode list for a series. Torrent add-ons answer per-episode ids only, so
 /// the sheet needs this before it can ask for streams.
 #[tauri::command]
@@ -642,23 +539,6 @@ async fn resolve_source(
         stream_url,
         PlayResult { torrent_id: Some(torrent.id), file_id: Some(file.id), title: String::new() },
     ))
-}
-
-/// Plays a stream in external mpv (fallback for files the in-app player
-/// can't handle).
-#[tauri::command]
-async fn play_stream(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-    magnet: Option<String>,
-    file_idx: Option<usize>,
-    url: Option<String>,
-    title: String,
-) -> Result<PlayResult, String> {
-    let (source, mut result) = resolve_source(&state, magnet, file_idx, url).await?;
-    launch_mpv(&app, &state, &source, &title).await?;
-    result.title = title;
-    Ok(result)
 }
 
 // ----------------------------------------------------------- in-app player ---
@@ -1030,51 +910,6 @@ async fn close_player(state: tauri::State<'_, AppState>, id: String) -> Result<(
 
 // ---------------------------------------------------------------- mining ---
 
-async fn mine_and_store(app: &AppHandle) -> Result<MineOutcome, String> {
-    let state = app.state::<AppState>();
-    let Some(player) = state.player.lock().await.clone() else {
-        return Err("nothing is playing — start an episode first".to_string());
-    };
-
-    let outcome = mining::mine(&player.socket, &state.media_dir(), Some(player.title))
-        .await
-        .map_err(|err| format!("{err:#}"))?;
-
-    let mut store = state.mining.lock().await;
-    store.cards.push(outcome.card.clone());
-    store
-        .save(&state.cards_path())
-        .map_err(|err| format!("saving card: {err:#}"))?;
-    Ok(outcome)
-}
-
-/// Same as pressing the mine key in mpv, for the button on the Mining page.
-#[tauri::command]
-async fn mine_current_subtitle(app: AppHandle) -> Result<MineOutcome, String> {
-    mine_and_store(&app).await
-}
-
-#[tauri::command]
-async fn mining_status(state: tauri::State<'_, AppState>) -> Result<MiningStatus, String> {
-    let player = state.player.lock().await.clone();
-    let playing = match &player {
-        Some(player) => mpv::MpvIpc::connect(&player.socket).await.is_ok(),
-        None => false,
-    };
-    Ok(MiningStatus {
-        playing,
-        title: player.filter(|_| playing).map(|p| p.title),
-        mine_key: mpv::MINE_KEY.to_uppercase(),
-    })
-}
-
-#[derive(Serialize)]
-struct MiningStatus {
-    playing: bool,
-    title: Option<String>,
-    mine_key: String,
-}
-
 /// Newest first.
 #[tauri::command]
 async fn list_mined_cards(state: tauri::State<'_, AppState>) -> Result<Vec<MinedCard>, String> {
@@ -1307,7 +1142,7 @@ async fn dictionary_lookup(state: tauri::State<'_, AppState>, text: String) -> R
 }
 
 /// The add-on's `fileIdx` indexes the torrent's file list, which matches ours,
-/// but it is worth validating before handing a data file to mpv.
+/// but it is worth validating before handing a data file to the player.
 fn pick_file(torrent: &TorrentView, file_idx: Option<usize>) -> Option<FileView> {
     if let Some(idx) = file_idx {
         if let Some(file) = torrent.files.iter().find(|f| f.id == idx && f.is_video) {
@@ -1362,8 +1197,7 @@ pub fn run() {
                 data_dir,
                 addons: RwLock::new(addons),
                 mining: Mutex::new(mining),
-                player: Mutex::new(None),
-                hls: OnceCell::new(),
+                        hls: OnceCell::new(),
                 dictionaries,
                 japan,
                 anime,
@@ -1377,8 +1211,6 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             engine_info,
             add_torrent,
-            list_torrents,
-            play_file,
             list_addons,
             install_addon,
             remove_addon,
@@ -1386,8 +1218,8 @@ pub fn run() {
             addon_catalog,
             search_all,
             addon_meta,
+            anime_episode_art,
             addon_streams,
-            play_stream,
             open_player,
             player_cues,
             player_set_tracks,
@@ -1408,8 +1240,6 @@ pub fn run() {
             dictionary_move,
             dictionary_delete,
             dictionary_lookup,
-            mine_current_subtitle,
-            mining_status,
             list_mined_cards,
             update_mined_card,
             delete_mined_card,

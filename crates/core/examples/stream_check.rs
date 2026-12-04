@@ -1,7 +1,7 @@
 //! End-to-end check of the playback spine, without any UI.
 //!
 //! Adds a legal, well-seeded public torrent (Debian's netinst ISO by default),
-//! then hits our local stream endpoint with a `Range` request the way mpv would.
+//! then hits our local stream endpoint with a `Range` request the way a video player would.
 //!
 //!     cargo run -p jp_tv_core --example stream_check [torrent-url-or-magnet]
 

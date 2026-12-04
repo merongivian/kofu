@@ -1,6 +1,5 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { Glossary, KanjiList, PitchView, type WordDetails } from "./dictionary";
 
@@ -23,10 +22,6 @@ export type MinedCard = {
   dictionary?: string | null;
   details?: WordDetails | null;
 };
-
-type MineOutcome = { card: MinedCard; warnings: string[] };
-
-type MiningStatus = { playing: boolean; title?: string | null; mine_key: string };
 
 type Props = {
   onError: (message: string | null) => void;
@@ -200,8 +195,6 @@ function CardRow({
 
 export default function MiningPage({ onError, onNotice }: Props) {
   const [cards, setCards] = useState<MinedCard[]>([]);
-  const [status, setStatus] = useState<MiningStatus | null>(null);
-  const [mining, setMining] = useState(false);
   const [exporting, setExporting] = useState(false);
 
   const loadCards = useCallback(async () => {
@@ -214,49 +207,7 @@ export default function MiningPage({ onError, onNotice }: Props) {
 
   useEffect(() => {
     loadCards();
-    const poll = async () => {
-      try {
-        setStatus(await invoke<MiningStatus>("mining_status"));
-      } catch {
-        /* status is cosmetic */
-      }
-    };
-    poll();
-    const timer = setInterval(poll, 2000);
-    return () => clearInterval(timer);
   }, [loadCards]);
-
-  // Cards mined with the key inside mpv arrive as events.
-  useEffect(() => {
-    const unlisten = [
-      listen<MineOutcome>("mined-card", ({ payload }) => {
-        setCards((current) => [payload.card, ...current.filter((c) => c.id !== payload.card.id)]);
-      }),
-      listen<string>("mining-error", ({ payload }) => onError(payload)),
-    ];
-    return () => {
-      unlisten.forEach((pending) => pending.then((stop) => stop()));
-    };
-  }, [onError]);
-
-  async function mineNow() {
-    setMining(true);
-    onError(null);
-    onNotice(null);
-    try {
-      const outcome = await invoke<MineOutcome>("mine_current_subtitle");
-      setCards((current) => [outcome.card, ...current.filter((c) => c.id !== outcome.card.id)]);
-      onNotice(
-        outcome.warnings.length
-          ? `Mined, with gaps: ${outcome.warnings.join("; ")}`
-          : `Mined 「${outcome.card.text}」`,
-      );
-    } catch (err) {
-      onError(String(err));
-    } finally {
-      setMining(false);
-    }
-  }
 
   async function save(card: MinedCard, text: string, note: string) {
     try {
@@ -290,8 +241,6 @@ export default function MiningPage({ onError, onNotice }: Props) {
     }
   }
 
-  const key = status?.mine_key ?? "B";
-
   return (
     <>
       <section className="hero compact">
@@ -300,7 +249,7 @@ export default function MiningPage({ onError, onNotice }: Props) {
           <h2>Mining</h2>
           <p className="hero-sub">
             Hover a subtitle in the player and press <strong>＋ Mine</strong> on a word, or press{" "}
-            <kbd>{key}</kbd> to save the whole line — each card gets a screenshot and an audio
+            <kbd>B</kbd> to save the whole line — each card gets a screenshot and an audio
             clip. Export the deck as JSON for your flashcard app.
           </p>
         </div>
@@ -309,24 +258,11 @@ export default function MiningPage({ onError, onNotice }: Props) {
             <span>Cards</span>
             <strong>{cards.length}</strong>
           </div>
-          <div>
-            <span>Player</span>
-            <strong>{status?.playing ? "live" : "idle"}</strong>
-          </div>
         </div>
       </section>
 
       <div className="mining-bar">
-        <div className="status-row">
-          <span className={status?.playing ? "dot ok" : "dot"} />
-          <span className="mining-now" title={status?.title ?? undefined}>
-            {status?.playing ? status.title : "Nothing playing — start an episode to mine"}
-          </span>
-        </div>
         <div className="mined-actions">
-          <button className="play" disabled={!status?.playing || mining} onClick={mineNow}>
-            {mining ? "Mining…" : "✎ Mine current line"}
-          </button>
           <button className="ghost" disabled={!cards.length || exporting} onClick={exportCards}>
             {exporting ? "Exporting…" : "Export JSON"}
           </button>
@@ -340,7 +276,7 @@ export default function MiningPage({ onError, onNotice }: Props) {
             <h3>No cards yet</h3>
             <p>
               Play something with Japanese subtitles, pause on a line you want, and press{" "}
-              <kbd>{key}</kbd> in mpv.
+              <kbd>B</kbd> in the player.
             </p>
           </div>
         )}

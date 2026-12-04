@@ -8,7 +8,11 @@
 //!   (downloaded once, refreshed weekly). Titles without a Kitsu id are left
 //!   out: nothing could play them.
 //! * Episode lists come from AniList too (episode count, plus titles and
-//!   thumbnails where AniList has them).
+//!   thumbnails where AniList has them). AniList rarely has stills for
+//!   airing seasons, so ani.zip (TheTVDB screenshots, titles, summaries)
+//!   and then TVMaze fill the gaps. TVMaze has no AniList ids, so its show
+//!   is found by TheTVDB/IMDb id or title and only trusted when an episode
+//!   aired within days of AniList's start date.
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -30,10 +34,15 @@ const CATALOG_ID: &str = "anime.all";
 const ANILIST: &str = "https://graphql.anilist.co";
 const MAPPING_URL: &str = "https://raw.githubusercontent.com/Fribb/anime-lists/master/anime-list-full.json";
 const MAPPING_REFRESH: u64 = 7 * 24 * 3600;
+const ANIZIP: &str = "https://api.ani.zip/mappings";
+const TVMAZE: &str = "https://api.tvmaze.com";
 /// Items per page handed to the UI (and per AniList request).
 const PAGE: usize = 50;
 /// Fetched lists are reused this long (rankings move slowly).
 const FEED_TTL: u64 = 3600;
+/// Opened shows are reused this long, so reopening one is instant while
+/// a newly aired episode still shows up soon.
+const META_TTL: u64 = 1800;
 
 /// Orders (first = default) → AniList sort keys.
 pub const SORTS: &[(&str, &str)] = &[
@@ -174,6 +183,25 @@ pub struct AnimeCatalog {
     /// Serializes mapping downloads.
     mapping_lock: Mutex<()>,
     feeds: Mutex<HashMap<String, Feed>>,
+    /// Opened shows' details, reused for `META_TTL`.
+    metas: Mutex<HashMap<String, Opened>>,
+    /// AniList id → matching TVMaze show, kept on disk: finding it is the
+    /// slow part of a TVMaze fill and it never changes.
+    tvmaze_ids: Mutex<Option<HashMap<u32, u64>>>,
+}
+
+struct Opened {
+    at: u64,
+    meta: MetaDetail,
+    /// What a TVMaze fill needs, while some episodes still lack stills.
+    pending: Option<Pending>,
+}
+
+#[derive(Clone)]
+struct Pending {
+    anilist_id: u32,
+    media: Value,
+    mappings: Value,
 }
 
 #[derive(Deserialize)]
@@ -195,6 +223,8 @@ impl AnimeCatalog {
             ids: RwLock::new(Ids::from_mapping(&mapping)),
             mapping_lock: Mutex::new(()),
             feeds: Mutex::new(HashMap::new()),
+            metas: Mutex::new(HashMap::new()),
+            tvmaze_ids: Mutex::new(None),
         })
     }
 
@@ -337,8 +367,70 @@ impl AnimeCatalog {
         Ok((media, has_next))
     }
 
-    /// Show details and episode list for a `kitsu:<id>` title.
+    /// Show details and episode list for a `kitsu:<id>` title, from AniList
+    /// and ani.zip. Stills they lack come later from `episode_art`, so the
+    /// list shows without waiting on TVMaze.
     pub async fn meta(&self, id: &str) -> Result<MetaDetail> {
+        {
+            let mut metas = self.metas.lock().await;
+            metas.retain(|_, opened| now().saturating_sub(opened.at) < META_TTL);
+            if let Some(opened) = metas.get(id) {
+                return Ok(opened.meta.clone());
+            }
+        }
+        let (meta, pending) = self.fetch_meta(id).await?;
+        self.metas.lock().await.insert(id.to_string(), Opened { at: now(), meta: meta.clone(), pending });
+        Ok(meta)
+    }
+
+    /// The episode list with missing stills filled from TVMaze, when it has
+    /// them. Cheap when nothing is missing or it was already filled.
+    pub async fn episode_art(&self, id: &str) -> Result<Vec<VideoEntry>> {
+        let cached = self.metas.lock().await.get(id).map(|o| (o.meta.videos.clone(), o.pending.clone()));
+        let (mut videos, pending) = match cached {
+            Some(found) => found,
+            None => {
+                self.meta(id).await?;
+                let metas = self.metas.lock().await;
+                let opened = metas.get(id).context("show details expired")?;
+                (opened.meta.videos.clone(), opened.pending.clone())
+            }
+        };
+        let Some(pending) = pending else { return Ok(videos) };
+
+        let known = self.tvmaze_ids().await.get(&pending.anilist_id).copied();
+        let matched = fill_from_tvmaze(&mut videos, &pending.media, &pending.mappings, known).await;
+        if let Some(show) = matched.filter(|show| known != Some(*show)) {
+            let mut ids = self.tvmaze_ids.lock().await;
+            let ids = ids.get_or_insert_with(HashMap::new);
+            ids.insert(pending.anilist_id, show);
+            if let Ok(bytes) = serde_json::to_vec(&*ids) {
+                let _ = std::fs::write(self.tvmaze_path(), bytes);
+            }
+        }
+        if let Some(opened) = self.metas.lock().await.get_mut(id) {
+            opened.meta.videos = videos.clone();
+            opened.pending = None;
+        }
+        Ok(videos)
+    }
+
+    fn tvmaze_path(&self) -> PathBuf {
+        self.path.with_file_name("anime-tvmaze.json")
+    }
+
+    async fn tvmaze_ids(&self) -> HashMap<u32, u64> {
+        let mut ids = self.tvmaze_ids.lock().await;
+        ids.get_or_insert_with(|| {
+            std::fs::read(self.tvmaze_path())
+                .ok()
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+                .unwrap_or_default()
+        })
+        .clone()
+    }
+
+    async fn fetch_meta(&self, id: &str) -> Result<(MetaDetail, Option<Pending>)> {
         let kitsu: u32 = id
             .strip_prefix("kitsu:")
             .and_then(|rest| rest.split(':').next())
@@ -349,15 +441,17 @@ impl AnimeCatalog {
         let query = r#"
             query ($id: Int) {
               Media(id: $id, type: ANIME) {
-                title { romaji english }
+                title { romaji english native }
                 description(asHtml: false)
+                startDate { year month day }
                 format
                 episodes
                 nextAiringEpisode { episode }
                 streamingEpisodes { title thumbnail }
               }
             }"#;
-        let body = anilist(query, json!({ "id": anilist_id })).await?;
+        let (body, anizip) = tokio::join!(anilist(query, json!({ "id": anilist_id })), anizip(anilist_id));
+        let body = body?;
         let media = &body["data"]["Media"];
         let name = media["title"]["romaji"]
             .as_str()
@@ -370,10 +464,175 @@ impl AnimeCatalog {
         let videos = if media["format"].as_str() == Some("MOVIE") {
             Vec::new()
         } else {
-            episodes(media, kitsu)
+            episodes(media, kitsu, &anizip_episodes(&anizip))
         };
-        Ok(MetaDetail { id: format!("kitsu:{kitsu}"), ty: "anime".into(), name, description, videos })
+        let pending = videos.iter().any(|v| v.thumbnail.is_none()).then(|| Pending {
+            anilist_id,
+            media: media.clone(),
+            mappings: anizip["mappings"].clone(),
+        });
+        Ok((MetaDetail { id: format!("kitsu:{kitsu}"), ty: "anime".into(), name, description, videos }, pending))
     }
+}
+
+async fn get_json(url: &str) -> Result<Value> {
+    Ok(client()?.get(url).send().await?.error_for_status()?.json().await?)
+}
+
+/// ani.zip's record (episodes + other sites' ids); `Null` when it has none
+/// or is unreachable (it only adds pictures and text, so failures are quiet).
+async fn anizip(anilist_id: u32) -> Value {
+    get_json(&format!("{ANIZIP}?anilist_id={anilist_id}")).await.unwrap_or(Value::Null)
+}
+
+/// ani.zip's episode details by episode number.
+fn anizip_episodes(body: &Value) -> HashMap<u32, Value> {
+    body["episodes"]
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter_map(|(key, ep)| Some((key.parse().ok()?, ep.clone())))
+        .collect()
+}
+
+/// Days since 1970-01-01 for a civil date (Howard Hinnant).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let y = if month <= 2 { year - 1 } else { year };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let mp = (month + 9) % 12;
+    let doy = (153 * mp + 2) / 5 + day - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// "2026-10-01" → days since the epoch.
+fn parse_day(text: &str) -> Option<i64> {
+    let mut parts = text.split('-').map(|p| p.parse::<i64>().ok());
+    Some(days_from_civil(parts.next()??, parts.next()??, parts.next()??))
+}
+
+/// "Koori no Jouheki 2nd Season" → "Koori no Jouheki": TVMaze keeps
+/// seasons inside one show.
+fn base_title(title: &str) -> String {
+    let mut words: Vec<&str> = title.split_whitespace().collect();
+    let is_season_word = |w: &str| {
+        let lower = w.to_lowercase();
+        let lower = lower.trim_matches(|c: char| !c.is_alphanumeric());
+        matches!(lower, "season" | "part" | "cour" | "ii" | "iii" | "iv")
+            || lower.chars().all(|c| c.is_ascii_digit()) && !lower.is_empty()
+            || ["st", "nd", "rd", "th"].iter().any(|s| {
+                lower.strip_suffix(s).is_some_and(|d| !d.is_empty() && d.chars().all(|c| c.is_ascii_digit()))
+            })
+    };
+    while words.len() > 1 && words.last().is_some_and(|w| is_season_word(w)) {
+        words.pop();
+    }
+    let joined = words.join(" ");
+    // Native titles: "氷の城壁 第2期".
+    match joined.find(" 第") {
+        Some(pos) if joined.ends_with('期') => joined[..pos].to_string(),
+        _ => joined,
+    }
+}
+
+/// TVMaze shows that may be this anime: by TheTVDB/IMDb id first, then by
+/// title (animation only).
+async fn tvmaze_candidates(media: &Value, mappings: &Value) -> Vec<u64> {
+    // All lookups at once; results keep this order (ids first, then titles).
+    let mut urls = Vec::new();
+    for (key, param) in [("thetvdb_id", "thetvdb"), ("imdb_id", "imdb")] {
+        match &mappings[key] {
+            Value::Number(n) => urls.push(format!("{TVMAZE}/lookup/shows?{param}={n}")),
+            Value::String(s) if !s.is_empty() => urls.push(format!("{TVMAZE}/lookup/shows?{param}={s}")),
+            _ => {}
+        }
+    }
+    let mut titles: Vec<String> = Vec::new();
+    for title in ["english", "romaji", "native"].iter().filter_map(|k| media["title"][k].as_str().map(base_title)) {
+        if !title.is_empty() && !titles.contains(&title) {
+            titles.push(title);
+        }
+    }
+    urls.extend(titles.iter().map(|t| format!("{TVMAZE}/search/shows?q={}", urlencoding::encode(t))));
+    let answers = futures_util::future::join_all(urls.iter().map(|url| get_json(url))).await;
+    let mut ids = Vec::new();
+    for answer in answers.into_iter().flatten() {
+        match answer.as_array() {
+            // A search: the top few animated shows.
+            Some(results) => ids.extend(
+                results
+                    .iter()
+                    .take(3)
+                    .filter(|r| r["show"]["type"] == "Animation")
+                    .filter_map(|r| r["show"]["id"].as_u64()),
+            ),
+            // A lookup: one show.
+            None => ids.extend(answer["id"].as_u64()),
+        }
+    }
+    let mut unique = Vec::new();
+    for id in ids {
+        if !unique.contains(&id) {
+            unique.push(id);
+        }
+    }
+    unique.truncate(4);
+    unique
+}
+
+/// Fill missing stills (and text) from TVMaze. AniList splits seasons into
+/// separate entries while TVMaze keeps one show, so episode 1 is the TVMaze
+/// episode that aired within 3 days of AniList's start date. `known` is a
+/// show matched before (tried first, skipping the search). Returns the
+/// show that matched.
+async fn fill_from_tvmaze(videos: &mut [VideoEntry], media: &Value, mappings: &Value, known: Option<u64>) -> Option<u64> {
+    let start = &media["startDate"];
+    let start = days_from_civil(start["year"].as_i64()?, start["month"].as_i64()?, start["day"].as_i64()?);
+    if let Some(show) = known {
+        if fill_from_show(videos, show, start).await {
+            return Some(show);
+        }
+    }
+    for show in tvmaze_candidates(media, mappings).await {
+        if Some(show) != known && fill_from_show(videos, show, start).await {
+            return Some(show);
+        }
+    }
+    None
+}
+
+/// Fill from one TVMaze show if one of its episodes aired near `start`.
+async fn fill_from_show(videos: &mut [VideoEntry], show: u64, start: i64) -> bool {
+    let Ok(list) = get_json(&format!("{TVMAZE}/shows/{show}/episodes")).await else { return false };
+    let mut aired: Vec<(i64, &Value)> = list
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|ep| ep["number"].is_u64())
+        .filter_map(|ep| Some((parse_day(ep["airdate"].as_str()?)?, ep)))
+        .collect();
+    aired.sort_by_key(|(day, _)| *day);
+    let Some(first) = aired.iter().position(|(day, _)| (day - start).abs() <= 3) else { return false };
+    let text = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
+    for video in videos.iter_mut() {
+        let Some(number) = video.episode else { continue };
+        let Some((_, ep)) = aired.get(first + number as usize - 1) else { break };
+        if video.thumbnail.is_none() {
+            // "medium" (~8 KB) fits the tile; "original" is ~130 KB.
+            video.thumbnail = text(&ep["image"]["medium"]).or_else(|| text(&ep["image"]["original"]));
+        }
+        if video.title.is_none() {
+            video.title = text(&ep["name"]);
+        }
+        if video.overview.is_none() {
+            video.overview = ep["summary"].as_str().map(clean_description).filter(|s| !s.is_empty());
+        }
+        if video.released.is_none() {
+            video.released = text(&ep["airdate"]);
+        }
+    }
+    true
 }
 
 /// Tomorrow as AniList's fuzzy date (YYYYMMDD): only shows that have started.
@@ -427,8 +686,8 @@ fn preview(media: &Value, to_kitsu: &HashMap<u32, u32>) -> Option<MetaPreview> {
 
 /// Episodes 1..N. N is the final count, or the last aired episode while a
 /// show is still airing. Titles/thumbnails come from AniList's streaming
-/// episode list ("Episode 3 - Title") when it has them.
-fn episodes(media: &Value, kitsu: u32) -> Vec<VideoEntry> {
+/// episode list ("Episode 3 - Title") when it has them, else from ani.zip.
+fn episodes(media: &Value, kitsu: u32, extra: &HashMap<u32, Value>) -> Vec<VideoEntry> {
     let streaming = media["streamingEpisodes"].as_array().cloned().unwrap_or_default();
     let mut details: HashMap<u32, (Option<String>, Option<String>)> = HashMap::new();
     for ep in &streaming {
@@ -443,15 +702,17 @@ fn episodes(media: &Value, kitsu: u32) -> Vec<VideoEntry> {
     (1..=count)
         .map(|number| {
             let (title, thumbnail) = details.remove(&number).unwrap_or_default();
+            let more = extra.get(&number);
+            let text = |v: &Value| v.as_str().map(str::trim).filter(|s| !s.is_empty()).map(str::to_string);
             VideoEntry {
                 id: format!("kitsu:{kitsu}:{number}"),
-                title,
+                title: title.or_else(|| more.and_then(|m| text(&m["title"]["en"]))),
                 name: None,
                 season: Some(1),
                 episode: Some(number),
-                released: None,
-                thumbnail,
-                overview: None,
+                released: more.and_then(|m| text(&m["airDate"])),
+                thumbnail: thumbnail.or_else(|| more.and_then(|m| text(&m["image"]))),
+                overview: more.and_then(|m| text(&m["overview"])),
             }
         })
         .collect()
@@ -469,6 +730,16 @@ fn parse_episode_title(text: &str) -> Option<(u32, Option<String>)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn season_suffixes_dropped() {
+        assert_eq!(base_title("Koori no Jouheki 2nd Season"), "Koori no Jouheki");
+        assert_eq!(base_title("The Ramparts of Ice Season 2"), "The Ramparts of Ice");
+        assert_eq!(base_title("氷の城壁 第2期"), "氷の城壁");
+        assert_eq!(base_title("Hyouken no Majutsushi ga Sekai wo Suberu II"), "Hyouken no Majutsushi ga Sekai wo Suberu");
+        assert_eq!(base_title("86"), "86");
+        assert_eq!(parse_day("1970-01-02"), Some(1));
+    }
 
     #[test]
     fn episode_titles() {

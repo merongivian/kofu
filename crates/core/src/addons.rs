@@ -45,7 +45,7 @@ where
 pub enum StreamKind {
     /// `infoHash` (+ optional `fileIdx`): we torrent and stream it ourselves.
     Torrent,
-    /// A direct HTTP(S) URL, handed straight to mpv.
+    /// A direct HTTP(S) URL, played as is.
     Url,
 }
 
@@ -236,7 +236,6 @@ pub struct StreamResult {
     pub magnet: Option<String>,
     pub filename: Option<String>,
     pub video_size: Option<u64>,
-    pub source_label: Option<String>,
     /// Japanese audio or not, from the release name.
     pub audio: crate::release::Audio,
     /// Audio and subtitle languages named in the release.
@@ -545,16 +544,6 @@ pub async fn fetch_streams(
             .as_deref()
             .map(|hash| build_magnet(hash, hints.filename.as_deref().or(body.as_deref()), &raw.sources));
 
-        let source_label = raw.sources.iter().find_map(|source| {
-            let value = source
-                .as_str()
-                .or_else(|| source.get("url").and_then(|v| v.as_str()))?;
-            value
-                .strip_prefix("tracker:")
-                .and_then(|rest| rest.split('/').next())
-                .map(str::to_string)
-        });
-
         let languages = crate::release::languages(&format!("{title}\n{}", hints.filename.as_deref().unwrap_or("")));
         let audio = languages.verdict();
         out.push(StreamResult {
@@ -569,7 +558,6 @@ pub async fn fetch_streams(
             magnet,
             filename: hints.filename,
             video_size: hints.video_size,
-            source_label,
             audio,
             languages,
         });
