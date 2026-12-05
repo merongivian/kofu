@@ -13,7 +13,8 @@ type CatalogItem = {
   description: string;
   size_mb: number;
   url: string;
-  recommended: boolean;
+  /** Installed automatically; can't be removed or turned off. */
+  required: boolean;
   installed: boolean;
 };
 
@@ -78,6 +79,8 @@ export default function SettingsPage({ onError, onNotice }: Props) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [progress, setProgress] = useState<Record<string, Progress>>({});
   const [busy, setBusy] = useState<Set<string>>(new Set());
+  /** Catalog URLs the app is downloading by itself (required dictionaries). */
+  const [autoInstalling, setAutoInstalling] = useState<string[]>([]);
   const [jimakuKey, setJimakuKey] = useState("");
   const [savedKey, setSavedKey] = useState("");
   const [deeplKey, setDeeplKey] = useState("");
@@ -121,12 +124,14 @@ export default function SettingsPage({ onError, onNotice }: Props) {
 
   const reload = useCallback(async () => {
     try {
-      const [list, items] = await Promise.all([
+      const [list, items, downloading] = await Promise.all([
         invoke<DictionaryInfo[]>("dictionary_list"),
         invoke<CatalogItem[]>("dictionary_catalog"),
+        invoke<string[]>("dictionary_installing"),
       ]);
       setInstalled(list);
       setCatalog(items);
+      setAutoInstalling(downloading);
     } catch (err) {
       onError(String(err));
     }
@@ -137,8 +142,10 @@ export default function SettingsPage({ onError, onNotice }: Props) {
     const stop = listen<Progress>("dictionary-progress", ({ payload }) =>
       setProgress((current) => ({ ...current, [payload.key]: payload })),
     );
+    const changed = listen("dictionaries-changed", () => reload());
     return () => {
       stop.then((unlisten) => unlisten());
+      changed.then((unlisten) => unlisten());
     };
   }, [reload]);
 
@@ -169,12 +176,6 @@ export default function SettingsPage({ onError, onNotice }: Props) {
       markBusy(item.url, false);
       clearProgress(item.url);
       await reload();
-    }
-  }
-
-  async function installRecommended() {
-    for (const item of catalog.filter((c) => c.recommended && !c.installed)) {
-      await install(item);
     }
   }
 
@@ -238,16 +239,19 @@ export default function SettingsPage({ onError, onNotice }: Props) {
       return next;
     });
 
+  const installing = (url: string) => busy.has(url) || autoInstalling.includes(url);
+
   const installButton = (item: CatalogItem) =>
     item.installed ? (
       <span className="badge ok">Installed</span>
     ) : (
-      <button className="play" disabled={busy.has(item.url)} onClick={() => install(item)}>
-        {busy.has(item.url) ? "Installing…" : "Install"}
+      <button className="play" disabled={installing(item.url)} onClick={() => install(item)}>
+        {installing(item.url) ? "Installing…" : "Install"}
       </button>
     );
 
-  const recommendedMissing = catalog.filter((c) => c.recommended && !c.installed);
+  /** Required dictionaries still missing (downloading, or failed offline). */
+  const requiredMissing = catalog.filter((c) => c.required && !c.installed);
   const importing = [...busy].filter((key) => !key.startsWith("http") && !/^\d+$/.test(key));
 
   return (
@@ -331,8 +335,9 @@ export default function SettingsPage({ onError, onNotice }: Props) {
           <h2>Dictionaries</h2>
           <p className="hero-sub">
             Hover a subtitle to look words up. Kotoba reads Yomitan-format dictionaries: pick from
-            the list, or import any Yomitan <code>.zip</code> you already have. Order sets which
-            definitions show first.
+            the list, or import any Yomitan <code>.zip</code> you already have. The three required
+            ones are installed for you. When several dictionaries define the same word, the one
+            higher in the list shows first.
           </p>
         </div>
       </section>
@@ -344,12 +349,26 @@ export default function SettingsPage({ onError, onNotice }: Props) {
         <button className="ghost" onClick={importFile}>
           Import .zip…
         </button>
-        {recommendedMissing.length > 0 && (
-          <button className="ghost" onClick={installRecommended} disabled={busy.size > 0}>
-            Install recommended ({recommendedMissing.map((c) => (c.id === "jitendex" ? "Jitendex" : c.family)).join(", ")})
-          </button>
-        )}
       </div>
+
+      {requiredMissing.map((item) => (
+        <div key={item.url} className="dict-row">
+          <div className="dict-row-main">
+            <strong>{item.id === "jitendex" ? "Jitendex" : item.family}</strong>
+            <span className="catalog-desc">{item.description}</span>
+            {installing(item.url) ? (
+              <ProgressBar progress={progress[item.url] ?? { key: item.url, stage: "downloading", progress: -1 }} />
+            ) : (
+              <span className="muted">Not downloaded yet (offline?)</span>
+            )}
+          </div>
+          {!installing(item.url) && (
+            <button className="play" onClick={() => install(item)}>
+              Retry
+            </button>
+          )}
+        </div>
+      ))}
 
       {importing.map((key) => (
         <div key={key} className="dict-row">
@@ -361,7 +380,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
       ))}
 
       <section className="dict-list">
-        {installed.length === 0 && importing.length === 0 && (
+        {installed.length === 0 && importing.length === 0 && requiredMissing.length === 0 && (
           <div className="empty" onClick={() => setShowCatalog(true)}>
             <div className="empty-mark">辞</div>
             <h3>No dictionaries yet</h3>
@@ -372,7 +391,9 @@ export default function SettingsPage({ onError, onNotice }: Props) {
           </div>
         )}
 
-        {installed.map((dictionary, index) => (
+        {installed.map((dictionary, index) => {
+          const required = catalog.some((c) => c.required && c.url === dictionary.source_url);
+          return (
           <article key={dictionary.id} className={`dict-row${dictionary.enabled ? "" : " disabled"}`}>
             <div className="dict-order">
               <button
@@ -405,25 +426,34 @@ export default function SettingsPage({ onError, onNotice }: Props) {
               </span>
               {dictionary.attribution && <span className="dict-attribution">{dictionary.attribution}</span>}
             </div>
-            <label className="switch" title={dictionary.enabled ? "Enabled" : "Disabled"}>
-              <input
-                type="checkbox"
-                checked={dictionary.enabled}
-                onChange={(event) =>
-                  run(invoke("dictionary_set_enabled", { id: dictionary.id, enabled: event.target.checked }))
-                }
-              />
-              <span />
-            </label>
-            <button
-              className="ghost danger"
-              disabled={busy.has(String(dictionary.id))}
-              onClick={() => remove(dictionary)}
-            >
-              {busy.has(String(dictionary.id)) ? "Removing…" : "Remove"}
-            </button>
+            {required ? (
+              <span className="badge ok" title="Installed automatically; Kotoba needs it">
+                Required
+              </span>
+            ) : (
+              <>
+                <label className="switch" title={dictionary.enabled ? "Enabled" : "Disabled"}>
+                  <input
+                    type="checkbox"
+                    checked={dictionary.enabled}
+                    onChange={(event) =>
+                      run(invoke("dictionary_set_enabled", { id: dictionary.id, enabled: event.target.checked }))
+                    }
+                  />
+                  <span />
+                </label>
+                <button
+                  className="ghost danger"
+                  disabled={busy.has(String(dictionary.id))}
+                  onClick={() => remove(dictionary)}
+                >
+                  {busy.has(String(dictionary.id)) ? "Removing…" : "Remove"}
+                </button>
+              </>
+            )}
           </article>
-        ))}
+          );
+        })}
       </section>
 
       {showCatalog && (
@@ -450,7 +480,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
                           <div className="catalog-title">
                             <strong>{family}</strong>
                             <span className="muted">{formatSize(item.size_mb)}</span>
-                            {item.recommended && !item.installed && <span className="badge ok">recommended</span>}
+                            {item.required && <span className="badge ok">required</span>}
                           </div>
                           <span className="catalog-desc">{item.description}</span>
                           <ProgressBar progress={progress[item.url]} />
@@ -469,9 +499,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
                           <strong>{family}</strong>
                           <span className="muted">{variants.length} options</span>
                           {installedCount > 0 && <span className="badge ok">{installedCount} installed</span>}
-                          {variants.some((v) => v.recommended && !v.installed) && (
-                            <span className="badge ok">recommended</span>
-                          )}
+                          {variants.some((v) => v.required) && <span className="badge ok">required</span>}
                         </div>
                         <span className="catalog-desc">{variants[0].description}</span>
                       </button>

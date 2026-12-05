@@ -18,6 +18,7 @@ pub mod subsync;
 pub mod subtitle_mirror;
 pub mod subtitle_repo;
 pub mod furigana;
+pub mod study_card;
 pub mod secondary;
 pub mod translate;
 pub mod subtitle_sources;

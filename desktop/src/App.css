@@ -1222,6 +1222,82 @@ kbd {
   color: var(--text);
 }
 
+/* Study card preview (what kanji-learn gets). */
+.study-preview {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: rgba(255, 255, 255, 0.03);
+  font-size: 13px;
+}
+
+.study-hiragana {
+  margin: 0;
+  font-size: 15px;
+}
+
+.study-units {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-end;
+  gap: 4px;
+  font-size: 17px;
+}
+
+.study-unit {
+  display: inline-flex;
+  flex-direction: column;
+  align-items: center;
+  padding: 2px 5px;
+  border-radius: 6px;
+  background: var(--accent-soft);
+  cursor: help;
+  white-space: nowrap;
+}
+
+.study-unit.particle {
+  background: rgba(255, 255, 255, 0.06);
+}
+
+.study-unit small {
+  font-size: 10px;
+  color: var(--muted);
+}
+
+.study-punct {
+  padding-bottom: 2px;
+  color: var(--muted);
+}
+
+.study-translation {
+  margin: 0;
+  color: var(--muted);
+  font-style: italic;
+}
+
+.study-entries {
+  border-collapse: collapse;
+  font-size: 12.5px;
+}
+
+.study-entries th,
+.study-entries td {
+  padding: 4px 10px 4px 0;
+  text-align: left;
+}
+
+.study-entries th {
+  font-weight: 500;
+  color: var(--muted);
+}
+
+.study-kanji {
+  font-size: 18px;
+}
+
 .mined-foot {
   display: flex;
   align-items: center;

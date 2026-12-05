@@ -22,7 +22,9 @@ use serde::Serialize;
 const DICTIONARY: &[u8] = include_bytes!("../assets/lindera-ipadic.tar.zst");
 /// Bumped with the dictionary so an old unpacked copy isn't reused.
 const DICTIONARY_DIR: &str = "furigana-ipadic-7.3.0";
-/// IPADIC field holding the word's reading (katakana).
+/// IPADIC fields: conjugated form, dictionary form, reading (katakana).
+const FORM_FIELD: usize = 5;
+const BASE_FIELD: usize = 6;
 const READING_FIELD: usize = 7;
 
 /// Readings IPADIC gets wrong because it reads these character by character.
@@ -70,69 +72,77 @@ impl Furigana {
         Ok(Self { segmenter: Segmenter::new(Mode::Normal, dictionary, None) })
     }
 
-    /// `line` split into parts whose texts join back into `line`.
-    pub fn annotate(&self, line: &str) -> Vec<Part> {
-        let Ok(tokens) = self.segmenter.segment(Cow::Borrowed(line)) else {
-            return vec![plain(line)];
+    /// `line` split into words: text, reading (hiragana, with the fixes
+    /// above), dictionary form and part of speech. Whatever lindera skips
+    /// (spaces) comes back as a token of its own, so the texts always join
+    /// back into `line`. The base of the player's furigana and of study cards.
+    pub fn tokens(&self, line: &str) -> Vec<Token> {
+        let Ok(raw) = self.segmenter.segment(Cow::Borrowed(line)) else {
+            return vec![Token::gap(line)];
         };
-        // Words with their readings, plus whatever lindera skipped between
-        // them (spaces, mostly) as text of its own, so nothing is lost.
-        let mut words: Vec<(String, Option<String>)> = Vec::new();
+        let mut words: Vec<Token> = Vec::new();
         let mut cursor = 0;
-        for mut token in tokens {
+        for mut token in raw {
             let (start, end) = (token.byte_start, token.byte_end);
             if start < cursor || end > line.len() || !line.is_char_boundary(start) || !line.is_char_boundary(end) {
                 continue;
             }
             if start > cursor {
-                words.push((line[cursor..start].to_string(), None));
+                words.push(Token::gap(&line[cursor..start]));
             }
-            let reading = token
-                .details()
-                .get(READING_FIELD)
-                .map(|r| r.to_string())
-                .filter(|r| r != "*" && !r.is_empty());
-            words.push((line[start..end].to_string(), reading));
+            let details: Vec<String> = token.details().iter().map(|d| d.to_string()).collect();
+            let field = |i: usize| details.get(i).filter(|v| *v != "*" && !v.is_empty()).cloned();
+            words.push(Token {
+                text: line[start..end].to_string(),
+                reading: field(READING_FIELD).map(|r| to_hiragana(&r)),
+                base: field(BASE_FIELD),
+                pos: (0..4).map(|i| field(i).unwrap_or_default()).collect(),
+                form: field(FORM_FIELD).unwrap_or_default(),
+            });
             cursor = end;
         }
         if cursor < line.len() {
-            words.push((line[cursor..].to_string(), None));
+            words.push(Token::gap(&line[cursor..]));
         }
 
-        let mut parts: Vec<Part> = Vec::new();
+        let mut out: Vec<Token> = Vec::new();
         let mut i = 0;
         while i < words.len() {
             // Words IPADIC splits into characters (一/人 for ひとり).
             if let Some((len, text, reading)) = WORD_READINGS.iter().find_map(|(text, reading)| {
                 (1..=3).filter(|n| i + n <= words.len()).find_map(|n| {
-                    let joined: String = words[i..i + n].iter().map(|(s, _)| s.as_str()).collect();
+                    let joined: String = words[i..i + n].iter().map(|t| t.text.as_str()).collect();
                     (joined == *text).then_some((n, *text, *reading))
                 })
             }) {
-                push(&mut parts, Part { text: text.to_string(), reading: Some(reading.to_string()) });
+                out.push(Token {
+                    text: text.to_string(),
+                    reading: Some(reading.to_string()),
+                    base: Some(text.to_string()),
+                    pos: vec!["名詞".into(), "一般".into(), String::new(), String::new()],
+                    form: String::new(),
+                });
                 i += len;
                 continue;
             }
-            let (surface, reading) = &words[i];
+            let mut token = words[i].clone();
             i += 1;
-            if !surface.chars().any(needs_reading) {
-                push(&mut parts, plain(surface));
-                continue;
+            if let Some((_, _, fixed)) = FORM_READINGS.iter().find(|(surface, reading, _)| {
+                token.text == *surface && token.reading.as_deref() == Some(&to_hiragana(reading))
+            }) {
+                token.reading = Some(fixed.to_string());
             }
-            let reading = FORM_READINGS
-                .iter()
-                .find(|(s, r, _)| s == surface && Some(*r) == reading.as_deref())
-                .map(|(_, _, fixed)| fixed.to_string())
-                .or_else(|| reading.as_deref().map(to_hiragana));
-            match reading {
-                Some(reading) => match align(surface, &reading) {
-                    Some(aligned) => aligned.into_iter().for_each(|part| push(&mut parts, part)),
-                    None => push(&mut parts, Part { text: surface.clone(), reading: Some(reading) }),
-                },
-                None => push(&mut parts, plain(surface)),
-            }
+            out.push(token);
         }
+        out
+    }
 
+    /// `line` split into parts whose texts join back into `line`.
+    pub fn annotate(&self, line: &str) -> Vec<Part> {
+        let mut parts: Vec<Part> = Vec::new();
+        for token in self.tokens(line) {
+            token_parts(&token).into_iter().for_each(|part| push(&mut parts, part));
+        }
         // Never change what is shown: if lindera dropped or altered anything,
         // show the line as it is.
         let joined: String = parts.iter().map(|p| p.text.as_str()).collect();
@@ -140,6 +150,39 @@ impl Furigana {
             return vec![plain(line)];
         }
         parts
+    }
+}
+
+/// One word of a line, as `Furigana::tokens` gives it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Token {
+    pub text: String,
+    /// Reading in hiragana (with the reading fixes); None for text the
+    /// dictionary has no reading for (spaces, symbols, unknown words).
+    pub reading: Option<String>,
+    /// Dictionary form (飾ら → 飾る).
+    pub base: Option<String>,
+    /// IPADIC part of speech, broad to narrow (名詞, 一般, …); empty for gaps.
+    pub pos: Vec<String>,
+    /// Conjugated form (連用形, 仮定形…), empty when it doesn't conjugate.
+    pub form: String,
+}
+
+impl Token {
+    fn gap(text: &str) -> Self {
+        Token { text: text.to_string(), reading: None, base: None, pos: Vec::new(), form: String::new() }
+    }
+}
+
+/// Furigana parts of one token: readings over its kanji, kana as written.
+pub fn token_parts(token: &Token) -> Vec<Part> {
+    if !token.text.chars().any(needs_reading) {
+        return vec![plain(&token.text)];
+    }
+    match &token.reading {
+        Some(reading) => align(&token.text, reading)
+            .unwrap_or_else(|| vec![Part { text: token.text.clone(), reading: Some(reading.clone()) }]),
+        None => vec![plain(&token.text)],
     }
 }
 
@@ -169,12 +212,12 @@ pub fn fill_unknown(parts: Vec<Part>, reading_of: impl Fn(&str) -> Option<String
     out
 }
 
-fn plain(text: &str) -> Part {
+pub(crate) fn plain(text: &str) -> Part {
     Part { text: text.to_string(), reading: None }
 }
 
 /// Append, merging neighbouring plain text.
-fn push(parts: &mut Vec<Part>, part: Part) {
+pub(crate) fn push(parts: &mut Vec<Part>, part: Part) {
     if part.reading.is_none() {
         if let Some(last) = parts.last_mut().filter(|p| p.reading.is_none()) {
             last.text.push_str(&part.text);
@@ -185,18 +228,32 @@ fn push(parts: &mut Vec<Part>, part: Part) {
 }
 
 fn unpack(data_dir: &Path, dir: &PathBuf) -> Result<()> {
-    let staging = data_dir.join(format!("{DICTIONARY_DIR}.partial"));
-    let _ = std::fs::remove_dir_all(&staging);
+    // A staging folder of its own, so two unpacks at once can't collide;
+    // whichever finishes first wins and the other one's copy is dropped.
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let staging = data_dir.join(format!("{DICTIONARY_DIR}.partial-{}-{nanos}", std::process::id()));
     std::fs::create_dir_all(&staging)?;
-    let decoder = zstd::stream::read::Decoder::new(DICTIONARY)?;
-    tar::Archive::new(decoder).unpack(&staging).context("unpacking the furigana dictionary")?;
-    let _ = std::fs::remove_dir_all(dir);
-    std::fs::rename(staging.join("lindera-ipadic"), dir)?;
+    let result = (|| {
+        let decoder = zstd::stream::read::Decoder::new(DICTIONARY)?;
+        tar::Archive::new(decoder).unpack(&staging).context("unpacking the furigana dictionary")?;
+        if !dir.join("metadata.json").exists() {
+            let _ = std::fs::remove_dir_all(dir);
+            if let Err(err) = std::fs::rename(staging.join("lindera-ipadic"), dir) {
+                if !dir.join("metadata.json").exists() {
+                    return Err(err.into());
+                }
+            }
+        }
+        anyhow::Ok(())
+    })();
     let _ = std::fs::remove_dir_all(&staging);
-    Ok(())
+    result
 }
 
-fn is_kanji(c: char) -> bool {
+pub(crate) fn is_kanji(c: char) -> bool {
     matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F)
         || matches!(c, '々' | 'ヶ' | '〆')
 }
@@ -210,7 +267,7 @@ fn reading_run(c: char) -> bool {
     is_kanji(c) || c.is_ascii_digit() || ('０'..='９').contains(&c)
 }
 
-fn to_hiragana(text: &str) -> String {
+pub(crate) fn to_hiragana(text: &str) -> String {
     text.chars()
         .map(|c| match c as u32 {
             0x30A1..=0x30F6 => char::from_u32(c as u32 - 0x60).unwrap_or(c),
@@ -221,7 +278,7 @@ fn to_hiragana(text: &str) -> String {
 
 /// Spread `reading` (hiragana) over the kanji of `surface`, using the kana
 /// it's written with as anchors. None when they don't line up.
-fn align(surface: &str, reading: &str) -> Option<Vec<Part>> {
+pub(crate) fn align(surface: &str, reading: &str) -> Option<Vec<Part>> {
     let mut runs: Vec<(String, bool)> = Vec::new();
     for c in surface.chars() {
         let kanji = reading_run(c);

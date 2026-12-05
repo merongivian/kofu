@@ -85,6 +85,9 @@ export type TargetWord = {
   reading: string;
   /** The popup entry; the backend stores all of it on the card. */
   entry?: TermGroup;
+  /** Where the popup matched the word in the line's text, in characters. */
+  start?: number;
+  length?: number;
 };
 
 export type CardDefinition = { dictionary: string; tags: string[]; text: string; glossary: unknown };

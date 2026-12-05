@@ -108,6 +108,7 @@ function furiganaPreference(): boolean {
     return true;
   }
 }
+
 const SUBTITLE_SOURCES: Record<string, string> = { jimaku: "Jimaku", kitsunekko: "Kitsunekko", "jp-subtitles": "JP-Subtitles" };
 const SUBTITLE_FILE = /\.(ass|ssa|srt|vtt)$/i;
 
@@ -716,6 +717,12 @@ export default function Player({
             end: cue.end * scale + offset,
             time: Math.min(Math.max(video.currentTime, cue.start * scale + offset), cue.end * scale + offset),
             target: target ?? null,
+            // The second subtitles shown with this line: its translation.
+            translation:
+              secondaryPairs?.byJapanese
+                .get(cue)
+                ?.map((line) => line.text.replace(/\n/g, " "))
+                .join(" ") || null,
           },
         });
         if (target) setMined((current) => new Set(current).add(target.word));
@@ -731,7 +738,7 @@ export default function Player({
         setMining(false);
       }
     },
-    [offset, scale, session.id, showToast],
+    [offset, scale, secondaryPairs, session.id, showToast],
   );
 
   /** asbplayer-style: make the previous/next line start right now. */
@@ -949,8 +956,19 @@ export default function Player({
     async (group: TermGroup) => {
       if (!hover) return;
       setMiningWord(`${group.expression}|${group.reading}`);
+      // Where the word sits in the cue's text (lines joined by \n), so the
+      // study card quizzes exactly what was looked up.
+      const lines = hover.cue.text.split("\n");
+      const start =
+        lines.slice(0, hover.line).reduce((sum, line) => sum + [...line].length + 1, 0) + hover.start;
       // The backend keeps the whole entry: all dictionaries, frequency, pitch, kanji.
-      await mine(hover.cue, { word: group.expression, reading: group.reading, entry: group });
+      await mine(hover.cue, {
+        word: group.expression,
+        reading: group.reading,
+        entry: group,
+        start,
+        length: group.source_len,
+      });
       setMiningWord(null);
     },
     [hover, mine],

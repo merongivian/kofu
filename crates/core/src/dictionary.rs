@@ -971,13 +971,21 @@ pub async fn download(url: &str, dest: &Path, mut progress: impl FnMut(f32)) -> 
 pub struct CatalogEntry {
     pub id: String,
     pub family: &'static str,
-    /// Language or edition, e.g. "English", "Spanish", "Kana (recommended)".
+    /// Language or edition, e.g. "English", "Spanish", "Kana".
     pub variant: String,
     pub category: &'static str,
     pub description: &'static str,
     pub size_mb: f32,
     pub url: String,
-    pub recommended: bool,
+    /// Installed automatically and can't be removed or turned off: Jitendex
+    /// (word meanings), KANJIDIC (kanji readings, used by study cards) and
+    /// the JPDB frequency list (puts common words first).
+    pub required: bool,
+}
+
+/// Whether a dictionary installed from `url` is one of the required ones.
+pub fn is_required(url: &str) -> bool {
+    catalog().iter().any(|entry| entry.required && entry.url == url)
 }
 
 pub fn catalog() -> &'static [CatalogEntry] {
@@ -998,7 +1006,7 @@ struct Family {
 
 fn build_catalog() -> Vec<CatalogEntry> {
     let mut list = Vec::new();
-    let mut add = |f: &Family, id: &str, variant: &str, size_mb: f32, url: String, recommended: bool| {
+    let mut add = |f: &Family, id: &str, variant: &str, size_mb: f32, url: String, required: bool| {
         list.push(CatalogEntry {
             id: id.to_string(),
             family: f.family,
@@ -1007,13 +1015,13 @@ fn build_catalog() -> Vec<CatalogEntry> {
             description: f.description,
             size_mb,
             url,
-            recommended,
+            required,
         });
     };
 
     // ------------------------------------------------------- definitions --
     // Jitendex is JMdict reformatted (structured layout, example sentences),
-    // so it is listed as JMdict's recommended English edition, not separately.
+    // so it is listed as JMdict's English edition, not separately.
     let jmdict = Family {
         family: "JMdict",
         category: "Definitions",
@@ -1022,7 +1030,7 @@ fn build_catalog() -> Vec<CatalogEntry> {
     add(
         &jmdict,
         "jitendex",
-        "English — Jitendex (recommended)",
+        "English — Jitendex",
         38.9,
         "https://github.com/stephenmk/stephenmk.github.io/releases/latest/download/jitendex-yomitan.zip".into(),
         true,
@@ -1106,13 +1114,13 @@ fn build_catalog() -> Vec<CatalogEntry> {
         category: "Kanji",
         description: "Readings and meaning of each kanji.",
     };
-    for (id, variant, file, size, recommended) in [
+    for (id, variant, file, size, required) in [
         ("kanjidic-en", "English", "KANJIDIC_english.zip", 0.7, true),
         ("kanjidic-es", "Spanish", "KANJIDIC_spanish.zip", 0.3, false),
         ("kanjidic-fr", "French", "KANJIDIC_french.zip", 0.3, false),
         ("kanjidic-pt", "Portuguese", "KANJIDIC_portuguese.zip", 0.3, false),
     ] {
-        add(&kanjidic, id, variant, size, format!("{JMDICT}{file}"), recommended);
+        add(&kanjidic, id, variant, size, format!("{JMDICT}{file}"), required);
     }
     let wiktionary_kanji = Family {
         family: "Wiktionary Kanji",
@@ -1140,12 +1148,12 @@ fn build_catalog() -> Vec<CatalogEntry> {
         category: "Frequency",
         description: "Shows how common a word is and puts common words first.",
     };
-    for (id, variant, file, size, recommended) in [
-        ("jpdb-freq", "Kana (recommended)", "JPDB_v2.2_Frequency_Kana_2024-10-13.zip", 6.0, true),
+    for (id, variant, file, size, required) in [
+        ("jpdb-freq", "Kana", "JPDB_v2.2_Frequency_Kana_2024-10-13.zip", 6.0, true),
         ("jpdb-freq-kana-display", "Kana, display only", "JPDB_v2.2_Frequency_Kana_Display_Only_2024-10-13.zip", 5.6, false),
         ("jpdb-freq-plain", "Exact word only", "JPDB_v2.2_Frequency_2024-10-13.zip", 5.2, false),
     ] {
-        add(&jpdb, id, variant, size, format!("{KUUUBE}{file}"), recommended);
+        add(&jpdb, id, variant, size, format!("{KUUUBE}{file}"), required);
     }
     let bccwj = Family {
         family: "BCCWJ",

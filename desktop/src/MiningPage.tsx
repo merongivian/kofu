@@ -21,7 +21,107 @@ export type MinedCard = {
   definition?: string | null;
   dictionary?: string | null;
   details?: WordDetails | null;
+  word_start?: number | null;
+  word_length?: number | null;
+  translation?: string | null;
 };
+
+/** What kanji-learn will get for a card (see core study_card.rs). */
+type StudyCard = {
+  sentence: string;
+  sentenceHiragana: string;
+  translation: string | null;
+  /** "。" or [text, hira | 0, dictionary index, "w" | "p", note indexes] */
+  units: (string | [string, string | 0, number, "w" | "p", number[]])[];
+  dictionary: [string, string, string][];
+  notes: string[];
+  entries: {
+    kanji: string;
+    word: string;
+    reading: string;
+    kanjiReading: string | null;
+    compoundReading?: string;
+    before: string;
+    after: string;
+  }[];
+};
+
+/** Preview of the kanji-learn card: hiragana sentence, tappable words, kanji. */
+function StudyPreview({ id, onError }: { id: string; onError: (message: string | null) => void }) {
+  const [study, setStudy] = useState<StudyCard | null>(null);
+
+  useEffect(() => {
+    let alive = true;
+    invoke<StudyCard>("study_card", { id })
+      .then((card) => alive && setStudy(card))
+      .catch((err) => onError(String(err)));
+    return () => {
+      alive = false;
+    };
+  }, [id, onError]);
+
+  if (!study) return <div className="study-preview muted">Building…</div>;
+  return (
+    <div className="study-preview">
+      <p className="study-hiragana" lang="ja">
+        {study.sentenceHiragana}
+      </p>
+      <div className="study-units" lang="ja">
+        {study.units.map((unit, i) => {
+          if (typeof unit === "string") {
+            return (
+              <span key={i} className="study-punct">
+                {unit}
+              </span>
+            );
+          }
+          const [text, hira, entry, kind, notes] = unit;
+          const gloss = entry >= 0 ? study.dictionary[entry] : null;
+          const title = [
+            gloss ? `${gloss[0]}${gloss[1] && gloss[1] !== gloss[0] ? ` 【${gloss[1]}】` : ""}` : null,
+            gloss?.[2] || null,
+            ...notes.map((n) => `· ${study.notes[n]}`),
+          ]
+            .filter(Boolean)
+            .join("\n");
+          return (
+            <span key={i} className={`study-unit${kind === "p" ? " particle" : ""}`} title={title || undefined}>
+              <small>{hira === 0 ? "\u00a0" : hira}</small>
+              {text}
+            </span>
+          );
+        })}
+      </div>
+      {study.translation && <p className="study-translation">{study.translation}</p>}
+      {study.entries.length > 0 ? (
+        <table className="study-entries">
+          <thead>
+            <tr>
+              <th>Kanji</th>
+              <th>Word</th>
+              <th>Reading</th>
+              <th>Kanji reading</th>
+              <th>Compound</th>
+            </tr>
+          </thead>
+          <tbody>
+            {study.entries.map((entry) => (
+              <tr key={entry.kanji} lang="ja">
+                <td className="study-kanji">{entry.kanji}</td>
+                <td>{entry.word}</td>
+                <td>{entry.reading}</td>
+                <td>{entry.kanjiReading ?? <span className="muted" title="Filled in by kanji-learn from its readings">—</span>}</td>
+                <td>{entry.compoundReading ? `${entry.before}[${entry.kanji}]${entry.after} ${entry.compoundReading}` : "—"}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      ) : (
+        <p className="muted">No kanji to quiz (mine a word with kanji from the dictionary popup).</p>
+      )}
+    </div>
+  );
+}
 
 type Props = {
   onError: (message: string | null) => void;
@@ -66,11 +166,14 @@ function CardRow({
   card,
   onSave,
   onDelete,
+  onError,
 }: {
   card: MinedCard;
   onSave: (card: MinedCard, text: string, note: string) => Promise<void>;
   onDelete: (card: MinedCard) => void;
+  onError: (message: string | null) => void;
 }) {
+  const [showStudy, setShowStudy] = useState(false);
   const image = useMedia(card.image);
   const [text, setText] = useState(card.text);
   const [note, setNote] = useState(card.note);
@@ -173,6 +276,9 @@ function CardRow({
             {card.end != null ? `–${formatTime(card.end)}` : ""}
           </span>
           <div className="mined-actions">
+            <button className={`ghost${showStudy ? " on" : ""}`} onClick={() => setShowStudy((v) => !v)}>
+              Study card
+            </button>
             {card.audio && (
               <button className="ghost" onClick={playAudio}>
                 ▶ Audio
@@ -188,6 +294,7 @@ function CardRow({
             </button>
           </div>
         </div>
+        {showStudy && <StudyPreview id={card.id} onError={onError} />}
       </div>
     </article>
   );
@@ -281,7 +388,7 @@ export default function MiningPage({ onError, onNotice }: Props) {
           </div>
         )}
         {cards.map((card) => (
-          <CardRow key={card.id} card={card} onSave={save} onDelete={remove} />
+          <CardRow key={card.id} card={card} onSave={save} onDelete={remove} onError={onError} />
         ))}
       </section>
     </>

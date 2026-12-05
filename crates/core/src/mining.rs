@@ -67,6 +67,15 @@ pub struct MinedCard {
     /// Everything every enabled dictionary knew about the word when mined.
     #[serde(default)]
     pub details: Option<WordDetails>,
+    /// Where the mined word sits in `text`, in characters, as the dictionary
+    /// popup matched it (study cards quiz exactly that span).
+    #[serde(default)]
+    pub word_start: Option<usize>,
+    #[serde(default)]
+    pub word_length: Option<usize>,
+    /// The second-subtitle line on screen when mined: the sentence's translation.
+    #[serde(default)]
+    pub translation: Option<String>,
 }
 
 /// The full lookup for a mined word, so the flashcard app can show any of it.
@@ -129,6 +138,11 @@ pub struct TargetWord {
     /// Filled by the backend from `entry` plus kanji lookups.
     #[serde(skip)]
     pub details: Option<WordDetails>,
+    /// Where the popup matched the word in the line, in characters.
+    #[serde(default)]
+    pub start: Option<usize>,
+    #[serde(default)]
+    pub length: Option<usize>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -195,6 +209,9 @@ pub struct LineSelection {
     pub time: f64,
     #[serde(default)]
     pub target: Option<TargetWord>,
+    /// The second subtitles shown with the line (its translation).
+    #[serde(default)]
+    pub translation: Option<String>,
 }
 
 /// Mine a line from the in-app player: screenshot and audio are cut straight
@@ -257,6 +274,9 @@ pub async fn mine_line(
             reading: line.target.as_ref().map(|t| t.reading.clone()).filter(|r| !r.is_empty()),
             definition: line.target.as_ref().map(|t| t.definition.clone()).filter(|d| !d.is_empty()),
             dictionary: line.target.as_ref().map(|t| t.dictionary.clone()).filter(|d| !d.is_empty()),
+            word_start: line.target.as_ref().and_then(|t| t.start),
+            word_length: line.target.as_ref().and_then(|t| t.length),
+            translation: line.translation.filter(|t| !t.trim().is_empty()),
             details: line.target.and_then(|t| t.details),
         },
         warnings,

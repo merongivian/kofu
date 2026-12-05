@@ -1019,18 +1019,7 @@ async fn subtitle_furigana(
     state: tauri::State<'_, AppState>,
     lines: Vec<String>,
 ) -> Result<Vec<Vec<jp_tv_core::furigana::Part>>, String> {
-    let data_dir = state.data_dir.clone();
-    let furigana = state
-        .furigana
-        .get_or_try_init(|| async move {
-            tokio::task::spawn_blocking(move || jp_tv_core::furigana::Furigana::open(&data_dir))
-                .await
-                .map_err(|err| err.to_string())?
-                .map(Arc::new)
-                .map_err(|err| format!("{err:#}"))
-        })
-        .await?
-        .clone();
+    let furigana = furigana_analyzer(&state).await?;
     // Words it doesn't know get their reading from the installed dictionaries.
     let dictionaries = state.dictionaries.clone();
     tokio::task::spawn_blocking(move || {
@@ -1364,6 +1353,87 @@ async fn player_torrent_active(state: tauri::State<'_, AppState>, active: bool) 
 // ---------------------------------------------------------------- mining ---
 
 /// Newest first.
+/// The word splitter behind furigana and study cards, loaded on first use.
+async fn furigana_analyzer(state: &AppState) -> Result<Arc<jp_tv_core::furigana::Furigana>, String> {
+    let data_dir = state.data_dir.clone();
+    state
+        .furigana
+        .get_or_try_init(|| async move {
+            tokio::task::spawn_blocking(move || jp_tv_core::furigana::Furigana::open(&data_dir))
+                .await
+                .map_err(|err| err.to_string())?
+                .map(Arc::new)
+                .map_err(|err| format!("{err:#}"))
+        })
+        .await
+        .cloned()
+}
+
+/// Study cards look words and kanji up in the installed dictionaries.
+struct DictionaryLookups(Arc<DictionaryStore>);
+
+impl jp_tv_core::study_card::Lookups for DictionaryLookups {
+    fn gloss(&self, text: &str, base: Option<&str>) -> Option<jp_tv_core::study_card::Gloss> {
+        let result = self.0.lookup(text).ok()?;
+        let length = text.chars().count();
+        // The entry covering the whole word as written, else its dictionary form.
+        let group = result
+            .groups
+            .iter()
+            .find(|g| g.source_len == length)
+            .or_else(|| base.and_then(|b| result.groups.iter().find(|g| g.expression == b)))?;
+        Some(jp_tv_core::study_card::Gloss {
+            lemma: group.expression.clone(),
+            reading: group.reading.clone(),
+            meaning: group
+                .definitions
+                .first()
+                .map(|d| jp_tv_core::dictionary::glossary_plain(&d.glossary))
+                .unwrap_or_default(),
+        })
+    }
+
+    fn kanji_readings(&self, kanji: char) -> Option<Vec<String>> {
+        let entry = self.0.kanji(&kanji.to_string()).ok()?.into_iter().next()?;
+        let readings: Vec<String> =
+            entry.onyomi.split_whitespace().chain(entry.kunyomi.split_whitespace()).map(str::to_string).collect();
+        (!readings.is_empty()).then_some(readings)
+    }
+
+    fn reading_of(&self, word: &str) -> Option<String> {
+        self.0.reading_of(word).ok().flatten()
+    }
+}
+
+/// The kanji-learn study card for a mined card (preview; sending comes later).
+#[tauri::command]
+async fn study_card(state: tauri::State<'_, AppState>, id: String) -> Result<jp_tv_core::study_card::StudyCard, String> {
+    let card = state
+        .mining
+        .lock()
+        .await
+        .cards
+        .iter()
+        .find(|c| c.id == id)
+        .cloned()
+        .ok_or("card not found")?;
+    let analyzer = furigana_analyzer(&state).await?;
+    let lookups = DictionaryLookups(state.dictionaries.clone());
+    tauri::async_runtime::spawn_blocking(move || {
+        let mined = jp_tv_core::study_card::Mined {
+            text: &card.text,
+            word: card.word.as_deref(),
+            reading: card.reading.as_deref(),
+            definition: card.definition.as_deref(),
+            span: card.word_start.zip(card.word_length),
+            translation: card.translation.as_deref(),
+        };
+        jp_tv_core::study_card::build(&mined, &analyzer, &lookups)
+    })
+    .await
+    .map_err(blocking_err)
+}
+
 #[tauri::command]
 async fn list_mined_cards(state: tauri::State<'_, AppState>) -> Result<Vec<MinedCard>, String> {
     let store = state.mining.lock().await;
@@ -1506,32 +1576,52 @@ async fn import_with_progress(
     .map_err(|err| format!("{err:#}"))
 }
 
+/// Catalog URLs being downloaded right now, so the startup install and a
+/// click in Settings never fetch the same dictionary twice.
+static INSTALLING: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
 /// Download a dictionary from the built-in catalog and import it.
 #[tauri::command]
-async fn dictionary_install(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-    url: String,
-) -> Result<DictionaryInfo, String> {
+async fn dictionary_install(app: AppHandle, url: String) -> Result<DictionaryInfo, String> {
+    install_catalog_dictionary(&app, &url).await
+}
+
+async fn install_catalog_dictionary(app: &AppHandle, url: &str) -> Result<DictionaryInfo, String> {
     // Only catalog URLs: the list is curated and verified.
     if !dictionary::catalog().iter().any(|entry| entry.url == url) {
         return Err("unknown dictionary".to_string());
     }
+    {
+        let mut installing = INSTALLING.lock().unwrap_or_else(|e| e.into_inner());
+        if installing.iter().any(|u| u == url) {
+            return Err("already downloading".to_string());
+        }
+        installing.push(url.to_string());
+    }
+    let result = download_and_import(app, url).await;
+    INSTALLING.lock().unwrap_or_else(|e| e.into_inner()).retain(|u| u != url);
+    let _ = app.emit("dictionaries-changed", ());
+    result
+}
+
+async fn download_and_import(app: &AppHandle, url: &str) -> Result<DictionaryInfo, String> {
+    let state = app.state::<AppState>();
     let dir = state.data_dir.join("downloads-tmp");
     std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
     let zip = dir.join(format!(
-        "dict-{}.zip",
+        "dict-{}-{}.zip",
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
-            .as_millis()
+            .as_millis(),
+        url.len()
     ));
 
     let mut last = -1.0f32;
-    let download = dictionary::download(&url, &zip, |progress| {
+    let download = dictionary::download(url, &zip, |progress| {
         if progress < 0.0 || progress - last >= 0.02 || progress >= 1.0 {
             last = progress;
-            emit_progress(&app, &url, "downloading", progress);
+            emit_progress(app, url, "downloading", progress);
         }
     })
     .await;
@@ -1544,12 +1634,34 @@ async fn dictionary_install(
         app.clone(),
         state.dictionaries.clone(),
         zip.clone(),
-        url.clone(),
-        Some(url.clone()),
+        url.to_string(),
+        Some(url.to_string()),
     )
     .await;
     let _ = std::fs::remove_file(&zip);
     result
+}
+
+/// Install the required dictionaries that are missing (all of them on first
+/// launch). Runs at every start, so one that failed offline comes next time.
+async fn install_required_dictionaries(app: AppHandle) {
+    let state = app.state::<AppState>();
+    let installed = state.dictionaries.list().unwrap_or_default();
+    for entry in dictionary::catalog().iter().filter(|entry| entry.required) {
+        if installed.iter().any(|d| d.source_url.as_deref() == Some(entry.url.as_str())) {
+            continue;
+        }
+        if let Err(err) = install_catalog_dictionary(&app, &entry.url).await {
+            eprintln!("installing {}: {err}", entry.family);
+            let _ = app.emit("dictionary-failed", format!("{}: {err}", entry.family));
+        }
+    }
+}
+
+/// Catalog URLs downloading right now (for Settings opened mid-install).
+#[tauri::command]
+fn dictionary_installing() -> Vec<String> {
+    INSTALLING.lock().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
 /// Import a Yomitan dictionary `.zip` the user picked.
@@ -1568,7 +1680,16 @@ async fn dictionary_set_enabled(
     id: i64,
     enabled: bool,
 ) -> Result<(), String> {
+    if !enabled && is_required_dictionary(&state, id) {
+        return Err("This dictionary is required and can't be turned off".to_string());
+    }
     state.dictionaries.set_enabled(id, enabled).map_err(|err| format!("{err:#}"))
+}
+
+fn is_required_dictionary(state: &AppState, id: i64) -> bool {
+    state.dictionaries.list().unwrap_or_default().iter().any(|d| {
+        d.id == id && d.source_url.as_deref().is_some_and(dictionary::is_required)
+    })
 }
 
 #[tauri::command]
@@ -1578,6 +1699,9 @@ async fn dictionary_move(state: tauri::State<'_, AppState>, id: i64, direction: 
 
 #[tauri::command]
 async fn dictionary_delete(state: tauri::State<'_, AppState>, id: i64) -> Result<(), String> {
+    if is_required_dictionary(&state, id) {
+        return Err("This dictionary is required and can't be removed".to_string());
+    }
     let store = state.dictionaries.clone();
     tauri::async_runtime::spawn_blocking(move || store.delete(id))
         .await
@@ -1669,6 +1793,7 @@ pub fn run() {
                 secondary: Mutex::new(std::collections::HashMap::new()),
             });
             tauri::async_runtime::spawn(install_default_catalogs(app.handle().clone()));
+            tauri::async_runtime::spawn(install_required_dictionaries(app.handle().clone()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -1689,6 +1814,7 @@ pub fn run() {
             player_load_subtitles,
             player_mine,
             close_player,
+            study_card,
             secondary_languages,
             secondary_subtitles,
             secondary_available,
@@ -1706,6 +1832,7 @@ pub fn run() {
             dictionary_list,
             dictionary_catalog,
             dictionary_install,
+            dictionary_installing,
             dictionary_import_file,
             dictionary_set_enabled,
             dictionary_move,
