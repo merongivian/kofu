@@ -6,7 +6,7 @@ use std::sync::Arc;
 use anyhow::{anyhow, Context, Result};
 use librqbit::http_api::{HttpApi, HttpApiOptions};
 use librqbit::{
-    AddTorrent, AddTorrentOptions, Api, ManagedTorrent, Session, SessionOptions, TorrentStatsState,
+    AddTorrent, AddTorrentOptions, Api, ListenerOptions, ManagedTorrent, Session, SessionOptions, TorrentStatsState,
 };
 use librqbit_dualstack_sockets::{BindOpts, TcpListener};
 use serde::Serialize;
@@ -67,6 +67,22 @@ pub struct Engine {
     focused: RwLock<HashMap<usize, usize>>,
 }
 
+/// Added to every torrent (long-running public trackers).
+const PUBLIC_TRACKERS: &[&str] = &[
+    "udp://tracker.opentrackr.org:1337/announce",
+    "udp://open.stealth.si:80/announce",
+    "udp://tracker.torrent.eu.org:451/announce",
+    "udp://exodus.desync.com:6969/announce",
+    "udp://open.demonii.com:1337/announce",
+    "udp://tracker.dler.org:6969/announce",
+    "udp://explodie.org:6969/announce",
+    "https://tracker.opentrackr.org:443/announce",
+];
+
+/// How long to look for a torrent's peers before giving up: rare torrents
+/// (a few seeders, found through DHT) can take a minute or two.
+const METADATA_WAIT: std::time::Duration = std::time::Duration::from_secs(150);
+
 /// Download folder of torrents being watched (only the engine writes here).
 const STREAMING: &str = "streaming";
 
@@ -79,7 +95,21 @@ impl Engine {
         let streaming_dir = download_dir.join(STREAMING);
         let _ = tokio::fs::remove_dir_all(&streaming_dir).await;
 
-        let session = Session::new_with_opts(download_dir, SessionOptions::default()).await?;
+        let session = Session::new_with_opts(
+            download_dir,
+            SessionOptions {
+                // Accept incoming connections and ask the router to forward
+                // the port (UPnP): in a small swarm the few seeders are often
+                // behind a router too, and two such peers can only meet if
+                // one of them can be reached.
+                listen: Some(ListenerOptions { enable_upnp_port_forwarding: true, ..Default::default() }),
+                // Well-known public trackers on every torrent, on top of the
+                // ones in its magnet: more ways to find the few peers there are.
+                trackers: PUBLIC_TRACKERS.iter().filter_map(|t| reqwest::Url::parse(t).ok()).collect(),
+                ..Default::default()
+            },
+        )
+        .await?;
 
         let (port, listener) = bind_stream_listener()?;
 
@@ -120,7 +150,7 @@ impl Engine {
         // A magnet with no reachable peers would otherwise hang the UI while it
         // waits for metadata that is never coming.
         let response = tokio::time::timeout(
-            std::time::Duration::from_secs(45),
+            METADATA_WAIT,
             self.session.add_torrent(
                 AddTorrent::from_url(uri.to_owned()),
                 Some(AddTorrentOptions {
@@ -136,7 +166,10 @@ impl Engine {
         )
         .await
         .map_err(|_| {
-            anyhow!("timed out after 45s waiting for torrent metadata — the swarm may be dead")
+            anyhow!(
+                "No one sharing this torrent could be reached in {} minutes — it may have no seeders left. Try another stream.",
+                METADATA_WAIT.as_secs_f64() / 60.0
+            )
         })?
         .with_context(|| format!("adding torrent {uri}"))?;
 

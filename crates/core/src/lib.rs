@@ -13,6 +13,7 @@ pub mod identity;
 pub mod japan_catalog;
 pub mod media;
 pub mod mining;
+pub mod title_search;
 pub mod release;
 pub mod subsync;
 pub mod subtitle_mirror;

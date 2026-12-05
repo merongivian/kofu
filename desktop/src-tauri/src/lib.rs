@@ -12,7 +12,7 @@ use jp_tv_core::anime_catalog::{self, AnimeCatalog};
 use jp_tv_core::japan_catalog::{self, JapanCatalog};
 use jp_tv_core::subtitle_sources::{self, SubtitleCandidate};
 use jp_tv_core::{
-    mining, subtitles, Cue, DictionaryInfo, DictionaryStore, Engine, LookupResult, FileView, HlsServer, LineSelection, MineOutcome,
+    mining, title_search, subtitles, Cue, DictionaryInfo, DictionaryStore, Engine, LookupResult, FileView, HlsServer, LineSelection, MineOutcome,
     MinedCard, MiningStore, SessionView, TorrentView,
 };
 use serde::Serialize;
@@ -527,6 +527,23 @@ async fn addon_meta(
     Ok(best)
 }
 
+/// What a stream request's id asks for: a film, or a season and episode
+/// (`tt…:1:3`, `tmdb:5:1:3`, `kitsu:12:3`). None for a bare series id.
+fn wanted_from_id(ty: &str, id: &str) -> Option<title_search::Wanted> {
+    let parts: Vec<&str> = id.split(':').collect();
+    let number = |i: usize| parts.get(i).and_then(|p| p.parse::<u32>().ok());
+    let (season, episode) = match parts.first().copied() {
+        Some("kitsu") => (Some(1), number(2)),
+        Some("tmdb" | "tvmaze") => (number(2), number(3)),
+        _ => (number(1), number(2)),
+    };
+    match (season, episode) {
+        (Some(season), Some(episode)) => Some(title_search::Wanted::Episode { season, episode }),
+        _ if ty == "movie" => Some(title_search::Wanted::Movie),
+        _ => None,
+    }
+}
+
 #[derive(Serialize)]
 struct StreamResults {
     streams: Vec<StreamResult>,
@@ -549,6 +566,22 @@ async fn addon_streams(
         tasks.spawn(async move {
             let result = addons::fetch_streams(&addon, &ty, &id).await;
             (addon.manifest.name, result)
+        });
+    }
+    // Torrents found by the show's titles (Japanese, romaji, English), which
+    // add-ons miss when a name never got matched to the show's id.
+    if let Some(wanted) = wanted_from_id(&ty, &id) {
+        let japan = state.japan.clone();
+        let anime = state.anime.clone();
+        let (ty, id) = (ty.clone(), id.clone());
+        tasks.spawn(async move {
+            let titles = if id.starts_with("kitsu:") {
+                anime.titles(&id).await.unwrap_or_default()
+            } else {
+                japan.titles(&ty, &id).await
+            };
+            let found = if titles.is_empty() { Vec::new() } else { title_search::streams(&titles, wanted).await };
+            ("Title search".to_string(), Ok(found))
         });
     }
 
@@ -584,6 +617,7 @@ async fn resolve_source(
     state: &AppState,
     magnet: Option<String>,
     file_idx: Option<usize>,
+    episode: Option<(u32, u32)>,
     url: Option<String>,
     progress: &(dyn Fn(&str) + Send + Sync),
 ) -> Result<(String, PlayResult), String> {
@@ -605,8 +639,7 @@ async fn resolve_source(
         .await
         .map_err(|err| format!("{err:#}"))?;
 
-    let file = pick_file(&torrent, file_idx)
-        .ok_or_else(|| format!("{} has no playable video file", torrent.name))?;
+    let file = pick_file(&torrent, file_idx, episode)?;
 
     let stream_url = engine
         .stream_url(torrent.id, file.id)
@@ -660,7 +693,14 @@ async fn open_player(
             Some((torrent_id, file_id)),
         ),
         _ => {
-            let (source, played) = resolve_source(&state, magnet, file_idx, url, &progress).await?;
+            // The episode clicked, to pick it out of a season pack.
+            let episode = hint.as_ref().and_then(|h| h.video_id.as_deref()).and_then(|video| {
+                match wanted_from_id(&hint_type(&hint), video)? {
+                    title_search::Wanted::Episode { season, episode } => Some((season, episode)),
+                    title_search::Wanted::Movie => None,
+                }
+            });
+            let (source, played) = resolve_source(&state, magnet, file_idx, episode, url, &progress).await?;
             (source, played.torrent_id.zip(played.file_id))
         }
     };
@@ -1767,19 +1807,36 @@ async fn dictionary_lookup(state: tauri::State<'_, AppState>, text: String) -> R
 
 /// The add-on's `fileIdx` indexes the torrent's file list, which matches ours,
 /// but it is worth validating before handing a data file to the player.
-fn pick_file(torrent: &TorrentView, file_idx: Option<usize>) -> Option<FileView> {
+/// The file to play: the one the stream names; else, in a pack, the one
+/// whose name is the episode clicked; else the largest video.
+fn pick_file(torrent: &TorrentView, file_idx: Option<usize>, episode: Option<(u32, u32)>) -> Result<FileView, String> {
     if let Some(idx) = file_idx {
         if let Some(file) = torrent.files.iter().find(|f| f.id == idx && f.is_video) {
-            return Some(file.clone());
+            return Ok(file.clone());
         }
     }
-    torrent
-        .files
-        .iter()
-        .filter(|f| f.is_video)
+    let videos: Vec<&FileView> = torrent.files.iter().filter(|f| f.is_video).collect();
+    if let (Some((season, number)), true) = (episode, videos.len() > 1) {
+        let name = |f: &FileView| f.name.rsplit('/').next().unwrap_or(&f.name).to_string();
+        let matching: Vec<&&FileView> =
+            videos.iter().filter(|f| title_search::file_is_episode(&name(f), season, number)).collect();
+        return match matching.iter().max_by_key(|f| f.len) {
+            Some(file) => Ok((**file).clone()),
+            // Playing another episode would be worse than saying so.
+            None => Err(format!("Couldn't find episode {number} in {}. Try another stream.", torrent.name)),
+        };
+    }
+    videos
+        .into_iter()
         .max_by_key(|f| f.len)
         .cloned()
         .or_else(|| torrent.files.iter().max_by_key(|f| f.len).cloned())
+        .ok_or_else(|| format!("{} has no playable video file", torrent.name))
+}
+
+/// The catalog type a playback hint carries ("series" unless it's a film).
+fn hint_type(hint: &Option<IdentityHint>) -> String {
+    hint.as_ref().map(|h| h.meta_type.clone()).unwrap_or_else(|| "series".into())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]

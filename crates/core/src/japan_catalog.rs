@@ -746,6 +746,25 @@ impl JapanCatalog {
 }
 
 impl JapanCatalog {
+    /// The names a title goes by (Japanese, romaji, English), for searching
+    /// torrents by name. From TMDB; empty without a key or a match.
+    pub async fn titles(&self, ty: &str, id: &str) -> Vec<String> {
+        let Some(tmdb) = self.tmdb() else { return Vec::new() };
+        let found = if let Some(rest) = id.strip_prefix("tmdb:") {
+            rest.split(':').next().and_then(|n| n.parse().ok()).map(|n| {
+                (if ty == "movie" { tmdb::Kind::Movie } else { tmdb::Kind::Tv }, n)
+            })
+        } else if id.starts_with("tt") {
+            tmdb.find_imdb(id.split(':').next().unwrap_or(id)).await.ok().flatten()
+        } else {
+            None
+        };
+        match found {
+            Some((kind, tmdb_id)) => tmdb.titles(kind, tmdb_id).await.unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
     /// An IMDb title's episodes from TMDB.
     async fn tmdb_imdb_meta(&self, ty: &str, imdb: &str) -> Option<MetaDetail> {
         let tmdb = self.tmdb()?;

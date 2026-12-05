@@ -470,6 +470,33 @@ impl AnimeCatalog {
         .clone()
     }
 
+    /// The names an anime goes by (native, romaji, English, short
+    /// synonyms), for searching torrents by name.
+    pub async fn titles(&self, id: &str) -> Result<Vec<String>> {
+        let kitsu: u32 = id
+            .strip_prefix("kitsu:")
+            .and_then(|rest| rest.split(':').next())
+            .and_then(|n| n.parse().ok())
+            .context("not a Kitsu id")?;
+        self.ensure_mapping().await?;
+        let anilist_id = *self.ids.read().await.to_anilist.get(&kitsu).context("no AniList entry for this title")?;
+        let query = r#"
+            query ($id: Int) {
+              Media(id: $id, type: ANIME) { title { native romaji english } synonyms }
+            }"#;
+        let body = anilist(query, json!({ "id": anilist_id })).await?;
+        let media = &body["data"]["Media"];
+        let mut titles: Vec<String> = Vec::new();
+        let names = ["native", "romaji", "english"].iter().filter_map(|k| media["title"][k].as_str().map(str::to_string));
+        let synonyms = media["synonyms"].as_array().into_iter().flatten().filter_map(|s| s.as_str().map(str::to_string));
+        for title in names.chain(synonyms) {
+            if title.chars().count() <= 40 && !titles.iter().any(|t: &String| t.eq_ignore_ascii_case(&title)) {
+                titles.push(title);
+            }
+        }
+        Ok(titles)
+    }
+
     async fn fetch_meta(&self, id: &str) -> Result<(MetaDetail, Option<Pending>)> {
         let kitsu: u32 = id
             .strip_prefix("kitsu:")

@@ -245,6 +245,43 @@ impl Tmdb {
         })
     }
 
+    /// The names torrents may use: the original (Japanese) title, its
+    /// romaji, then the English one. Duplicates and long-winded alternates
+    /// (special-episode names) left out.
+    pub async fn titles(&self, kind: Kind, tmdb: u64) -> Result<Vec<String>> {
+        let body = self
+            .get(&format!("/{}/{tmdb}", kind.path()), &[("language", "en-US"), ("append_to_response", "alternative_titles")])
+            .await?;
+        let (name, original, list) = match kind {
+            Kind::Tv => ("name", "original_name", "results"),
+            Kind::Movie => ("title", "original_title", "titles"),
+        };
+        let alternates: Vec<(String, String, String)> = body["alternative_titles"][list]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|t| {
+                Some((
+                    t["iso_3166_1"].as_str()?.to_string(),
+                    text(&t["title"])?,
+                    t["type"].as_str().unwrap_or_default().to_lowercase(),
+                ))
+            })
+            .collect();
+        let romaji = alternates
+            .iter()
+            .filter(|(country, title, kind)| country == "JP" && (kind == "romaji" || title.is_ascii()))
+            .map(|(_, title, _)| title.clone());
+        let mut titles: Vec<String> = Vec::new();
+        for title in title(&body, original).into_iter().chain(romaji).chain(title(&body, name)) {
+            let short = title.chars().count() <= 40;
+            if short && !titles.iter().any(|t| t.eq_ignore_ascii_case(&title)) {
+                titles.push(title);
+            }
+        }
+        Ok(titles)
+    }
+
     pub async fn movie(&self, tmdb: u64, id: &str) -> Result<MetaDetail> {
         let movie = self.get(&format!("/movie/{tmdb}"), &[("language", "en-US")]).await?;
         Ok(MetaDetail {
