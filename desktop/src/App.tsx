@@ -9,6 +9,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import MiningPage from "./MiningPage";
+import AnimeFilters, { ANIME_CATALOG, DEFAULT_ANIME_CHOICE, animeQuery, type AnimeChoice } from "./AnimeFilters";
 import SettingsPage from "./SettingsPage";
 import Player, { type OpenedPlayer } from "./Player";
 import PlayerLoading, { type Opening } from "./PlayerLoading";
@@ -38,6 +39,9 @@ type TorrentView = {
   upload_speed: string;
   files: FileView[];
 };
+
+/** Menu names for catalog extras that aren't self-explanatory. */
+const FILTER_LABELS: Record<string, string> = { day: "Airs on" };
 
 type EngineInfo = {
   port: number;
@@ -176,6 +180,10 @@ export default function App() {
   const [metaBusy, setMetaBusy] = useState(false);
   const [genre, setGenre] = useState<string | null>(null);
   const [sort, setSort] = useState<string | null>(null);
+  /** Values picked in the catalog's other menus (season, air day…). */
+  const [filters, setFilters] = useState<Record<string, string>>({});
+  /** The built-in anime catalog's filter bar. */
+  const [animeChoice, setAnimeChoice] = useState<AnimeChoice>(DEFAULT_ANIME_CHOICE);
   const [hasMore, setHasMore] = useState(false);
   const loadingMore = useRef(false);
   const sentinelRef = useRef<HTMLDivElement>(null);
@@ -328,7 +336,13 @@ export default function App() {
   );
 
   const loadCatalog = useCallback(
-    async (entry: CatalogEntry | null, search: string, filter: string | null, order: string | null = null) => {
+    async (
+      entry: CatalogEntry | null,
+      search: string,
+      filter: string | null,
+      order: string | null = null,
+      menus: Record<string, string> = {},
+    ) => {
       if (!entry) {
         setMetas([]);
         return;
@@ -345,6 +359,7 @@ export default function App() {
           genre: filter,
           sort: order,
           skip: 0,
+          filters: menus,
         });
         setMetas(result);
         setHasMore(entry.pageable && result.length > 0);
@@ -361,9 +376,16 @@ export default function App() {
   // New catalog: reset search; catalogs that need a filter (e.g. by year) start on the first one.
   useEffect(() => {
     const initial = activeCatalogEntry?.genre_required ? activeCatalogEntry.genres[0] ?? null : null;
+    // Required menus start on their first value; the rest on "All".
+    const menus: Record<string, string> = {};
+    for (const menu of activeCatalogEntry?.filters ?? []) {
+      if (menu.required && menu.options.length) menus[menu.name] = menu.options[0];
+    }
     setGenre(initial);
     setSort(null);
-    loadCatalog(activeCatalogEntry, "", initial, null);
+    setFilters(menus);
+    setAnimeChoice(DEFAULT_ANIME_CHOICE);
+    loadCatalog(activeCatalogEntry, "", initial, null, menus);
   }, [activeCatalogEntry, loadCatalog]);
 
   /** Next page as the grid scrolls (Stremio `skip` paging). */
@@ -380,6 +402,7 @@ export default function App() {
         genre,
         sort,
         skip: metas.length,
+        filters,
       });
       const known = new Set(metas.map((m) => `${m.type}-${m.id}`));
       const fresh = page.filter((m) => !known.has(`${m.type}-${m.id}`));
@@ -390,7 +413,7 @@ export default function App() {
     } finally {
       loadingMore.current = false;
     }
-  }, [activeCatalogEntry, genre, hasMore, metaBusy, metas, sort]);
+  }, [activeCatalogEntry, filters, genre, hasMore, metaBusy, metas, sort]);
 
   useEffect(() => {
     const sentinel = sentinelRef.current;
@@ -818,7 +841,15 @@ export default function App() {
           />
         </header>
 
-        {error && <div className="banner error">{error}</div>}
+        {/* Floats above sheets (the episode list) so it's never hidden. */}
+        {error && (
+          <div className="app-alert banner error" role="alert">
+            <span>{error}</span>
+            <button className="app-alert-close" onClick={() => setError(null)} aria-label="Dismiss">
+              ✕
+            </button>
+          </div>
+        )}
         {notice && <div className="banner notice">{notice}</div>}
         {dictionaryDownload !== null && section !== "settings" && (
           <div className="banner notice">
@@ -861,7 +892,22 @@ export default function App() {
                   ))}
                 </div>
 
-                {activeCatalogEntry && (
+                {activeCatalogEntry?.base_url === ANIME_CATALOG && (
+                  <AnimeFilters
+                    entry={activeCatalogEntry}
+                    choice={animeChoice}
+                    onChange={(choice) => {
+                      const query = animeQuery(choice, activeCatalogEntry);
+                      setAnimeChoice(choice);
+                      setGenre(choice.genre);
+                      setSort(query.sort);
+                      setFilters(query.filters);
+                      loadCatalog(activeCatalogEntry, "", choice.genre, query.sort, query.filters);
+                    }}
+                  />
+                )}
+
+                {activeCatalogEntry && activeCatalogEntry.base_url !== ANIME_CATALOG && (
                   <div className="discover-toolbar">
                     {activeCatalogEntry.sorts.length > 0 ? (
                       // The add-on sorts server-side: true ordering of the whole list.
@@ -873,7 +919,7 @@ export default function App() {
                           onChange={(event) => {
                             const next = event.target.value === activeCatalogEntry.sorts[0] ? null : event.target.value;
                             setSort(next);
-                            loadCatalog(activeCatalogEntry, "", genre, next);
+                            loadCatalog(activeCatalogEntry, "", genre, next, filters);
                           }}
                         >
                           {activeCatalogEntry.sorts.map((option) => (
@@ -912,7 +958,7 @@ export default function App() {
                           onChange={(event) => {
                             const next = event.target.value || null;
                             setGenre(next);
-                            loadCatalog(activeCatalogEntry, "", next, sort);
+                            loadCatalog(activeCatalogEntry, "", next, sort, filters);
                           }}
                         >
                           {!activeCatalogEntry.genre_required && <option value="">All</option>}
@@ -924,6 +970,30 @@ export default function App() {
                         </select>
                       </label>
                     )}
+
+                    {activeCatalogEntry.filters.map((menu) => (
+                      <label className="toolbar-field" key={menu.name}>
+                        <span>{FILTER_LABELS[menu.name] ?? menu.name.charAt(0).toUpperCase() + menu.name.slice(1)}</span>
+                        <select
+                          className="filter-select"
+                          value={filters[menu.name] ?? ""}
+                          onChange={(event) => {
+                            const next = { ...filters };
+                            if (event.target.value) next[menu.name] = event.target.value;
+                            else delete next[menu.name];
+                            setFilters(next);
+                            loadCatalog(activeCatalogEntry, "", genre, sort, next);
+                          }}
+                        >
+                          {!menu.required && <option value="">{menu.name === "season" ? "All time" : "All"}</option>}
+                          {menu.options.map((option) => (
+                            <option key={option} value={option}>
+                              {option}
+                            </option>
+                          ))}
+                        </select>
+                      </label>
+                    ))}
                   </div>
                 )}
 

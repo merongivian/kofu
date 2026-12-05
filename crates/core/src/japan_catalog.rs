@@ -30,7 +30,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tokio::sync::{Mutex, RwLock};
 
-use crate::addons::{
+use crate::tmdb;
+use crate::addons::{SeenTitles, 
     AddonManifest, CatalogDef, ExtraDef, InstalledAddon, MetaDetail, MetaPreview, ResourceKind, VideoEntry,
 };
 
@@ -62,6 +63,9 @@ pub struct Item {
     pub description: Option<String>,
     /// Popularity for ordering (TVmaze weight, or Wikipedia coverage).
     pub weight: f64,
+    /// TVmaze's id, for items from TVmaze (to apply its updates).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tvmaze: Option<u64>,
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -95,13 +99,48 @@ struct Data {
     foreign: Vec<String>,
     #[serde(default)]
     foreign_at: u64,
+    /// TMDB's most popular Japanese titles, mixed into the lists above.
+    #[serde(default)]
+    tmdb_dramas: Vec<Item>,
+    #[serde(default)]
+    tmdb_reality: Vec<Item>,
+    #[serde(default)]
+    tmdb_films: Vec<Item>,
+    #[serde(default)]
+    tmdb_at: u64,
+    #[serde(default)]
+    tmdb_version: u32,
+    /// Last TVmaze check for changes (full crawl or update).
+    #[serde(default)]
+    tvmaze_checked_at: u64,
+    /// Last page of TVmaze's show index seen: new shows appear from there.
+    #[serde(default)]
+    tvmaze_last_page: u32,
 }
 
 pub struct JapanCatalog {
     path: PathBuf,
     data: RwLock<Data>,
     refreshing: Mutex<()>,
+    /// The key saved in Settings; else the built-in one (`tmdb::builtin_key`).
+    tmdb_key: std::sync::RwLock<Option<String>>,
+    /// Recent TMDB searches: the three catalogs search at once, one request.
+    tmdb_searches: Mutex<std::collections::HashMap<String, (std::time::Instant, Arc<Vec<tmdb::Found>>)>>,
+    /// TVmaze's changes were checked since the app opened.
+    tvmaze_checked: std::sync::atomic::AtomicBool,
 }
+
+/// TMDB's lists are refreshed on launch unless this recent.
+const TMDB_REFRESH_AFTER: Duration = Duration::from_secs(3600);
+
+/// Bump to refetch the TMDB lists (e.g. a new ordering).
+const TMDB_LIST_VERSION: u32 = 2;
+
+/// TMDB pages per list in the weekly refresh (20 titles each).
+const TMDB_PAGES: u32 = 50;
+
+/// How long a TMDB search is reused.
+const TMDB_SEARCH_TTL: Duration = Duration::from_secs(600);
 
 fn now() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0)
@@ -150,7 +189,7 @@ pub fn addon() -> InstalledAddon {
         manifest: AddonManifest {
             id: "kotoba.japan".into(),
             name: "Japan (built-in)".into(),
-            description: Some("Japanese dramas, reality & variety, and films. Data: TVmaze, Wikidata.".into()),
+            description: Some("Japanese dramas, reality & variety, and films. Data: TVmaze, Wikidata, TMDB.".into()),
             version: "1.0.0".into(),
             logo: None,
             types: vec!["series".into(), "movie".into()],
@@ -160,7 +199,7 @@ pub fn addon() -> InstalledAddon {
                 catalog("movie", "jp.films", "Japanese Films"),
             ],
             resources: vec![ResourceKind::Catalog, ResourceKind::Meta],
-            id_prefixes: vec!["tvmaze:".into(), "wikidata:".into()],
+            id_prefixes: vec!["tvmaze:".into(), "wikidata:".into(), "tmdb:".into()],
         },
     }
 }
@@ -183,7 +222,47 @@ impl JapanCatalog {
             data.foreign_at = 0; // v3: language cross-check
             data.version = DATA_VERSION;
         }
-        Arc::new(Self { path, data: RwLock::new(data), refreshing: Mutex::new(()) })
+        if data.tmdb_version < TMDB_LIST_VERSION {
+            data.tmdb_at = 0;
+            data.tmdb_version = TMDB_LIST_VERSION;
+        }
+        Arc::new(Self {
+            path,
+            data: RwLock::new(data),
+            refreshing: Mutex::new(()),
+            tmdb_key: std::sync::RwLock::new(None),
+            tmdb_searches: Mutex::new(Default::default()),
+            tvmaze_checked: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    /// The TMDB key from Settings (None = use the built-in one).
+    pub fn set_tmdb_key(&self, key: Option<String>) {
+        let key = key.map(|k| k.trim().to_string()).filter(|k| !k.is_empty());
+        if let Ok(mut current) = self.tmdb_key.write() {
+            *current = key;
+        }
+    }
+
+    fn tmdb(&self) -> Option<tmdb::Tmdb> {
+        let user = self.tmdb_key.read().ok().and_then(|key| key.clone());
+        let key = user.or_else(|| tmdb::builtin_key().map(str::to_string))?;
+        tmdb::Tmdb::new(&key).ok()
+    }
+
+    /// TMDB titles for a search, shared by the three catalogs for a while.
+    async fn tmdb_search(&self, query: &str) -> Arc<Vec<tmdb::Found>> {
+        let Some(tmdb) = self.tmdb() else { return Arc::default() };
+        let key = search_key(query);
+        // Held across the request so the other catalogs wait and reuse it.
+        let mut cache = self.tmdb_searches.lock().await;
+        cache.retain(|_, (at, _)| at.elapsed() < TMDB_SEARCH_TTL);
+        if let Some((_, found)) = cache.get(&key) {
+            return found.clone();
+        }
+        let found = Arc::new(tmdb.search(query).await.unwrap_or_default());
+        cache.insert(key, (std::time::Instant::now(), found.clone()));
+        found
     }
 
     async fn save(&self) {
@@ -243,8 +322,28 @@ impl JapanCatalog {
             drop(data);
             self.save().await;
         }
-        if crawling || now().saturating_sub(tvmaze_at) > REFRESH_AFTER.as_secs() {
+        // Before TVmaze: a minute, while a full crawl can take minutes.
+        let tmdb_at = self.data.read().await.tmdb_at;
+        if now().saturating_sub(tmdb_at) > TMDB_REFRESH_AFTER.as_secs() {
+            if let Some(tmdb) = self.tmdb() {
+                if let Err(err) = self.fetch_tmdb(&tmdb).await {
+                    eprintln!("tmdb catalog: {err:#}");
+                }
+            }
+        }
+        // TVmaze: its changes on every launch; the whole index only when the
+        // update feed can't cover the gap (a month), or never crawled. (Old
+        // caches have no check date, so they crawl once: that's what records
+        // each item's TVmaze id, which updates are matched by.)
+        let checked_at = self.data.read().await.tvmaze_checked_at;
+        if crawling || tvmaze_at == 0 || now().saturating_sub(checked_at) > 30 * 86_400 {
             self.crawl_tvmaze().await?;
+            self.tvmaze_checked.store(true, std::sync::atomic::Ordering::Relaxed);
+        } else if !self.tvmaze_checked.swap(true, std::sync::atomic::Ordering::Relaxed) {
+            if let Err(err) = self.update_tvmaze().await {
+                eprintln!("tvmaze updates: {err:#}");
+                self.tvmaze_checked.store(false, std::sync::atomic::Ordering::Relaxed); // retry later
+            }
         }
         let (tvmaze_at, foreign_at) = {
             let data = self.data.read().await;
@@ -253,6 +352,21 @@ impl JapanCatalog {
         if tvmaze_at > 0 && (tvmaze_at > foreign_at || now().saturating_sub(foreign_at) > REFRESH_AFTER.as_secs()) {
             self.check_languages().await;
         }
+        Ok(())
+    }
+
+    /// TMDB's most popular Japanese live-action series and films. Only ones
+    /// with an IMDb id are kept: that's what stream add-ons search by.
+    async fn fetch_tmdb(&self, tmdb: &tmdb::Tmdb) -> Result<()> {
+        let tv = tmdb.discover(tmdb::Kind::Tv, TMDB_PAGES).await?;
+        let films = tmdb.discover(tmdb::Kind::Movie, TMDB_PAGES).await?;
+        let mut data = self.data.write().await;
+        data.tmdb_dramas = tmdb_items(&tv, Some(false));
+        data.tmdb_reality = tmdb_items(&tv, Some(true));
+        data.tmdb_films = tmdb_items(&films, None);
+        data.tmdb_at = now();
+        drop(data);
+        self.save().await;
         Ok(())
     }
 
@@ -306,15 +420,10 @@ impl JapanCatalog {
             let mut dramas = Vec::new();
             let mut reality = Vec::new();
             for show in &shows {
-                if show["language"].as_str() != Some("Japanese") {
-                    continue;
-                }
-                let kind = show["type"].as_str().unwrap_or("");
-                let Some(item) = tvmaze_item(show) else { continue };
-                match kind {
-                    "Scripted" => dramas.push(item),
-                    "Reality" | "Variety" | "Talk Show" | "Game Show" | "Documentary" => reality.push(item),
-                    _ => {} // Animation (Kitsu covers anime), Sports, News…
+                match tvmaze_listing(show) {
+                    Some((false, item)) => dramas.push(item),
+                    Some((true, item)) => reality.push(item),
+                    None => {}
                 }
             }
             {
@@ -343,10 +452,101 @@ impl JapanCatalog {
         data.dramas = dramas;
         data.reality_tvmaze = std::mem::take(&mut data.tvmaze_reality_partial);
         rebuild_reality(&mut data);
+        // Where new shows will appear (TVmaze adds them at the end).
+        data.tvmaze_last_page = page.saturating_sub(1);
         data.tvmaze_next_page = 0;
         data.tvmaze_at = now();
+        data.tvmaze_checked_at = now();
         drop(data);
         self.save().await;
+        Ok(())
+    }
+
+    /// Since the last check: refetch the Japanese shows TVmaze changed, and
+    /// read the end of its index for new ones. A few requests, not a crawl.
+    async fn update_tvmaze(&self) -> Result<()> {
+        let client = client()?;
+        let (checked, mut page, known) = {
+            let data = self.data.read().await;
+            let known: std::collections::HashSet<u64> =
+                data.dramas.iter().chain(&data.reality_tvmaze).filter_map(|item| item.tvmaze).collect();
+            (data.tvmaze_checked_at, data.tvmaze_last_page, known)
+        };
+        let started = now();
+        let since = match started.saturating_sub(checked) {
+            age if age <= 86_400 => "day",
+            age if age <= 7 * 86_400 => "week",
+            _ => "month",
+        };
+        let updates: std::collections::HashMap<String, u64> = client
+            .get(format!("https://api.tvmaze.com/updates/shows?since={since}"))
+            .send()
+            .await
+            .context("contacting TVmaze")?
+            .error_for_status()?
+            .json()
+            .await?;
+        let changed: Vec<u64> = updates
+            .iter()
+            .filter(|(_, at)| **at > checked)
+            .filter_map(|(id, _)| id.parse().ok())
+            .filter(|id| known.contains(id))
+            .collect();
+
+        // Fetched first, applied in one go.
+        let mut fetched: Vec<(u64, Option<(bool, Item)>)> = Vec::new();
+        for id in changed {
+            let response = client.get(format!("https://api.tvmaze.com/shows/{id}")).send().await?;
+            if response.status().is_success() {
+                let show: Value = response.json().await?;
+                fetched.push((id, tvmaze_listing(&show)));
+            }
+            tokio::time::sleep(Duration::from_millis(600)).await; // TVmaze: 20 req / 10 s
+        }
+        let mut added = Vec::new();
+        loop {
+            let response = client.get(format!("https://api.tvmaze.com/shows?page={page}")).send().await?;
+            match response.status().as_u16() {
+                404 => break,
+                429 => {
+                    tokio::time::sleep(Duration::from_secs(10)).await;
+                    continue;
+                }
+                200 => {}
+                code => bail!("TVmaze answered {code}"),
+            }
+            let shows: Vec<Value> = response.json().await?;
+            added.extend(shows.iter().filter_map(tvmaze_listing));
+            page += 1;
+            tokio::time::sleep(Duration::from_millis(600)).await;
+        }
+
+        let mut data = self.data.write().await;
+        let updated = fetched.len();
+        for (id, listing) in fetched {
+            data.dramas.retain(|item| item.tvmaze != Some(id));
+            data.reality_tvmaze.retain(|item| item.tvmaze != Some(id));
+            match listing {
+                Some((false, item)) => data.dramas.push(item),
+                Some((true, item)) => data.reality_tvmaze.push(item),
+                None => {} // no longer one we list
+            }
+        }
+        let mut new = 0;
+        for (reality, item) in added {
+            let list = if reality { &mut data.reality_tvmaze } else { &mut data.dramas };
+            if !list.iter().any(|existing| existing.tvmaze == item.tvmaze) {
+                list.push(item);
+                new += 1;
+            }
+        }
+        data.dramas.sort_by(|a, b| b.weight.total_cmp(&a.weight));
+        rebuild_reality(&mut data);
+        data.tvmaze_last_page = page.saturating_sub(1);
+        data.tvmaze_checked_at = started;
+        drop(data);
+        self.save().await;
+        eprintln!("japan catalog: TVmaze {updated} updated, {new} new");
         Ok(())
     }
 
@@ -366,29 +566,70 @@ impl JapanCatalog {
         sort: Option<&str>,
         skip: usize,
     ) -> Vec<MetaPreview> {
+        let mut items = self.local_catalog(id, search, filter, sort, skip).await;
+        // Searching: add what TMDB knows that the cached lists don't (the
+        // lesser-known shows), filed under the catalog they belong to.
+        if let (Some(query), 0) = (search.filter(|q| !q.trim().is_empty()), skip) {
+            let found = self.tmdb_search(query).await;
+            let wanted = |f: &tmdb::Found| match id {
+                "jp.dramas" => f.kind == tmdb::Kind::Tv && !f.unscripted,
+                "jp.reality" => f.kind == tmdb::Kind::Tv && f.unscripted,
+                "jp.films" => f.kind == tmdb::Kind::Movie,
+                _ => false,
+            };
+            let era_ok = |f: &tmdb::Found| filter.is_none_or(|era| in_era(f.year.as_deref(), era));
+            let mut seen = SeenTitles::default();
+            for item in &items {
+                seen.first(item);
+            }
+            // A title already listed under another id (e.g. a tvmaze: entry).
+            let names: std::collections::HashSet<String> =
+                items.iter().flat_map(|m| m.name.split(" · ")).map(search_key).collect();
+            for f in found.iter().filter(|f| wanted(f) && era_ok(f)) {
+                if names.contains(&search_key(&f.name)) {
+                    continue;
+                }
+                let meta = MetaPreview {
+                    id: f.id(),
+                    ty: if f.kind == tmdb::Kind::Movie { "movie" } else { "series" }.to_string(),
+                    name: match &f.original {
+                        Some(original) => format!("{} · {original}", f.name),
+                        None => f.name.clone(),
+                    },
+                    poster: f.poster.clone(),
+                    description: f.overview.clone(),
+                    release_info: f.year.clone(),
+                };
+                if seen.first(&meta) {
+                    items.push(meta);
+                }
+            }
+        }
+        items
+    }
+
+    async fn local_catalog(
+        &self,
+        id: &str,
+        search: Option<&str>,
+        filter: Option<&str>,
+        sort: Option<&str>,
+        skip: usize,
+    ) -> Vec<MetaPreview> {
         let data = self.data.read().await;
         let foreign: std::collections::HashSet<&str> = data.foreign.iter().map(String::as_str).collect();
-        let items: &[Item] = match id {
-            "jp.dramas" => &data.dramas,
-            "jp.reality" => &data.reality,
-            "jp.films" => &data.films,
+        let (base, extra): (&[Item], &[Item]) = match id {
+            "jp.dramas" => (&data.dramas, &data.tmdb_dramas),
+            "jp.reality" => (&data.reality, &data.tmdb_reality),
+            "jp.films" => (&data.films, &data.tmdb_films),
             _ => return Vec::new(),
         };
+        let items = merge_lists(base, extra);
         let needle = search.map(search_key).filter(|s| !s.is_empty());
         let year = |item: &Item| item.year.as_deref().and_then(|y| y.parse::<u32>().ok());
-        let era = |item: &Item| -> bool {
-            let Some(y) = year(item) else { return false };
-            match filter {
-                Some("2020s") => y >= 2020,
-                Some("2010s") => (2010..2020).contains(&y),
-                Some("2000s") => (2000..2010).contains(&y),
-                Some("1990s") => (1990..2000).contains(&y),
-                Some("Older") => y < 1990,
-                _ => true,
-            }
-        };
+        let era = |item: &Item| filter.is_none_or(|era| in_era(item.year.as_deref(), era));
         let mut matching: Vec<&Item> = items
-            .iter()
+            .into_iter()
             .filter(|item| match &needle {
                 None => true,
                 Some(needle) => {
@@ -408,10 +649,10 @@ impl JapanCatalog {
             Some("A–Z") => matching.sort_by_key(|item| item.name.to_lowercase()),
             _ => {}
         }
+        // Deduplicated over the whole list, so no title repeats across pages.
+        let mut seen = SeenTitles::default();
         matching
             .into_iter()
-            .skip(skip)
-            .take(PAGE)
             .map(|item| MetaPreview {
                 id: item.id.clone(),
                 ty: item.ty.clone(),
@@ -423,6 +664,9 @@ impl JapanCatalog {
                 description: item.description.clone(),
                 release_info: item.year.clone(),
             })
+            .filter(|meta| seen.first(meta))
+            .skip(skip)
+            .take(PAGE)
             .collect()
     }
 
@@ -433,7 +677,19 @@ impl JapanCatalog {
     /// * `tvmaze:` → TVmaze; `wikidata:` → a bare entry.
     pub async fn meta(&self, ty: &str, id: &str) -> Result<MetaDetail> {
         if id.starts_with("tt") {
-            return imdb_meta(ty, id).await;
+            return match imdb_meta(ty, id).await {
+                Ok(meta) if !meta.videos.is_empty() || ty == "movie" => Ok(meta),
+                // Cinemeta and TVmaze have no episodes: TMDB often does.
+                found => match self.tmdb_imdb_meta(ty, id).await {
+                    Some(meta) if !meta.videos.is_empty() => Ok(meta),
+                    _ => found,
+                },
+            };
+        }
+        if let Some(tmdb_id) = id.strip_prefix("tmdb:") {
+            let tmdb_id: u64 = tmdb_id.split(':').next().unwrap_or("").parse().context("bad tmdb id")?;
+            let tmdb = self.tmdb().context("no TMDB key")?;
+            return if ty == "movie" { tmdb.movie(tmdb_id, id).await } else { tmdb.series(tmdb_id, id).await };
         }
         if let Some(show) = id.strip_prefix("tvmaze:") {
             let show: u64 = show.split(':').next().unwrap_or("").parse().context("bad tvmaze id")?;
@@ -486,6 +742,75 @@ impl JapanCatalog {
             });
         }
         Ok(MetaDetail::default())
+    }
+}
+
+impl JapanCatalog {
+    /// An IMDb title's episodes from TMDB.
+    async fn tmdb_imdb_meta(&self, ty: &str, imdb: &str) -> Option<MetaDetail> {
+        let tmdb = self.tmdb()?;
+        match tmdb.find_imdb(imdb).await.ok()?? {
+            (tmdb::Kind::Tv, tmdb_id) if ty != "movie" => tmdb.series(tmdb_id, imdb).await.ok(),
+            _ => None,
+        }
+    }
+}
+
+/// Catalog items from TMDB's popularity list: those with an IMDb id, and
+/// (for series) only unscripted ones or only dramas.
+fn tmdb_items(found: &[tmdb::Found], unscripted: Option<bool>) -> Vec<Item> {
+    let total = found.len().max(1) as f64;
+    // Two TMDB entries can share an IMDb id (a split-off special), and a
+    // title can shift pages while they're fetched: keep its best rank.
+    let mut seen = std::collections::HashSet::new();
+    found
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| f.imdb.is_some() && unscripted.is_none_or(|u| f.unscripted == u))
+        .filter(|(_, f)| seen.insert(f.id()))
+        .map(|(rank, f)| Item {
+            id: f.id(),
+            ty: if f.kind == tmdb::Kind::Movie { "movie" } else { "series" }.to_string(),
+            name: f.name.clone(),
+            alt: f.original.clone(),
+            poster: f.poster.clone(),
+            year: f.year.clone(),
+            description: f.overview.clone(),
+            // Popularity as a 1 → 0 scale.
+            weight: 1.0 - rank as f64 / total,
+            tvmaze: None,
+        })
+        .collect()
+}
+
+/// A catalog list with TMDB's titles mixed in by rank: an item 10% down
+/// TMDB's popularity list lands about 10% down the other list. Titles
+/// already there aren't added twice.
+fn merge_lists<'a>(base: &'a [Item], extra: &'a [Item]) -> Vec<&'a Item> {
+    let mut known: std::collections::HashSet<&str> = base.iter().map(|item| item.id.as_str()).collect();
+    let position = |index: usize, len: usize| index as f64 / len.max(1) as f64;
+    let mut ranked: Vec<(f64, &Item)> = base.iter().enumerate().map(|(i, item)| (position(i, base.len()), item)).collect();
+    ranked.extend(
+        extra
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| known.insert(item.id.as_str()))
+            .map(|(i, item)| (position(i, extra.len()), item)),
+    );
+    ranked.sort_by(|a, b| a.0.total_cmp(&b.0)); // stable: ties keep base first
+    ranked.into_iter().map(|(_, item)| item).collect()
+}
+
+/// Does a release year fall in one of [`FILTERS`]' eras? Unknown years don't.
+fn in_era(year: Option<&str>, era: &str) -> bool {
+    let Some(y) = year.and_then(|y| y.parse::<u32>().ok()) else { return false };
+    match era {
+        "2020s" => y >= 2020,
+        "2010s" => (2010..2020).contains(&y),
+        "2000s" => (2000..2010).contains(&y),
+        "1990s" => (1990..2000).contains(&y),
+        "Older" => y < 1990,
+        _ => true,
     }
 }
 
@@ -580,7 +905,21 @@ fn tvmaze_item(show: &Value) -> Option<Item> {
         year: show["premiered"].as_str().map(|d| d.chars().take(4).collect()),
         description: show["summary"].as_str().map(strip_html).filter(|s| !s.is_empty()),
         weight: show["weight"].as_f64().unwrap_or(0.0),
+        tvmaze: Some(tvmaze),
     })
+}
+
+/// A TVmaze show we list: Japanese live action, as (is reality/variety, item).
+fn tvmaze_listing(show: &Value) -> Option<(bool, Item)> {
+    if show["language"].as_str() != Some("Japanese") {
+        return None;
+    }
+    let reality = match show["type"].as_str().unwrap_or("") {
+        "Scripted" => false,
+        "Reality" | "Variety" | "Talk Show" | "Game Show" | "Documentary" => true,
+        _ => return None, // Animation (the anime catalog covers it), Sports, News…
+    };
+    Some((reality, tvmaze_item(show)?))
 }
 
 /// Reality & Variety = Wikidata's list + TVmaze's, deduplicated, by weight.
@@ -755,6 +1094,7 @@ fn wikidata_items(rows: Vec<Value>, ty: &str, require_imdb: bool) -> Vec<Item> {
                 description: binding(&row, "description"),
                 // Wikipedia language editions → roughly TVmaze's 0–100 weight.
                 weight: (links * 2.0).min(99.0),
+                tvmaze: None,
             })
         })
         .collect()
@@ -800,4 +1140,22 @@ async fn wikidata_films() -> Result<Vec<Item>> {
 /// For tests and diagnostics: where the cache lives.
 pub fn cache_path(data_dir: &Path) -> PathBuf {
     data_dir.join("japan-catalog.json")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn item(id: &str) -> Item {
+        Item { id: id.into(), ty: "series".into(), name: id.into(), alt: None, poster: None, year: None, description: None, weight: 0.0, tvmaze: None }
+    }
+
+    #[test]
+    fn tmdb_titles_mix_in_by_rank_without_duplicates() {
+        let base = [item("tt1"), item("tt2"), item("tt3"), item("tt4")];
+        let extra = [item("tt2"), item("tt9"), item("tt9")];
+        let merged: Vec<&str> = merge_lists(&base, &extra).iter().map(|i| i.id.as_str()).collect();
+        // tt9 is a third down TMDB's list: lands a third down; nothing twice.
+        assert_eq!(merged, ["tt1", "tt2", "tt9", "tt3", "tt4"]);
+    }
 }

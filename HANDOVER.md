@@ -50,6 +50,11 @@ cd desktop && npm run tauri dev
 ```
 
 - mpv at `/opt/homebrew/bin/mpv` (override with `KOTOBA_MPV`).
+- TMDB key: the app's own key is the `APP_KEY` constant in
+  `crates/core/src/tmdb.rs` (committed, as Jellyfin/Kodi/MediaElch do). The
+  `KOTOBA_TMDB_KEY` environment variable at build time replaces it, and a key
+  saved in Settings → Show info overrides both. Non-commercial use only, and
+  TMDB's credit line must stay in Settings.
 - Add-ons persist to `<app_data>/addons.json` (currently `{"addons": []}` on fresh installs).
 
 ## Architecture

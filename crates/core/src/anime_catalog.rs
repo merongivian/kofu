@@ -53,11 +53,8 @@ pub const SORTS: &[(&str, &str)] = &[
     ("A–Z", "TITLE_ROMAJI"),
 ];
 
-/// The "Show" menu: status/format shortcuts, then AniList genres.
-pub const FILTERS: &[&str] = &[
-    "Airing now",
-    "TV",
-    "Movies",
+/// AniList genres (the Genre menu).
+pub const GENRES: &[&str] = &[
     "Action",
     "Adventure",
     "Comedy",
@@ -129,8 +126,12 @@ pub fn addon() -> InstalledAddon {
                 name: "Anime".into(),
                 extra: vec![
                     extra("search", Vec::new()),
-                    extra("genre", FILTERS.iter().map(|f| f.to_string()).collect()),
+                    extra("genre", GENRES.iter().map(|f| f.to_string()).collect()),
+                    extra("status", vec![AIRING.to_string()]),
+                    extra("format", FORMATS.iter().take(2).map(|(label, _)| label.to_string()).collect()),
                     extra("sort", SORTS.iter().map(|(label, _)| label.to_string()).collect()),
+                    extra("season", season_options()),
+                    extra("day", DAYS.iter().map(|d| d.to_string()).collect()),
                     extra("skip", Vec::new()),
                 ],
             }],
@@ -272,15 +273,27 @@ impl AnimeCatalog {
         });
     }
 
-    /// One page of the catalog. `filter` is one of [`FILTERS`], `sort` a
-    /// label from [`SORTS`] (default: trending; best match when searching).
+    /// One page of the catalog. `sort` is a label from [`SORTS`] (default:
+    /// trending; best match when searching); see [`Filters`] for the rest.
     pub async fn catalog(
         &self,
         search: Option<&str>,
-        filter: Option<&str>,
         sort: Option<&str>,
         skip: usize,
+        filters: Filters<'_>,
     ) -> Result<Vec<MetaPreview>> {
+        // Older "Show" menu values arrive as a genre.
+        let (genre, mut airing, mut format) = match filters.genre {
+            Some(AIRING) => (None, true, None),
+            Some(label) if FORMATS.iter().any(|(l, _)| *l == label) => (None, false, Some(label)),
+            genre => (genre.filter(|g| GENRES.contains(g)), false, None),
+        };
+        airing |= filters.status == Some(AIRING);
+        format = format.or(filters.format);
+        let formats = format.and_then(|label| FORMATS.iter().find(|(l, _)| *l == label)).map(|(_, f)| *f);
+        let filter = genre;
+        let season = filters.season.and_then(parse_season);
+        let day = filters.day.filter(|d| DAYS.contains(d));
         self.ensure_mapping().await?;
         let search = search.map(str::trim).filter(|s| !s.is_empty());
         let sort_key = match sort.and_then(|label| SORTS.iter().find(|(l, _)| *l == label)) {
@@ -288,7 +301,12 @@ impl AnimeCatalog {
             None if search.is_some() => "SEARCH_MATCH",
             None => SORTS[0].1,
         };
-        let feed_key = format!("{sort_key}|{}|{}", filter.unwrap_or(""), search.unwrap_or(""));
+        let feed_key = format!(
+            "{sort_key}|{}|{}|{season:?}|{}|{airing}|{formats:?}",
+            filter.unwrap_or(""),
+            search.unwrap_or(""),
+            day.unwrap_or("")
+        );
 
         let mut feeds = self.feeds.lock().await;
         feeds.retain(|_, feed| now().saturating_sub(feed.at) < FEED_TTL);
@@ -297,15 +315,25 @@ impl AnimeCatalog {
             .or_insert_with(|| Feed { items: Vec::new(), next_page: 1, done: false, at: now() });
 
         // Titles without a Kitsu id are dropped, so a page of AniList results
-        // can map to fewer items: keep fetching (a few pages at most).
+        // can map to fewer items: keep fetching (a few pages at most; more
+        // for one weekday, which keeps about one show in seven).
+        let max_requests = if day.is_some() { 10 } else { 4 };
         let mut requests = 0;
-        while feed.items.len() < skip + PAGE && !feed.done && requests < 4 {
+        while feed.items.len() < skip + PAGE && !feed.done && requests < max_requests {
             requests += 1;
-            let (media, has_next) = self.fetch_page(sort_key, filter, search, feed.next_page).await?;
+            // An air day only means something for shows still airing.
+            let airing = airing || day.is_some();
+            let (media, has_next) = self.fetch_page(sort_key, filter, formats, search, season, airing, feed.next_page).await?;
             feed.next_page += 1;
             feed.done = !has_next;
             let ids = self.ids.read().await;
             for m in media {
+                if let Some(day) = day {
+                    let airs = m["nextAiringEpisode"]["airingAt"].as_i64().map(japan_weekday);
+                    if airs != Some(day) {
+                        continue;
+                    }
+                }
                 if let Some(item) = preview(&m, &ids.to_kitsu) {
                     if !feed.items.iter().any(|existing| existing.id == item.id) {
                         feed.items.push(item);
@@ -319,8 +347,11 @@ impl AnimeCatalog {
     async fn fetch_page(
         &self,
         sort: &str,
-        filter: Option<&str>,
+        genre: Option<&str>,
+        formats: Option<&[&str]>,
         search: Option<&str>,
+        season: Option<(&'static str, i64)>,
+        airing: bool,
         page: u32,
     ) -> Result<(Vec<Value>, bool)> {
         let mut variables = json!({
@@ -332,22 +363,30 @@ impl AnimeCatalog {
         if let Some(search) = search {
             variables["search"] = json!(search);
         }
-        match filter {
-            Some("Airing now") => variables["status"] = json!("RELEASING"),
-            Some("TV") => variables["formats"] = json!(["TV", "TV_SHORT"]),
-            Some("Movies") => variables["formats"] = json!(["MOVIE"]),
-            Some(genre) => variables["genre"] = json!(genre),
-            None => {}
+        if let Some(genre) = genre {
+            variables["genre"] = json!(genre);
+        }
+        if let Some(formats) = formats {
+            variables["formats"] = json!(formats);
+        }
+        if let Some((name, year)) = season {
+            variables["season"] = json!(name);
+            variables["seasonYear"] = json!(year);
+        }
+        if airing {
+            variables["status"] = json!("RELEASING");
         }
         let query = r#"
             query ($page: Int, $perPage: Int, $sort: [MediaSort], $search: String, $status: MediaStatus,
-                   $formats: [MediaFormat], $genre: String, $startedBefore: FuzzyDateInt) {
+                   $formats: [MediaFormat], $genre: String, $startedBefore: FuzzyDateInt,
+                   $season: MediaSeason, $seasonYear: Int) {
               Page(page: $page, perPage: $perPage) {
                 pageInfo { hasNextPage }
                 # Announced, cancelled or undated shows have nothing to watch;
                 # music videos aren't shows.
                 media(type: ANIME, isAdult: false, countryOfOrigin: "JP", sort: $sort, search: $search,
                       status: $status, format_in: $formats, format_not_in: [MUSIC], genre: $genre,
+                      season: $season, seasonYear: $seasonYear,
                       status_not_in: [NOT_YET_RELEASED, CANCELLED],
                       startDate_greater: 10000000, startDate_lesser: $startedBefore) {
                   id
@@ -357,6 +396,7 @@ impl AnimeCatalog {
                   seasonYear
                   startDate { year }
                   format
+                  nextAiringEpisode { airingAt }
                 }
               }
             }"#;
@@ -637,8 +677,71 @@ async fn fill_from_show(videos: &mut [VideoEntry], show: u64, start: i64) -> boo
 
 /// Tomorrow as AniList's fuzzy date (YYYYMMDD): only shows that have started.
 fn started_before() -> u64 {
-    let days = now() / 86_400 + 1;
-    // Civil-from-days (Howard Hinnant), enough for a date filter.
+    let (year, month, day) = civil(now() / 86_400 + 1);
+    (year * 10_000 + month * 100 + day) as u64
+}
+
+/// The `status` value for shows still airing.
+pub const AIRING: &str = "Airing now";
+/// The `format` menu → AniList formats. Series: TV, short TV and web
+/// series (ONA); "TV" is the older label for it.
+pub const FORMATS: &[(&str, &[&str])] = &[
+    ("Series", &["TV", "TV_SHORT", "ONA"]),
+    ("Movies", &["MOVIE"]),
+    ("TV", &["TV", "TV_SHORT", "ONA"]),
+];
+
+/// Narrowing a catalog page: each optional, all combinable.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct Filters<'a> {
+    /// One of [`GENRES`].
+    pub genre: Option<&'a str>,
+    /// [`AIRING`]: only shows still airing.
+    pub status: Option<&'a str>,
+    /// A label from [`FORMATS`].
+    pub format: Option<&'a str>,
+    /// A label from [`season_options`] ("Fall 2026").
+    pub season: Option<&'a str>,
+    /// One of [`DAYS`]: next episode airs that weekday in Japan.
+    pub day: Option<&'a str>,
+}
+
+/// The "Airs on" menu, in Japan time.
+pub const DAYS: &[&str] = &["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"];
+/// AniList's seasons by quarter.
+const SEASONS: [(&str, &str); 4] = [("WINTER", "Winter"), ("SPRING", "Spring"), ("SUMMER", "Summer"), ("FALL", "Fall")];
+/// How many seasons the Season menu lists (this one and the ones before).
+const SEASONS_LISTED: i64 = 12;
+
+/// "Fall 2026", "Summer 2026", … newest first, starting with this season.
+pub fn season_options() -> Vec<String> {
+    let (year, month, _) = civil(now() / 86_400);
+    let current = year * 4 + (month - 1) / 3;
+    (0..SEASONS_LISTED)
+        .map(|back| {
+            let index = current - back;
+            format!("{} {}", SEASONS[index.rem_euclid(4) as usize].1, index.div_euclid(4))
+        })
+        .collect()
+}
+
+/// "Fall 2026" → ("FALL", 2026).
+fn parse_season(label: &str) -> Option<(&'static str, i64)> {
+    let (name, year) = label.split_once(' ')?;
+    let (key, _) = SEASONS.iter().find(|(_, label)| *label == name)?;
+    Some((key, year.parse().ok()?))
+}
+
+/// Weekday of a Unix time in Japan (UTC+9, no daylight saving).
+fn japan_weekday(unix: i64) -> &'static str {
+    let days = (unix + 9 * 3600).div_euclid(86_400);
+    // 1970-01-01 was a Thursday (index 3 in DAYS).
+    DAYS[(days + 3).rem_euclid(7) as usize]
+}
+
+/// (year, month, day) for days since 1970-01-01.
+fn civil(days: u64) -> (i64, i64, i64) {
+    // Civil-from-days (Howard Hinnant).
     let z = days as i64 + 719_468;
     let era = z.div_euclid(146_097);
     let doe = z - era * 146_097;
@@ -648,7 +751,7 @@ fn started_before() -> u64 {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + i64::from(month <= 2);
-    (year * 10_000 + month * 100 + day) as u64
+    (year, month, day)
 }
 
 async fn anilist(query: &str, variables: Value) -> Result<Value> {
@@ -729,6 +832,27 @@ fn parse_episode_title(text: &str) -> Option<(u32, Option<String>)> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn seasons_and_air_days() {
+        assert_eq!(parse_season("Fall 2026"), Some(("FALL", 2026)));
+        assert_eq!(parse_season("Winter 2025"), Some(("WINTER", 2025)));
+        assert_eq!(parse_season("Autumn 2026"), None);
+        let options = season_options();
+        assert_eq!(options.len(), SEASONS_LISTED as usize);
+        assert!(options.iter().all(|o| parse_season(o).is_some()));
+        // Consecutive, newest first: Winter follows Fall of the year before.
+        let order: Vec<_> = options.iter().map(|o| parse_season(o).unwrap()).collect();
+        for pair in order.windows(2) {
+            let index = |(name, year): (&str, i64)| year * 4 + SEASONS.iter().position(|(k, _)| *k == name).unwrap() as i64;
+            assert_eq!(index(pair[0]) - 1, index(pair[1]));
+        }
+        // Saturday 15:30 UTC (2026-12-05) is already Sunday 00:30 in Japan.
+        assert_eq!(japan_weekday(1_796_484_600), "Sunday");
+        assert_eq!(japan_weekday(1_796_484_600 - 3600), "Saturday");
+        assert_eq!(civil(0), (1970, 1, 1));
+        assert_eq!(civil(20_792), (2026, 12, 5));
+    }
     use super::*;
 
     #[test]

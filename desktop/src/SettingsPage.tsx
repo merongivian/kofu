@@ -69,6 +69,7 @@ type AppSettings = {
   secondary_language?: string | null;
   machine_translation?: boolean;
   deepl_api_key?: string | null;
+  tmdb_api_key?: string | null;
   [internal: string]: unknown;
 };
 
@@ -85,6 +86,10 @@ export default function SettingsPage({ onError, onNotice }: Props) {
   const [savedKey, setSavedKey] = useState("");
   const [deeplKey, setDeeplKey] = useState("");
   const [savedDeeplKey, setSavedDeeplKey] = useState("");
+  const [tmdbKey, setTmdbKey] = useState("");
+  const [savedTmdbKey, setSavedTmdbKey] = useState("");
+  /** This copy of the app has a TMDB key built in. */
+  const [tmdbBuiltin, setTmdbBuiltin] = useState(false);
   /** Every setting as loaded: saving sends them all back, changed or not. */
   const [settings, setSettings] = useState<AppSettings | null>(null);
 
@@ -96,7 +101,12 @@ export default function SettingsPage({ onError, onNotice }: Props) {
         setSavedKey(loaded.jimaku_api_key ?? "");
         setDeeplKey(loaded.deepl_api_key ?? "");
         setSavedDeeplKey(loaded.deepl_api_key ?? "");
+        setTmdbKey(loaded.tmdb_api_key ?? "");
+        setSavedTmdbKey(loaded.tmdb_api_key ?? "");
       })
+      .catch(() => {});
+    invoke<boolean>("tmdb_builtin")
+      .then(setTmdbBuiltin)
       .catch(() => {});
   }, []);
 
@@ -115,6 +125,11 @@ export default function SettingsPage({ onError, onNotice }: Props) {
   async function saveKey() {
     await saveSettings({ jimaku_api_key: jimakuKey.trim() || null }, "Jimaku key saved");
     setSavedKey(jimakuKey.trim());
+  }
+
+  async function saveTmdbKey() {
+    await saveSettings({ tmdb_api_key: tmdbKey.trim() || null }, "TMDB key saved");
+    setSavedTmdbKey(tmdbKey.trim());
   }
 
   async function saveDeeplKey() {
@@ -326,6 +341,37 @@ export default function SettingsPage({ onError, onNotice }: Props) {
           <button className="link" onClick={() => openUrl("https://www.deepl.com/pro-api")}>
             Get a free key at deepl.com (500,000 characters a month)
           </button>
+        </div>
+      </section>
+
+      <section className="settings-block">
+        <h2>Show info</h2>
+        <div className="settings-field">
+          <label htmlFor="tmdb-key">
+            <strong>TMDB API key{tmdbBuiltin ? " (optional)" : ""}</strong>
+            <span className="catalog-desc">
+              {tmdbBuiltin
+                ? "Kotoba has a key built in. Paste your own to use it instead."
+                : "Finds lesser-known Japanese dramas, variety shows and films, with their episode lists."}
+            </span>
+          </label>
+          <div className="install-bar">
+            <input
+              id="tmdb-key"
+              type="password"
+              value={tmdbKey}
+              onChange={(event) => setTmdbKey(event.target.value)}
+              placeholder="Paste your API key or read access token"
+              spellCheck={false}
+            />
+            <button type="button" disabled={tmdbKey.trim() === savedTmdbKey} onClick={saveTmdbKey}>
+              Save
+            </button>
+          </div>
+          <button className="link" onClick={() => openUrl("https://www.themoviedb.org/settings/api")}>
+            Get a free key at themoviedb.org → Settings → API
+          </button>
+          <p className="catalog-desc">This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
         </div>
       </section>
 

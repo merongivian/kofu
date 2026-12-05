@@ -83,6 +83,9 @@ struct AppSettings {
     /// The user's DeepL API key, used when Google Translate fails.
     #[serde(default)]
     deepl_api_key: Option<String>,
+    /// The user's own TMDB key; None = the one built into the app.
+    #[serde(default)]
+    tmdb_api_key: Option<String>,
     /// The default catalogs were installed once; removing one later sticks.
     #[serde(default)]
     default_catalogs_installed: bool,
@@ -106,6 +109,7 @@ impl Default for AppSettings {
             secondary_language: None,
             machine_translation: true,
             deepl_api_key: None,
+            tmdb_api_key: None,
             default_catalogs_installed: false,
             japan_catalog_installed: false,
             anime_catalog_installed: false,
@@ -348,7 +352,10 @@ async fn addon_catalog(
     genre: Option<String>,
     sort: Option<String>,
     skip: Option<usize>,
+    filters: Option<std::collections::HashMap<String, String>>,
 ) -> Result<Vec<MetaPreview>, String> {
+    let filters = filters.unwrap_or_default();
+    let filter = |name: &str| filters.get(name).map(String::as_str).filter(|v| !v.is_empty());
     let addon = {
         let store = state.addons.read().await;
         store.get(&base_url).cloned()
@@ -369,12 +376,25 @@ async fn addon_catalog(
     if addon.base_url == anime_catalog::BASE_URL {
         return state
             .anime
-            .catalog(search.as_deref(), genre.as_deref(), sort.as_deref(), skip.unwrap_or(0))
+            .catalog(
+                search.as_deref(),
+                sort.as_deref(),
+                skip.unwrap_or(0),
+                anime_catalog::Filters {
+                    genre: genre.as_deref(),
+                    status: filter("status"),
+                    format: filter("format"),
+                    season: filter("season"),
+                    day: filter("day"),
+                },
+            )
             .await
             .map_err(|err| format!("{err:#}"));
     }
 
-    let query = addons::CatalogQuery { search, genre, sort, skip: skip.unwrap_or(0) };
+    let mut extra: Vec<(String, String)> = filters.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
+    extra.sort(); // stable URLs, so add-on caches hit
+    let query = addons::CatalogQuery { search, genre, sort, skip: skip.unwrap_or(0), extra };
     addons::fetch_catalog(&addon.base_url, &ty, &id, &query)
         .await
         .map_err(|err| format!("{err:#}"))
@@ -412,7 +432,7 @@ async fn search_all(state: tauri::State<'_, AppState>, query: String) -> Result<
             let metas = if catalog.base_url == japan_catalog::BASE_URL {
                 Ok(japan.catalog(&catalog.id, Some(&query), None, None, 0).await)
             } else if catalog.base_url == anime_catalog::BASE_URL {
-                anime.catalog(Some(&query), None, None, 0).await
+                anime.catalog(Some(&query), None, 0, Default::default()).await
             } else {
                 let request = addons::CatalogQuery { search: Some(query), ..Default::default() };
                 match tokio::time::timeout(
@@ -436,7 +456,16 @@ async fn search_all(state: tauri::State<'_, AppState>, query: String) -> Result<
         }
     }
     groups.sort_by_key(|(index, _)| *index); // add-on order, as in Discover
-    Ok(groups.into_iter().map(|(_, g)| g).collect())
+    // A title found by several catalogs shows once, in the first group.
+    let mut seen = addons::SeenTitles::default();
+    Ok(groups
+        .into_iter()
+        .map(|(_, mut group)| {
+            group.metas.retain(|meta| seen.first(meta));
+            group
+        })
+        .filter(|group| !group.metas.is_empty())
+        .collect())
 }
 
 /// Built-in anime catalog: the episode list again with stills `addon_meta`
@@ -481,6 +510,8 @@ async fn addon_meta(
     let mut description = None;
     while let Some(joined) = tasks.join_next().await {
         let Ok(Ok(meta)) = joined else { continue };
+        // Count each episode once, whichever add-on it came from.
+        let meta = meta.normalized();
         // Movies have no episodes: keep any answer's synopsis regardless.
         if description.is_none() {
             description = meta.description.clone();
@@ -534,6 +565,8 @@ async fn addon_streams(
     // Torrents first: they are the ones we can mine, and they stream through
     // the local engine rather than an expiring third-party URL.
     streams.sort_by_key(|stream| stream.kind != jp_tv_core::StreamKind::Torrent);
+    // The same release found by several add-ons: list it once.
+    let streams = addons::dedupe_streams(streams);
 
     Ok(StreamResults { streams, errors })
 }
@@ -816,6 +849,12 @@ async fn prepare_subtitles(
 
 // -------------------------------------------------------------- subtitles ---
 
+/// Whether this copy of the app has a TMDB key built in.
+#[tauri::command]
+fn tmdb_builtin() -> bool {
+    jp_tv_core::tmdb::builtin_key().is_some()
+}
+
 #[tauri::command]
 async fn get_settings(state: tauri::State<'_, AppState>) -> Result<AppSettings, String> {
     Ok(state.settings.read().await.clone())
@@ -833,6 +872,7 @@ async fn save_settings(state: tauri::State<'_, AppState>, mut settings: AppSetti
     }
     let bytes = serde_json::to_vec_pretty(&settings).map_err(|err| err.to_string())?;
     std::fs::write(state.settings_path(), bytes).map_err(|err| err.to_string())?;
+    state.japan.set_tmdb_key(settings.tmdb_api_key.clone());
     *state.settings.write().await = settings;
     // Second-subtitle sources were picked under the old settings (e.g.
     // "nothing found" before machine translation was turned on): pick again.
@@ -1776,6 +1816,7 @@ pub fn run() {
             let dictionaries = Arc::new(DictionaryStore::open(&data_dir.join("dictionaries.db"))?);
             let settings = AppSettings::load(&data_dir.join("settings.json"));
             let japan = JapanCatalog::open(japan_catalog::cache_path(&data_dir));
+            japan.set_tmdb_key(settings.tmdb_api_key.clone());
             let anime = AnimeCatalog::open(anime_catalog::cache_path(&data_dir));
             let identities = std::fs::read(data_dir.join("identities.json"))
                 .ok()
@@ -1819,6 +1860,7 @@ pub fn run() {
             player_cues,
             player_set_tracks,
             player_log,
+            tmdb_builtin,
             player_load_subtitles,
             player_mine,
             close_player,

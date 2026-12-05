@@ -20,6 +20,7 @@ pub mod subtitle_repo;
 pub mod furigana;
 pub mod study_card;
 pub mod secondary;
+pub mod tmdb;
 pub mod translate;
 pub mod subtitle_sources;
 pub mod subtitles;

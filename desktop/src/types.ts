@@ -16,6 +16,8 @@ export type CatalogEntry = {
   pageable: boolean;
   /** Orders the add-on supports via a `sort` extra (first = default). */
   sorts: string[];
+  /** Other menus (season, air day, year…): an extra with fixed values. */
+  filters: { name: string; options: string[]; required: boolean }[];
 };
 
 export type SearchGroup = { catalog: CatalogEntry; metas: MetaPreview[] };

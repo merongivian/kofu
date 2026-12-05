@@ -274,6 +274,33 @@ nav {
   color: #ff9cab;
 }
 
+.app-alert {
+  position: fixed;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 60;
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  width: max-content;
+  max-width: min(560px, calc(100vw - 32px));
+  margin: 0;
+  background: #2a1218;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+.app-alert-close {
+  flex-shrink: 0;
+  padding: 0 2px;
+  color: inherit;
+  background: none;
+  opacity: 0.7;
+  font-size: 12px;
+}
+.app-alert-close:hover {
+  opacity: 1;
+}
+
 .banner.notice {
   background: rgba(53, 208, 186, 0.08);
   border-color: rgba(53, 208, 186, 0.25);
@@ -3178,4 +3205,100 @@ div.gloss {
   font-size: 12px;
   letter-spacing: 0.04em;
   padding: 1px 7px;
+}
+
+/* ---------- built-in anime catalog: view chips + genre ---------- */
+
+.anime-filters {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  margin-bottom: 18px;
+}
+
+.anime-filters-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.chip-row {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.view-chip,
+.day-chip {
+  white-space: nowrap;
+  color: var(--muted);
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  transition: color 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+}
+
+.view-chip {
+  padding: 7px 14px;
+  font-size: 13px;
+}
+
+.day-chip {
+  padding: 5px 11px;
+  font-size: 12px;
+}
+
+.view-chip:hover,
+.day-chip:hover {
+  color: var(--text);
+  border-color: #2a3345;
+}
+
+.view-chip.on,
+.day-chip.on {
+  background: var(--accent-soft);
+  border-color: rgba(124, 108, 255, 0.42);
+  color: #cfc9ff;
+}
+
+.chip-row.sub {
+  padding-left: 2px;
+}
+
+.view-chip:disabled {
+  opacity: 0.4;
+  cursor: default;
+}
+
+.view-chip:disabled:hover {
+  color: var(--muted);
+  border-color: var(--border);
+}
+
+/* All | Series | Movies */
+.segmented {
+  display: inline-flex;
+  padding: 3px;
+  border-radius: 10px;
+  background: var(--card);
+  border: 1px solid var(--border);
+}
+
+.segmented button {
+  padding: 6px 16px;
+  border-radius: 7px;
+  font-size: 13px;
+  color: var(--muted);
+  background: transparent;
+  transition: color 0.14s ease, background 0.14s ease;
+}
+
+.segmented button:hover {
+  color: var(--text);
+}
+
+.segmented button.on {
+  background: var(--accent-soft);
+  color: #cfc9ff;
 }
