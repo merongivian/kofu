@@ -1036,6 +1036,13 @@ async fn subtitle_furigana(
     .map_err(|err| err.to_string())
 }
 
+/// Player-side events for the playback diagnostics log.
+#[tauri::command]
+async fn player_log(state: tauri::State<'_, AppState>, id: String, message: String) -> Result<(), String> {
+    session(&state, &id).await?.log(&message);
+    Ok(())
+}
+
 #[tauri::command]
 async fn player_cues(state: tauri::State<'_, AppState>, id: String) -> Result<Vec<Cue>, String> {
     Ok(session(&state, &id).await?.cues().await)
@@ -1811,6 +1818,7 @@ pub fn run() {
             open_player,
             player_cues,
             player_set_tracks,
+            player_log,
             player_load_subtitles,
             player_mine,
             close_player,

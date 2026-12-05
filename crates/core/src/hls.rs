@@ -33,9 +33,11 @@ pub const SEGMENT_SECS: f64 = 4.0;
 const LOOKAHEAD_SEGMENTS: usize = 3;
 const SEGMENT_WAIT: Duration = Duration::from_secs(120);
 /// ffmpeg encodes at full speed until this far ahead of the player, then is
-/// suspended until the player gets within `RESUME_AHEAD` (Unix; elsewhere it
-/// just runs to the end). ffmpeg's own `-readrate` limiter was dropped: in
-/// ffmpeg 9 it can sleep forever mid-file, freezing playback.
+/// stopped, and a new one starts where it left off once the player gets
+/// within `RESUME_AHEAD`. (Pausing it with SIGSTOP instead broke macOS's
+/// hardware encoder: on resume VideoToolbox failed with -17691 and ffmpeg
+/// quit.) ffmpeg's own `-readrate` limiter was dropped: in ffmpeg 9 it can
+/// sleep forever mid-file, freezing playback.
 const MAX_AHEAD: usize = 60;
 const RESUME_AHEAD: usize = 30;
 
@@ -113,7 +115,15 @@ impl HlsServer {
             encoder,
             dir,
             port: self.port,
+            log: self.root.with_file_name("playback.log"),
+            opened: Instant::now(),
         });
+        session.log(&format!(
+            "open \"{}\" duration {:.1}s source {}",
+            session.title,
+            session.info.duration,
+            if session.source.starts_with("http") { "stream" } else { "file" }
+        ));
         self.sessions.write().await.insert(id, session.clone());
 
         // Keep the encoder a few minutes ahead of the player, no more.
@@ -123,7 +133,7 @@ impl HlsServer {
                 tokio::time::sleep(Duration::from_secs(1)).await;
                 let Some(session) = weak.upgrade() else { break };
                 let mut state = session.state.lock().await;
-                session.throttle(&mut state);
+                session.maintain(&mut state).await;
             }
         });
         Ok(session)
@@ -161,6 +171,9 @@ pub struct HlsSession {
     dir: PathBuf,
     port: u16,
     state: Mutex<SessionState>,
+    /// Shared playback diagnostics log (data dir), kept after the session.
+    log: PathBuf,
+    opened: Instant,
 }
 
 struct SessionState {
@@ -179,25 +192,9 @@ struct SessionState {
 struct Job {
     child: Child,
     start: usize,
-    /// Stopped by `throttle` (SIGSTOP) until the player catches up.
-    suspended: bool,
-}
-
-impl Job {
-    /// Pause or resume the ffmpeg process.
-    fn suspend(&mut self, suspend: bool) {
-        if self.suspended == suspend {
-            return;
-        }
-        #[cfg(unix)]
-        if let Some(pid) = self.child.id() {
-            let signal = if suspend { libc::SIGSTOP } else { libc::SIGCONT };
-            // SAFETY: sending a signal to our own child process.
-            if unsafe { libc::kill(pid as libc::pid_t, signal) } == 0 {
-                self.suspended = suspend;
-            }
-        }
-    }
+    /// No longer running and already dealt with: stopped far enough ahead
+    /// of the player, or exited and logged. Restarted from its frontier.
+    parked: bool,
 }
 
 /// What the frontend needs to drive the player.
@@ -230,6 +227,24 @@ impl HlsSession {
             subtitle: state.subtitle,
             external_subtitles: state.external.is_some(),
             encoder: self.encoder.clone(),
+        }
+    }
+
+    /// Append a line to the playback diagnostics log.
+    pub fn log(&self, message: &str) {
+        use std::io::Write;
+        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
+        let line = format!(
+            "{now} {} +{:.1}s {message}\n",
+            self.id,
+            self.opened.elapsed().as_secs_f64()
+        );
+        // Start over once it gets big; it's only for diagnosing.
+        if std::fs::metadata(&self.log).map(|m| m.len() > 2_000_000).unwrap_or(false) {
+            let _ = std::fs::remove_file(&self.log);
+        }
+        if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(&self.log) {
+            let _ = file.write_all(line.as_bytes());
         }
     }
 
@@ -311,20 +326,43 @@ impl HlsSession {
         subtitles::merge(lists)
     }
 
-    /// Suspend ffmpeg when it's far ahead of the player, resume it when the
-    /// player gets close (or asks for something not encoded yet).
-    fn throttle(&self, state: &mut SessionState) {
+    /// Keep the encoder the right distance ahead of the player: stop it when
+    /// it's far ahead, start a new one where it stopped when the player gets
+    /// close, and pick up straight away after a crash.
+    async fn maintain(&self, state: &mut SessionState) {
         let dir = self.generation_dir(state.generation);
         let wanted = state.wanted;
         let Some(job) = state.job.as_mut() else { return };
         if wanted < job.start {
             return; // a restart for this request is coming
         }
-        let ahead = self.frontier(&dir, job.start).saturating_sub(wanted);
-        if !job.suspended && ahead > MAX_AHEAD {
-            job.suspend(true);
-        } else if job.suspended && ahead < RESUME_AHEAD {
-            job.suspend(false);
+        if !job.parked {
+            if let Ok(Some(status)) = job.child.try_wait() {
+                job.parked = true;
+                let frontier = self.frontier(&dir, job.start);
+                self.log(&format!("encoder from seg {} exited ({status}), frontier seg {frontier}", job.start));
+                self.drop_cut_short(&dir, frontier);
+            } else {
+                let frontier = self.frontier(&dir, job.start);
+                if frontier.saturating_sub(wanted) > MAX_AHEAD {
+                    let _ = job.child.start_kill();
+                    job.parked = true;
+                    self.log(&format!("encoder parked at seg {frontier}, player at seg {wanted}"));
+                }
+                return;
+            }
+        }
+        // Parked: carry on from its frontier once the player is close (not
+        // after an encoder that failed without getting anywhere: no loops).
+        let frontier = self.frontier(&dir, job.start);
+        if frontier > job.start
+            && frontier < self.segment_count
+            && wanted <= frontier
+            && frontier - wanted < RESUME_AHEAD
+        {
+            if let Err(err) = self.start_job(state, frontier).await {
+                self.log(&format!("encoder restart failed: {err:#}"));
+            }
         }
     }
 
@@ -349,7 +387,7 @@ impl HlsSession {
             let mut state = self.state.lock().await;
             if state.generation == generation {
                 state.wanted = n;
-                self.throttle(&mut state);
+                self.maintain(&mut state).await;
             }
         }
 
@@ -362,12 +400,34 @@ impl HlsSession {
                 if state.generation != generation {
                     bail!("stale playlist");
                 }
-                state.wanted = n;
-                self.throttle(&mut state);
+                // The player has since asked for something else (a seek):
+                // give up on this one unless the encoder is heading here
+                // anyway, so a stale request can't hold up the new spot or
+                // pull the encoder back.
+                if state.wanted != n {
+                    let covered = state
+                        .job
+                        .as_ref()
+                        .is_some_and(|job| n >= job.start && n <= self.frontier(&dir, job.start) + LOOKAHEAD_SEGMENTS);
+                    if !covered {
+                        bail!("superseded by a request for segment {}", state.wanted);
+                    }
+                }
+                self.maintain(&mut state).await;
                 let restart = match state.job.as_mut() {
                     None => true,
+                    Some(job) if job.parked => {
+                        if job.start == n && self.frontier(&dir, n) == n {
+                            bail!("ffmpeg failed: {}", self.log_tail());
+                        }
+                        true
+                    }
                     Some(job) => match job.child.try_wait() {
                         Ok(Some(status)) => {
+                            job.parked = true;
+                            let (start, frontier) = (job.start, self.frontier(&dir, job.start));
+                            self.log(&format!("encoder from seg {start} exited ({status}), frontier seg {frontier}"));
+                            self.drop_cut_short(&dir, frontier);
                             if path.exists() {
                                 return Ok(path);
                             }
@@ -378,7 +438,14 @@ impl HlsSession {
                         }
                         _ => {
                             let frontier = self.frontier(&dir, job.start);
-                            n < job.start || n > frontier + LOOKAHEAD_SEGMENTS
+                            let far = n < job.start || n > frontier + LOOKAHEAD_SEGMENTS;
+                            if far {
+                                self.log(&format!(
+                                    "seek to seg {n} outside encoder range (from seg {}, frontier seg {frontier})",
+                                    job.start
+                                ));
+                            }
+                            far
                         }
                     },
                 };
@@ -405,7 +472,7 @@ impl HlsSession {
 
         let mut cmd = tokio::process::Command::new(media::ffmpeg_binary());
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
-        // Full speed; `throttle` keeps it from running far ahead.
+        // Full speed; `maintain` keeps it from running far ahead.
         if n > 0 {
             cmd.args(["-ss", &offset]);
         }
@@ -446,8 +513,34 @@ impl HlsSession {
         let child = cmd
             .spawn()
             .with_context(|| format!("launching {} — is ffmpeg installed?", media::ffmpeg_binary()))?;
-        state.job = Some(Job { child, start: n, suspended: false });
+        state.job = Some(Job { child, start: n, parked: false });
+        self.log(&format!("encoder start at seg {n} ({start:.0}s)"));
         Ok(())
+    }
+
+    /// An encoder that stops early (the stream ended or broke mid-file)
+    /// still writes its last segment, cut short. Played as is, the picture
+    /// freezes for the missing part; delete it so it gets encoded again.
+    fn drop_cut_short(&self, dir: &Path, frontier: usize) {
+        let Some(last) = frontier.checked_sub(1) else { return };
+        if frontier >= self.segment_count {
+            return; // the real end of the video
+        }
+        let Ok(list) = std::fs::read_to_string(dir.join("job.m3u8")) else { return };
+        let name = format!("seg{last}.ts");
+        let mut length = None;
+        let mut pending = None;
+        for line in list.lines() {
+            if let Some(value) = line.strip_prefix("#EXTINF:") {
+                pending = value.trim_end_matches(',').split(',').next().and_then(|v| v.parse::<f64>().ok());
+            } else if line.trim() == name {
+                length = pending;
+            }
+        }
+        if let Some(length) = length.filter(|l| *l < SEGMENT_SECS - 0.25) {
+            self.log(&format!("seg {last} cut short ({length:.2}s), dropped to re-encode"));
+            let _ = std::fs::remove_file(dir.join(name));
+        }
     }
 
     fn log_tail(&self) -> String {

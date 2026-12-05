@@ -55,6 +55,8 @@ type Hover = {
 };
 
 const MINE_KEY = "b";
+/** Half the seek thumb's width: where the seek bar's track starts and ends. */
+const SEEK_INSET = 7;
 const FURIGANA_KEY = "r";
 const FURIGANA_STORAGE = "kotoba.furigana";
 const SECONDARY_KEY = "s";
@@ -177,6 +179,8 @@ export default function Player({
   /** Subtitle timing: shown at cue.start × scale + offset (scale fixes fps drift). */
   const [offset, setOffset] = useState(0);
   const [scale, setScale] = useState(1);
+  /** What last changed the timing, for the playback log. */
+  const timingCause = useRef("start");
   const [syncPanel, setSyncPanel] = useState(false);
   const [syncing, setSyncing] = useState(false);
   /** 0..1 while the audio for auto-sync is being read (downloaded). */
@@ -186,6 +190,27 @@ export default function Player({
   const [time, setTime] = useState(0);
   const [paused, setPaused] = useState(true);
   const [buffering, setBuffering] = useState(true);
+  /** Seek bar position while dragging; the video only jumps on release. */
+  const [scrub, setScrub] = useState<number | null>(null);
+  const scrubRef = useRef<number | null>(null);
+  const seekBarRef = useRef<HTMLDivElement>(null);
+  /** Mouse over the seek bar: where (px) and the time there. */
+  const [seekHover, setSeekHover] = useState<{ x: number; time: number } | null>(null);
+  /** Time under a mouse x on the seek bar. The track spans the thumb's travel
+   * (SEEK_INSET from each end), like the native range input underneath. */
+  const seekPoint = (clientX: number) => {
+    const bar = seekBarRef.current;
+    if (!bar || !session.duration) return null;
+    const rect = bar.getBoundingClientRect();
+    const span = Math.max(1, rect.width - 2 * SEEK_INSET);
+    const fraction = Math.min(1, Math.max(0, (clientX - rect.left - SEEK_INSET) / span));
+    return { x: SEEK_INSET + fraction * span, time: fraction * session.duration };
+  };
+  /** Pixel x on the seek bar for a time. */
+  const seekX = (value: number) => {
+    const width = seekBarRef.current?.clientWidth ?? 0;
+    return SEEK_INSET + (Math.min(value, session.duration) / (session.duration || 1)) * Math.max(1, width - 2 * SEEK_INSET);
+  };
   const [fullscreen, setFullscreen] = useState(false);
   const [controls, setControls] = useState(true);
   const [pauseOnHover, setPauseOnHover] = useState(true);
@@ -304,6 +329,77 @@ export default function Player({
     frame = requestAnimationFrame(tick);
     return () => cancelAnimationFrame(frame);
   }, []);
+
+  /** Parts of the video already loaded, [start, end] in seconds, for the seek bar. */
+  const [loaded, setLoaded] = useState<[number, number][]>([]);
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const update = () => {
+      const ranges: [number, number][] = [];
+      for (let i = 0; i < video.buffered.length; i++) ranges.push([video.buffered.start(i), video.buffered.end(i)]);
+      setLoaded((current) =>
+        current.length === ranges.length &&
+        current.every(([a, b], i) => Math.abs(a - ranges[i][0]) < 0.5 && Math.abs(b - ranges[i][1]) < 0.5)
+          ? current
+          : ranges,
+      );
+    };
+    const events = ["progress", "timeupdate", "seeked", "emptied", "loadeddata"];
+    for (const name of events) video.addEventListener(name, update);
+    return () => {
+      for (const name of events) video.removeEventListener(name, update);
+    };
+  }, [session.playlist_url]);
+
+  // ------------------------------------------------------ playback log --
+  // Diagnostics (data dir/playback.log): stalls, seeks and timing changes,
+  // to track down subtitles drifting out of sync.
+  const playbackLog = useCallback(
+    (message: string) => {
+      invoke("player_log", { id: session.id, message }).catch(() => {});
+    },
+    [session.id],
+  );
+
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    // Only waits long enough to see (the spinner), seeks and errors.
+    let waitingSince = 0;
+    const at = () => video.currentTime.toFixed(2);
+    const handlers: Record<string, () => void> = {
+      waiting: () => {
+        if (!waitingSince) waitingSince = performance.now();
+      },
+      seeking: () => {
+        if (!waitingSince) waitingSince = performance.now();
+        playbackLog(`seek to ${at()}`);
+      },
+      playing: () => {
+        const waited = waitingSince ? (performance.now() - waitingSince) / 1000 : 0;
+        if (waited >= 1) playbackLog(`waited ${waited.toFixed(1)}s, playing at ${at()}`);
+        waitingSince = 0;
+      },
+      seeked: () => {
+        if (video.paused) waitingSince = 0;
+      },
+      pause: () => {
+        waitingSince = 0; // a wait while paused isn't one you sit through
+      },
+      error: () => playbackLog(`video error ${video.error?.code ?? "?"} ${video.error?.message ?? ""} at ${at()}`),
+    };
+    for (const [name, handler] of Object.entries(handlers)) video.addEventListener(name, handler);
+    return () => {
+      for (const [name, handler] of Object.entries(handlers)) video.removeEventListener(name, handler);
+    };
+  }, [playbackLog, session.playlist_url]);
+
+  useEffect(() => {
+    playbackLog(
+      `subtitle timing offset ${offset.toFixed(3)} scale ${scale} (${timingCause.current}) at ${(videoRef.current?.currentTime ?? 0).toFixed(2)}`,
+    );
+  }, [offset, scale, playbackLog]);
 
   // --------------------------------------------------- online subtitles --
   const loadSubtitle = useCallback(
@@ -708,6 +804,7 @@ export default function Player({
         return;
       }
       setMining(true);
+      playbackLog(`mine line ${(cue.start * scale + offset).toFixed(2)}–${(cue.end * scale + offset).toFixed(2)} at ${video.currentTime.toFixed(2)}`);
       try {
         const outcome = await invoke<MineOutcome>("player_mine", {
           id: session.id,
@@ -725,6 +822,7 @@ export default function Player({
                 .join(" ") || null,
           },
         });
+        if (outcome.warnings.length) playbackLog(`mined with gaps: ${outcome.warnings.join("; ")}`);
         if (target) setMined((current) => new Set(current).add(target.word));
         showToast(
           outcome.warnings.length
@@ -738,7 +836,7 @@ export default function Player({
         setMining(false);
       }
     },
-    [offset, scale, secondaryPairs, session.id, showToast],
+    [offset, playbackLog, scale, secondaryPairs, session.id, showToast],
   );
 
   /** asbplayer-style: make the previous/next line start right now. */
@@ -752,6 +850,7 @@ export default function Player({
           : started[started.length - 2] ?? started[0];
       if (!target) return;
       const next = now - target.start * scale;
+      timingCause.current = `align ${direction > 0 ? "next" : "previous"} line`;
       setOffset(next);
       shiftSecondary(next - offset);
       showToast(`Subtitle offset ${next >= 0 ? "+" : ""}${next.toFixed(3)}s`);
@@ -761,6 +860,7 @@ export default function Player({
 
   const nudge = useCallback(
     (delta: number) => {
+      timingCause.current = `nudge ${delta > 0 ? "+" : ""}${delta}`;
       setOffset((current) => {
         const next = Math.round((current + delta) * 1000) / 1000;
         showToast(`Subtitle offset ${next >= 0 ? "+" : ""}${next.toFixed(3)}s`);
@@ -804,7 +904,9 @@ export default function Player({
           "subtitle_autosync",
           { id: session.id, around: video?.currentTime ?? 0 },
         );
+        playbackLog(`auto-sync: offset ${result.offset.toFixed(2)} scale ${result.scale} confidence ${result.confidence.toFixed(1)}`);
         if (result.confident) {
+          timingCause.current = "auto-sync";
           setOffset(Math.round(result.offset * 1000) / 1000);
           setScale(result.scale);
           // Second subtitles: drop manual shifts, re-sync a downloaded file.
@@ -821,7 +923,7 @@ export default function Player({
         setSyncing(false);
       }
     },
-    [session.id, showToast, syncSecondary],
+    [playbackLog, session.id, showToast, syncSecondary],
   );
 
   /** New external subtitles: reuse remembered timing, else auto-sync. */
@@ -835,6 +937,7 @@ export default function Player({
       } catch {
         saved = null;
       }
+      timingCause.current = `subtitles loaded: ${name}${saved ? ", remembered timing" : ""}`;
       if (saved) {
         setOffset(saved.offset);
         setScale(saved.scale);
@@ -1041,6 +1144,7 @@ export default function Player({
       if (view.playlist_url !== session.playlist_url) {
         resumeAt.current = videoRef.current?.currentTime ?? 0;
       }
+      timingCause.current = "track change";
       setOffset(0);
       setScale(1);
       setSubName(null);
@@ -1086,6 +1190,10 @@ export default function Player({
         }}
         onPause={() => setPaused(true)}
         onWaiting={() => setBuffering(true)}
+        onSeeking={() => setBuffering(true)}
+        onSeeked={(event) => {
+          if (event.currentTarget.readyState >= 3) setBuffering(false);
+        }}
         onPlaying={() => setBuffering(false)}
         onCanPlay={() => setBuffering(false)}
       />
@@ -1419,6 +1527,7 @@ export default function Player({
               value={Math.round(offset * 100) / 100}
               onChange={(event) => {
                 const next = Number(event.target.value) || 0;
+                timingCause.current = "typed in timing panel";
                 shiftSecondary(next - offset);
                 setOffset(next);
               }}
@@ -1441,6 +1550,7 @@ export default function Player({
             <button
               className="ghost"
               onClick={() => {
+                timingCause.current = "reset";
                 setOffset(0);
                 setScale(1);
                 setSecondaryShift(0);
@@ -1472,23 +1582,81 @@ export default function Player({
       </header>
 
       <footer className="player-bar" onClick={(event) => event.stopPropagation()}>
-        <input
+        <div
           className="player-seek"
-          type="range"
-          min={0}
-          max={session.duration}
-          step={0.1}
-          value={Math.min(time, session.duration)}
-          onChange={(event) => {
-            if (videoRef.current) videoRef.current.currentTime = Number(event.target.value);
-          }}
-        />
+          ref={seekBarRef}
+          onPointerMove={(event) => setSeekHover(seekPoint(event.clientX))}
+          onPointerLeave={() => setSeekHover(null)}
+        >
+          <div className="player-seek-track">
+            {loaded.map(([start, end]) => (
+              <span
+                key={start}
+                className="player-seek-loaded"
+                style={{
+                  left: `${(start / session.duration) * 100}%`,
+                  width: `${(Math.max(0, Math.min(end, session.duration) - start) / session.duration) * 100}%`,
+                }}
+              />
+            ))}
+            <span
+              className="player-seek-played"
+              style={{ width: `${(Math.min(scrub ?? time, session.duration) / session.duration) * 100}%` }}
+            />
+          </div>
+          {(scrub != null || seekHover) && (
+            <div
+              className="player-seek-tip"
+              style={{ left: scrub != null ? seekX(scrub) : seekHover!.x }}
+            >
+              {formatTime(scrub ?? seekHover!.time)}
+            </div>
+          )}
+          <input
+            type="range"
+            min={0}
+            max={session.duration}
+            step={0.1}
+            value={Math.min(scrub ?? time, session.duration)}
+            onPointerDown={(event) => {
+              // Our own maths, so the click lands exactly on the time shown.
+              event.preventDefault();
+              event.currentTarget.focus();
+              const place = (clientX: number) => {
+                const point = seekPoint(clientX);
+                if (!point) return;
+                scrubRef.current = point.time;
+                setScrub(point.time);
+              };
+              place(event.clientX);
+              const move = (e: PointerEvent) => place(e.clientX);
+              // Jump once, where the drag ends (even if released off the bar).
+              const release = () => {
+                window.removeEventListener("pointermove", move);
+                window.removeEventListener("pointerup", release);
+                window.removeEventListener("pointercancel", release);
+                const target = scrubRef.current;
+                scrubRef.current = null;
+                setScrub(null);
+                if (target != null && videoRef.current) videoRef.current.currentTime = target;
+              };
+              window.addEventListener("pointermove", move);
+              window.addEventListener("pointerup", release);
+              window.addEventListener("pointercancel", release);
+            }}
+            onChange={(event) => {
+              // Keyboard (arrow keys on the focused bar).
+              if (scrubRef.current == null && videoRef.current) videoRef.current.currentTime = Number(event.target.value);
+            }}
+            aria-label="Seek"
+          />
+        </div>
         <div className="player-row">
           <button className="player-btn" onClick={togglePlay} title="Play/pause (Space)">
             {paused ? "▶" : "❚❚"}
           </button>
           <span className="player-time">
-            {formatTime(time)} / {formatTime(session.duration)}
+            {formatTime(scrub ?? time)} / {formatTime(session.duration)}
           </span>
           <button
             className="player-btn mine"

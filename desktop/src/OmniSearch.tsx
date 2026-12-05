@@ -84,12 +84,10 @@ export default function OmniSearch({ inputRef, busy, onOpen, onAddTorrent, onSee
     return () => window.clearTimeout(timer);
   }, [query, torrent]);
 
-  // ⌘K / Ctrl+K anywhere, or "/" when not typing, focuses search.
+  // ⌘K / Ctrl+K anywhere focuses search.
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
-      const target = event.target as HTMLElement | null;
-      const typing = target && ["INPUT", "TEXTAREA", "SELECT"].includes(target.tagName);
-      if ((event.key === "k" && (event.metaKey || event.ctrlKey)) || (event.key === "/" && !typing)) {
+      if (event.key === "k" && (event.metaKey || event.ctrlKey)) {
         event.preventDefault();
         inputRef.current?.focus();
         inputRef.current?.select();
