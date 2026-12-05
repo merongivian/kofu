@@ -1,0 +1,3 @@
+[submodule "desktop/vendor/asbplayer"]
+	path = desktop/vendor/asbplayer
+	url = https://github.com/killergerbah/asbplayer.git

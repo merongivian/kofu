@@ -148,6 +148,17 @@ const catalogKey = (catalog: CatalogEntry) =>
 const streamKey = (stream: StreamResult) =>
   `${stream.addon_id}|${stream.info_hash ?? stream.url ?? stream.title}|${stream.file_idx ?? ""}`;
 
+/** The user's country (two letters) from the system locale ("en-NO" → NO),
+ * for where-to-watch data. */
+function userCountry(): string {
+  const tags = [Intl.DateTimeFormat().resolvedOptions().locale, ...navigator.languages];
+  for (const tag of tags) {
+    const region = tag.split(/[-_]/).find((part, index) => index > 0 && /^[A-Za-z]{2}$/.test(part));
+    if (region) return region.toUpperCase();
+  }
+  return "US";
+}
+
 const NAV = [
   { key: "discover", label: "Discover", icon: "⌕" },
   { key: "sources", label: "Sources", icon: "◈" },
@@ -182,6 +193,11 @@ export default function App() {
   const [sort, setSort] = useState<string | null>(null);
   /** Values picked in the catalog's other menus (season, air day…). */
   const [filters, setFilters] = useState<Record<string, string>>({});
+  /** EXPERIMENTAL (src-tauri/src/web_window.rs): Netflix in a Kotoba window, macOS only. */
+  const [streaming, setStreaming] = useState(false);
+  /** The open show on Netflix in this country (TMDB), with its Netflix id
+   * when Wikidata has it; null when not on Netflix here. */
+  const [netflix, setNetflix] = useState<{ id: string | null } | null>(null);
   /** The built-in anime catalog's filter bar. */
   const [animeChoice, setAnimeChoice] = useState<AnimeChoice>(DEFAULT_ANIME_CHOICE);
   const [hasMore, setHasMore] = useState(false);
@@ -786,6 +802,34 @@ export default function App() {
     </>
   );
 
+  // EXPERIMENTAL: Netflix in a Kotoba window (macOS only).
+  useEffect(() => {
+    invoke<boolean>("streaming_supported").then(setStreaming).catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    setNetflix(null);
+    if (!streaming || !selected) return;
+    let alive = true;
+    invoke<{ id: string | null } | null>("streaming_netflix", { ty: selected.type, id: selected.id, country: userCountry() })
+      .then((link) => alive && setNetflix(link))
+      .catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [selected, streaming]);
+
+  /** Netflix in its window: a title's own page (by its Netflix id), else a
+   * search for it, else the home page. */
+  const openNetflix = (title?: { id: string | null; name: string }) => {
+    const url = !title
+      ? null
+      : title.id
+        ? `https://www.netflix.com/title/${title.id}`
+        : `https://www.netflix.com/search?q=${encodeURIComponent(title.name)}`;
+    invoke("streaming_open", { url }).catch((err) => setError(String(err)));
+  };
+
   return (
     <div className="app">
       <aside className="sidebar">
@@ -808,6 +852,13 @@ export default function App() {
               {item.label}
             </button>
           ))}
+          {streaming && (
+            // EXPERIMENTAL: opens Netflix in its own Kotoba window.
+            <button className="nav-item" onClick={() => openNetflix()} title="Netflix with Kotoba's subtitles (opens a window)">
+              <span className="nav-icon">▶</span>
+              Netflix
+            </button>
+          )}
         </nav>
 
         <div className="sidebar-footer">
@@ -1206,9 +1257,21 @@ export default function App() {
                   )}
                 </div>
               </div>
-              <button className="ghost" onClick={() => setSelected(null)}>
-                Close
-              </button>
+              <div className="sheet-actions">
+                {netflix && (
+                  // EXPERIMENTAL: on Netflix in this country (TMDB) → its page there
+                  // (id from Wikidata), else its search.
+                  <button
+                    className="play"
+                    onClick={() => openNetflix({ id: netflix.id, name: selected.name.split(" · ")[0] })}
+                  >
+                    ▶ Watch on Netflix
+                  </button>
+                )}
+                <button className="ghost" onClick={() => setSelected(null)}>
+                  Close
+                </button>
+              </div>
             </header>
 
             {videos.length > 0 ? (

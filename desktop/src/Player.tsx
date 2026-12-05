@@ -11,6 +11,9 @@ import {
   type TargetWord,
   type TermGroup,
 } from "./dictionary";
+import SubtitleLines from "./overlay/SubtitleLines";
+import { hoverOffset, useLookup } from "./overlay/useLookup";
+import { cueKey, type Cue, type MineOutcome, type RubyPart } from "./overlay/types";
 
 export type Track = {
   index: number;
@@ -38,21 +41,6 @@ export type SessionView = {
   encoder: { name: string; hardware: boolean };
 };
 
-type Cue = { start: number; end: number; text: string; style: string; positioned: boolean };
-
-type MineOutcome = { card: { id: string; text: string; word?: string | null }; warnings: string[] };
-
-/** The scanned span under the mouse and its lookup. */
-type Hover = {
-  cueKey: string;
-  line: number;
-  start: number;
-  length: number;
-  left: number;
-  top: number;
-  cue: Cue;
-  result: LookupResult | null;
-};
 
 const MINE_KEY = "b";
 /** Half the seek thumb's width: where the seek bar's track starts and ends. */
@@ -100,8 +88,6 @@ function storeFlag(key: string, on: boolean) {
   }
 }
 
-/** A piece of a subtitle line, with its reading when it has kanji. */
-type RubyPart = { text: string; reading?: string };
 
 function furiganaPreference(): boolean {
   try {
@@ -159,7 +145,6 @@ type SubtitleCandidate = {
   archive: boolean;
 };
 
-const cueKey = (cue: Cue) => `${cue.start}-${cue.text}`;
 
 export default function Player({
   initial,
@@ -214,7 +199,6 @@ export default function Player({
   const [fullscreen, setFullscreen] = useState(false);
   const [controls, setControls] = useState(true);
   const [pauseOnHover, setPauseOnHover] = useState(true);
-  const [hover, setHover] = useState<Hover | null>(null);
   const [hasDictionaries, setHasDictionaries] = useState(true);
   const [mined, setMined] = useState<Set<string>>(new Set());
   const [miningWord, setMiningWord] = useState<string | null>(null);
@@ -244,9 +228,28 @@ export default function Player({
   const toastTimer = useRef<number | undefined>(undefined);
   /** Set after its definition; lets earlier callbacks trigger sync. */
   const afterSubtitlesLoadedRef = useRef<((name: string) => void) | null>(null);
-  const popupHideTimer = useRef<number | undefined>(undefined);
-  const lookupSeq = useRef(0);
-  const lastScan = useRef("");
+
+  // Dictionary hover over the subtitles (shared with the streaming-page overlay).
+  const lookupWord = useCallback((text: string) => invoke<LookupResult>("dictionary_lookup", { text }), []);
+  const {
+    hover,
+    setHover,
+    scan,
+    hide: hideLookup,
+    scheduleHide,
+    keepOpen,
+  } = useLookup({
+    stage: stageRef,
+    lookup: lookupWord,
+    hasDictionaries,
+    // A video paused by hovering the subtitles plays on when the popup closes.
+    onHide: () => {
+      if (pausedByHover.current) {
+        pausedByHover.current = false;
+        videoRef.current?.play().catch(() => {});
+      }
+    },
+  });
 
   const showToast = useCallback((text: string, error = false) => {
     setToast({ text, error });
@@ -998,72 +1001,11 @@ export default function Player({
     }, 2500);
   }, []);
 
-  // ------------------------------------------------------- dictionary hover --
-  const hideLookup = useCallback(() => {
-    window.clearTimeout(popupHideTimer.current);
-    lookupSeq.current++;
-    lastScan.current = "";
-    setHover(null);
-    if (pausedByHover.current) {
-      pausedByHover.current = false;
-      videoRef.current?.play().catch(() => {});
-    }
-  }, []);
-
-  const scheduleHide = useCallback(() => {
-    window.clearTimeout(popupHideTimer.current);
-    popupHideTimer.current = window.setTimeout(hideLookup, 300);
-  }, [hideLookup]);
-
-  const keepOpen = useCallback(() => window.clearTimeout(popupHideTimer.current), []);
-
-  /** Look up the text from the hovered character to the end of its line. */
-  const scan = useCallback(
-    (cue: Cue, lineIndex: number, line: string, charIndex: number, element: HTMLElement) => {
-      keepOpen();
-      const key = cueKey(cue);
-      const scanKey = `${key}|${lineIndex}|${charIndex}`;
-      if (lastScan.current === scanKey) return;
-      lastScan.current = scanKey;
-
-      const stage = stageRef.current?.getBoundingClientRect();
-      const rect = element.getBoundingClientRect();
-      if (!stage) return;
-      const position = {
-        left: Math.min(Math.max(rect.left - stage.left, 16), stage.width - 16),
-        top: rect.top - stage.top,
-      };
-      const base = { cueKey: key, line: lineIndex, start: charIndex, cue, ...position };
-      if (!hasDictionaries) {
-        setHover({ ...base, length: 1, result: null });
-        return;
-      }
-
-      const seq = ++lookupSeq.current;
-      const text = [...line].slice(charIndex).join("");
-      invoke<LookupResult>("dictionary_lookup", { text })
-        .then((result) => {
-          if (seq !== lookupSeq.current) return;
-          if (!result.groups.length && !result.kanji.length) {
-            setHover(null); // punctuation, unknown text
-            return;
-          }
-          setHover({ ...base, length: result.groups[0]?.source_len ?? 1, result });
-        })
-        .catch(() => {});
-    },
-    [hasDictionaries, keepOpen],
-  );
-
   const mineWord = useCallback(
     async (group: TermGroup) => {
       if (!hover) return;
       setMiningWord(`${group.expression}|${group.reading}`);
-      // Where the word sits in the cue's text (lines joined by \n), so the
-      // study card quizzes exactly what was looked up.
-      const lines = hover.cue.text.split("\n");
-      const start =
-        lines.slice(0, hover.line).reduce((sum, line) => sum + [...line].length + 1, 0) + hover.start;
+      const start = hoverOffset(hover);
       // The backend keeps the whole entry: all dictionaries, frequency, pitch, kanji.
       await mine(hover.cue, {
         word: group.expression,
@@ -1213,59 +1155,12 @@ export default function Player({
           }}
           onMouseLeave={scheduleHide}
         >
-          {active.map((cue) => {
-            const key = cueKey(cue);
-            return (
-              <div key={key} className="subtitle-cue">
-                {cue.text.split("\n").map((line, lineIndex) => {
-                  // One span per character (hover lookup scans from it).
-                  const char = (value: string, index: number) => {
-                    const lit =
-                      hover?.cueKey === key &&
-                      hover.line === lineIndex &&
-                      index >= hover.start &&
-                      index < hover.start + hover.length;
-                    return (
-                      <span
-                        key={index}
-                        className={`sub-char${lit ? " lit" : ""}`}
-                        onMouseEnter={(event) => scan(cue, lineIndex, line, index, event.currentTarget)}
-                      >
-                        {value}
-                      </span>
-                    );
-                  };
-                  const parts = furigana ? rubies.get(line) : undefined;
-                  if (!parts) {
-                    return (
-                      <div key={lineIndex} className="subtitle-line">
-                        {[...line].map(char)}
-                      </div>
-                    );
-                  }
-                  let offset = 0;
-                  return (
-                    <div key={lineIndex} className="subtitle-line">
-                      {parts.map((part, partIndex) => {
-                        const start = offset;
-                        const chars = [...part.text];
-                        offset += chars.length;
-                        const spans = chars.map((value, i) => char(value, start + i));
-                        return part.reading ? (
-                          <ruby key={partIndex}>
-                            {spans}
-                            <rt>{part.reading}</rt>
-                          </ruby>
-                        ) : (
-                          spans
-                        );
-                      })}
-                    </div>
-                  );
-                })}
-              </div>
-            );
-          })}
+          <SubtitleLines
+            cues={active}
+            rubies={furigana ? rubies : null}
+            lit={hover}
+            onScan={scan}
+          />
         </div>
       )}
 

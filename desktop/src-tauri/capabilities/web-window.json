@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "web-window",
+  "description": "EXPERIMENTAL (src/web_window.rs): streaming sites in the streaming window may call the overlay's commands (kotoba-web plugin) and nothing else.",
+  "windows": ["streaming"],
+  "remote": { "urls": ["https://*.netflix.com"] },
+  "permissions": ["kotoba-web:default"]
+}

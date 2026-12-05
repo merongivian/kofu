@@ -128,6 +128,8 @@ pub struct JapanCatalog {
     tmdb_searches: Mutex<std::collections::HashMap<String, (std::time::Instant, Arc<Vec<tmdb::Found>>)>>,
     /// TVmaze's changes were checked since the app opened.
     tvmaze_checked: std::sync::atomic::AtomicBool,
+    /// Netflix ids found on Wikidata, by catalog id (None: it has none).
+    netflix_ids: Mutex<std::collections::HashMap<String, Option<String>>>,
 }
 
 /// TMDB's lists are refreshed on launch unless this recent.
@@ -233,6 +235,7 @@ impl JapanCatalog {
             tmdb_key: std::sync::RwLock::new(None),
             tmdb_searches: Mutex::new(Default::default()),
             tvmaze_checked: std::sync::atomic::AtomicBool::new(false),
+            netflix_ids: Mutex::new(Default::default()),
         })
     }
 
@@ -750,17 +753,50 @@ impl JapanCatalog {
     /// torrents by name. From TMDB; empty without a key or a match.
     pub async fn titles(&self, ty: &str, id: &str) -> Vec<String> {
         let Some(tmdb) = self.tmdb() else { return Vec::new() };
-        let found = if let Some(rest) = id.strip_prefix("tmdb:") {
-            rest.split(':').next().and_then(|n| n.parse().ok()).map(|n| {
-                (if ty == "movie" { tmdb::Kind::Movie } else { tmdb::Kind::Tv }, n)
-            })
-        } else if id.starts_with("tt") {
-            tmdb.find_imdb(id.split(':').next().unwrap_or(id)).await.ok().flatten()
-        } else {
-            None
-        };
-        match found {
+        match tmdb_entry(&tmdb, ty, id).await {
             Some((kind, tmdb_id)) => tmdb.titles(kind, tmdb_id).await.unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
+    /// A title's Netflix id (as in netflix.com/title/<id>), from Wikidata's
+    /// open data (property P1874), found by IMDb id. None when Wikidata
+    /// doesn't have one.
+    pub async fn netflix_id(&self, ty: &str, id: &str) -> Option<String> {
+        let key = id.split(':').take(2).collect::<Vec<_>>().join(":");
+        if let Some(known) = self.netflix_ids.lock().await.get(&key) {
+            return known.clone();
+        }
+        let imdb = if id.starts_with("tt") {
+            Some(id.split(':').next().unwrap_or(id).to_string())
+        } else {
+            match (self.tmdb(), id.strip_prefix("tmdb:").and_then(|rest| rest.split(':').next()?.parse().ok())) {
+                (Some(tmdb), Some(tmdb_id)) => {
+                    let kind = if ty == "movie" { tmdb::Kind::Movie } else { tmdb::Kind::Tv };
+                    tmdb.imdb_id(kind, tmdb_id).await
+                }
+                _ => None,
+            }
+        };
+        let found = match imdb.filter(|imdb| imdb[2..].chars().all(|c| c.is_ascii_digit())) {
+            Some(imdb) => {
+                let query = format!("SELECT ?netflix WHERE {{ ?item wdt:P345 \"{imdb}\"; wdt:P1874 ?netflix. }} LIMIT 1");
+                match sparql(&query).await {
+                    Ok(rows) => rows.first().and_then(|row| binding(row, "netflix")),
+                    Err(_) => return None, // don't remember a failed lookup
+                }
+            }
+            None => None,
+        };
+        self.netflix_ids.lock().await.insert(key, found.clone());
+        found
+    }
+
+    /// Streaming services (TMDB provider ids) carrying a title in `country`.
+    pub async fn providers(&self, ty: &str, id: &str, country: &str) -> Vec<u64> {
+        let Some(tmdb) = self.tmdb() else { return Vec::new() };
+        match tmdb_entry(&tmdb, ty, id).await {
+            Some((kind, tmdb_id)) => tmdb.providers(kind, tmdb_id, country).await.unwrap_or_default(),
             None => Vec::new(),
         }
     }
@@ -818,6 +854,19 @@ fn merge_lists<'a>(base: &'a [Item], extra: &'a [Item]) -> Vec<&'a Item> {
     );
     ranked.sort_by(|a, b| a.0.total_cmp(&b.0)); // stable: ties keep base first
     ranked.into_iter().map(|(_, item)| item).collect()
+}
+
+/// TMDB's entry for a catalog id: `tmdb:<id>` directly, an IMDb id
+/// (`tt…`, episode suffix ignored) through TMDB's lookup.
+async fn tmdb_entry(tmdb: &tmdb::Tmdb, ty: &str, id: &str) -> Option<(tmdb::Kind, u64)> {
+    if let Some(rest) = id.strip_prefix("tmdb:") {
+        let kind = if ty == "movie" { tmdb::Kind::Movie } else { tmdb::Kind::Tv };
+        rest.split(':').next().and_then(|n| n.parse().ok()).map(|n| (kind, n))
+    } else if id.starts_with("tt") {
+        tmdb.find_imdb(id.split(':').next().unwrap_or(id)).await.ok().flatten()
+    } else {
+        None
+    }
 }
 
 /// Does a release year fall in one of [`FILTERS`]' eras? Unknown years don't.

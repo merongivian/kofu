@@ -19,3 +19,6 @@ Thumbs.db
 .env
 .env.*
 !.env.example
+
+# Built overlay script for streaming pages (npm run build:overlay)
+desktop/src-tauri/overlay-dist/

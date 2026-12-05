@@ -50,6 +50,12 @@ cd desktop && npm run tauri dev
 ```
 
 - mpv at `/opt/homebrew/bin/mpv` (override with `KOTOBA_MPV`).
+- asbplayer is a git submodule (`desktop/vendor/asbplayer`, pinned to a
+  release tag): after cloning run `git submodule update --init`. The streaming
+  overlay (`desktop/src/overlay`, AGPL-3.0, see its NOTICE.md) bundles its
+  site scripts: `npm run build:overlay`. To update: `git -C
+  desktop/vendor/asbplayer fetch --tags && git -C desktop/vendor/asbplayer
+  checkout vX.Y.Z`, rebuild the overlay, test, commit the new pointer.
 - TMDB key: the app's own key is the `APP_KEY` constant in
   `crates/core/src/tmdb.rs` (committed, as Jellyfin/Kodi/MediaElch do). The
   `KOTOBA_TMDB_KEY` environment variable at build time replaces it, and a key

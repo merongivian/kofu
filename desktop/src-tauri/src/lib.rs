@@ -17,6 +17,8 @@ use jp_tv_core::{
 };
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
+
+mod web_window;
 use tokio::sync::{Mutex, OnceCell, RwLock};
 
 struct AppState {
@@ -1160,16 +1162,9 @@ async fn player_load_subtitles(
 }
 
 #[tauri::command]
-async fn player_mine(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-    id: String,
-    mut line: LineSelection,
-) -> Result<MineOutcome, String> {
-    let session = session(&state, &id).await?;
-
-    // Word cards keep the whole lookup: every dictionary's definitions,
-    // frequencies, pitch, and every kanji in the word.
+/// Word cards keep the whole lookup: every dictionary's definitions,
+/// frequencies, pitch, and every kanji in the word.
+async fn with_word_details(state: &AppState, line: &mut LineSelection) -> Result<(), String> {
     if let Some(target) = line.target.as_mut() {
         if let Some(entry) = target.entry.take() {
             let store = state.dictionaries.clone();
@@ -1186,6 +1181,78 @@ async fn player_mine(
             target.details = Some(details);
         }
     }
+    Ok(())
+}
+
+/// A screenshot or audio clip captured by a web page (base64).
+#[derive(serde::Deserialize)]
+struct CapturedFile {
+    base64: String,
+    /// "jpg", "png", "webm", "mp3"…
+    extension: String,
+}
+
+impl CapturedFile {
+    fn decode(self) -> Result<mining::Captured, String> {
+        use base64::Engine;
+        // Tolerate a data: URL prefix.
+        let data = self.base64.split_once(',').map_or(self.base64.as_str(), |(_, d)| d);
+        let bytes = base64::engine::general_purpose::STANDARD.decode(data).map_err(|err| format!("bad base64: {err}"))?;
+        Ok(mining::Captured { bytes, extension: self.extension })
+    }
+}
+
+/// Mine a line from a page outside Kotoba's player (a streaming site in the
+/// web window, later the browser extension): its media was captured there.
+#[tauri::command]
+async fn web_mine(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    line: LineSelection,
+    image: Option<CapturedFile>,
+    audio: Option<CapturedFile>,
+    title: Option<String>,
+) -> Result<MineOutcome, String> {
+    mine_captured_line(&app, &state, line, image, audio, title).await
+}
+
+async fn mine_captured_line<R: tauri::Runtime>(
+    app: &tauri::AppHandle<R>,
+    state: &AppState,
+    mut line: LineSelection,
+    image: Option<CapturedFile>,
+    audio: Option<CapturedFile>,
+    title: Option<String>,
+) -> Result<MineOutcome, String> {
+    with_word_details(state, &mut line).await?;
+    let image = image.map(CapturedFile::decode).transpose()?;
+    let audio = audio.map(CapturedFile::decode).transpose()?;
+    let outcome = mining::mine_captured(line, image, audio, &state.media_dir(), title)
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+    let mut store = state.mining.lock().await;
+    store.cards.push(outcome.card.clone());
+    store.save(&state.cards_path()).map_err(|err| format!("saving card: {err:#}"))?;
+    let _ = app.emit("mined-card", &outcome);
+    Ok(outcome)
+}
+
+/// Subtitle file text (ASS, SRT, WebVTT, TTML) → timed lines, for pages
+/// that fetch subtitles themselves (streaming sites).
+#[tauri::command]
+fn subtitles_parse(content: String) -> Vec<Cue> {
+    subtitles::parse(&content)
+}
+
+#[tauri::command]
+async fn player_mine(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    id: String,
+    mut line: LineSelection,
+) -> Result<MineOutcome, String> {
+    let session = session(&state, &id).await?;
+    with_word_details(&state, &mut line).await?;
     let video = session
         .info
         .video
@@ -1844,7 +1911,9 @@ pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(web_window::plugin()) // experimental, see web_window.rs
         .setup(|app| {
+            web_window::setup(app); // experimental, see web_window.rs
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
             let translator = jp_tv_core::translate::Translator::new(data_dir.join("translations"));
@@ -1917,6 +1986,12 @@ pub fn run() {
             player_cues,
             player_set_tracks,
             player_log,
+            web_mine,
+            subtitles_parse,
+            // EXPERIMENTAL: Netflix in a Kotoba window (macOS), see web_window.rs
+            web_window::streaming_supported,
+            web_window::streaming_open,
+            web_window::streaming_netflix,
             tmdb_builtin,
             player_load_subtitles,
             player_mine,

@@ -19,11 +19,14 @@ pub struct Cue {
     pub positioned: bool,
 }
 
-/// Parse ASS/SSA, SRT or WebVTT, sniffed from the content.
+/// Parse ASS/SSA, SRT, WebVTT or TTML (IMSC/DFXP, what streaming services
+/// serve), sniffed from the content.
 pub fn parse(content: &str) -> Vec<Cue> {
     let content = content.trim_start_matches('\u{feff}');
     let mut cues = if content.contains("[Events]") || content.contains("Dialogue:") {
         parse_ass(content)
+    } else if is_ttml(content) {
+        parse_ttml(content)
     } else {
         parse_srt_like(content)
     };
@@ -260,5 +263,250 @@ mod tests {
         let a = parse(ASS);
         let merged = merge([a.clone(), a]);
         assert_eq!(merged.len(), 2);
+    }
+}
+
+// ------------------------------------------------------------------ ttml ---
+
+/// TTML documents start with a `<tt` root (after an optional XML prolog).
+fn is_ttml(content: &str) -> bool {
+    let head: String = content.chars().take(2000).collect();
+    head.contains("<tt ") || head.contains("<tt>") || head.contains(":tt ")
+}
+
+/// TTML (IMSC 1.x, DFXP): each `<p begin end>` is a cue; `<br/>` breaks
+/// lines; ruby annotations (`tts:ruby="text"`) are left out, the base text
+/// kept, since Kotoba draws its own furigana.
+fn parse_ttml(content: &str) -> Vec<Cue> {
+    let rate = |name: &str| attribute(content.split('>').find(|t| t.contains("<tt")).unwrap_or(""), name);
+    let tick_rate = rate("tickRate").and_then(|v| v.parse::<f64>().ok()).unwrap_or(10_000_000.0);
+    let frame_rate = rate("frameRate").and_then(|v| v.parse::<f64>().ok()).unwrap_or(30.0);
+    let time = |value: String| parse_ttml_time(&value, tick_rate, frame_rate);
+
+    let mut cues = Vec::new();
+    let mut rest = content;
+    while let Some(open) = find_tag(rest, "p") {
+        rest = &rest[open..];
+        let Some(tag_end) = rest.find('>') else { break };
+        let tag = &rest[..tag_end];
+        let self_closing = tag.ends_with('/');
+        let body_start = tag_end + 1;
+        let body_end = if self_closing { body_start } else { closing_p(&rest[body_start..]).map_or(rest.len(), |e| body_start + e) };
+        let body = &rest[body_start..body_end];
+        let (Some(start), Some(end)) = (attribute(tag, "begin").and_then(&time), attribute(tag, "end").and_then(&time)) else {
+            rest = &rest[body_end..];
+            continue;
+        };
+        let text = ttml_text(body);
+        if !text.is_empty() && end > start {
+            cues.push(Cue { start, end, text, style: String::new(), positioned: false });
+        }
+        rest = &rest[body_end..];
+    }
+    cues
+}
+
+/// Start of the next `<p` element (not `<param`, `<pre`…), with or without
+/// a namespace prefix (`<tt:p`).
+fn find_tag(text: &str, name: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(at) = text[from..].find('<') {
+        let start = from + at;
+        let rest = &text[start + 1..];
+        let local = rest.split_once(':').filter(|(prefix, _)| !prefix.contains([' ', '>', '/'])).map_or(rest, |(_, l)| l);
+        if local.starts_with(name) && local[name.len()..].starts_with([' ', '>', '/', '\n', '\t', '\r']) {
+            return Some(start);
+        }
+        from = start + 1;
+    }
+    None
+}
+
+/// Where the `</p>` closing the current paragraph starts.
+fn closing_p(body: &str) -> Option<usize> {
+    let mut from = 0;
+    while let Some(at) = body[from..].find("</") {
+        let start = from + at;
+        let name = body[start + 2..].split('>').next().unwrap_or("");
+        let local = name.rsplit(':').next().unwrap_or(name).trim();
+        if local == "p" {
+            return Some(start);
+        }
+        from = start + 2;
+    }
+    None
+}
+
+/// Value of `name="…"` in a tag, with or without a namespace prefix.
+fn attribute(tag: &str, name: &str) -> Option<String> {
+    let mut from = 0;
+    while let Some(at) = tag[from..].find(name) {
+        let start = from + at;
+        let before = tag[..start].chars().last();
+        let after = &tag[start + name.len()..];
+        if before.is_none_or(|c| c == ' ' || c == ':' || c == '\n' || c == '\t') {
+            if let Some(after_eq) = after.trim_start().strip_prefix('=') {
+                let after_eq = after_eq.trim_start();
+                let quote = after_eq.chars().next()?;
+                if quote == '"' || quote == '\'' {
+                    let value = &after_eq[1..];
+                    return value.find(quote).map(|end| value[..end].to_string());
+                }
+            }
+        }
+        from = start + name.len();
+    }
+    None
+}
+
+/// Text of a paragraph: tags dropped, `<br/>` → newline, ruby readings left
+/// out, entities decoded, whitespace inside lines collapsed.
+fn ttml_text(body: &str) -> String {
+    let mut out = String::new();
+    // Depth of spans being skipped (ruby text), per open span.
+    let mut spans: Vec<bool> = Vec::new();
+    let mut rest = body;
+    while !rest.is_empty() {
+        if let Some(stripped) = rest.strip_prefix('<') {
+            let Some(end) = stripped.find('>') else { break };
+            let tag = &stripped[..end];
+            let name = tag.trim_start_matches('/').split([' ', '/', '\n', '\t']).next().unwrap_or("");
+            let local = name.rsplit(':').next().unwrap_or(name);
+            if local == "br" {
+                out.push('\n');
+            } else if local == "span" {
+                if tag.starts_with('/') {
+                    spans.pop();
+                } else if !tag.ends_with('/') {
+                    let ruby = attribute(tag, "ruby").unwrap_or_default();
+                    spans.push(ruby == "text" || ruby == "textContainer");
+                }
+            }
+            rest = &stripped[end + 1..];
+        } else {
+            let next = rest.find('<').unwrap_or(rest.len());
+            if !spans.iter().any(|skip| *skip) {
+                // Layout whitespace (newlines in the file) is a space; only <br/> breaks lines.
+                out.push_str(&decode_entities(&rest[..next]).replace(['\n', '\r', '\t'], " "));
+            }
+            rest = &rest[next..];
+        }
+    }
+    out.split('\n')
+        .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+        .filter(|line| !line.is_empty())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+fn decode_entities(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('&') {
+        out.push_str(&rest[..at]);
+        let tail = &rest[at..];
+        let Some(end) = tail.find(';').filter(|e| *e <= 10) else {
+            out.push('&');
+            rest = &tail[1..];
+            continue;
+        };
+        let entity = &tail[1..end];
+        let decoded = match entity {
+            "amp" => Some('&'),
+            "lt" => Some('<'),
+            "gt" => Some('>'),
+            "quot" => Some('"'),
+            "apos" => Some('\''),
+            "nbsp" => Some(' '),
+            _ => entity
+                .strip_prefix("#x")
+                .and_then(|h| u32::from_str_radix(h, 16).ok())
+                .or_else(|| entity.strip_prefix('#').and_then(|d| d.parse().ok()))
+                .and_then(char::from_u32),
+        };
+        match decoded {
+            Some(c) => {
+                out.push(c);
+                rest = &tail[end + 1..];
+            }
+            None => {
+                out.push('&');
+                rest = &tail[1..];
+            }
+        }
+    }
+    out.push_str(rest);
+    out
+}
+
+/// TTML times: `00:01:02.500`, `00:01:02:12` (frames), `123456789t`
+/// (ticks), `62.5s`, `62500ms`, `1.5m`, `0.1h`.
+fn parse_ttml_time(value: &str, tick_rate: f64, frame_rate: f64) -> Option<f64> {
+    let value = value.trim();
+    for (unit, scale) in [("ms", 0.001), ("h", 3600.0), ("m", 60.0), ("s", 1.0)] {
+        if let Some(number) = value.strip_suffix(unit) {
+            if let Ok(n) = number.parse::<f64>() {
+                return Some(n * scale);
+            }
+        }
+    }
+    if let Some(ticks) = value.strip_suffix('t') {
+        return ticks.parse::<f64>().ok().map(|t| t / tick_rate);
+    }
+    let parts: Vec<&str> = value.split(':').collect();
+    match parts.as_slice() {
+        [h, m, s] => Some(h.parse::<f64>().ok()? * 3600.0 + m.parse::<f64>().ok()? * 60.0 + s.parse::<f64>().ok()?),
+        [h, m, s, f] => Some(
+            h.parse::<f64>().ok()? * 3600.0
+                + m.parse::<f64>().ok()? * 60.0
+                + s.parse::<f64>().ok()?
+                + f.parse::<f64>().ok()? / frame_rate,
+        ),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod ttml_tests {
+    use super::*;
+
+    #[test]
+    fn netflix_imsc_with_ticks_and_ruby() {
+        let doc = r#"<?xml version="1.0" encoding="utf-8"?>
+<tt xmlns="http://www.w3.org/ns/ttml" xmlns:tts="http://www.w3.org/ns/ttml#styling"
+    xmlns:ttp="http://www.w3.org/ns/ttml#parameter" ttp:tickRate="10000000">
+  <body><div>
+    <p begin="56256256t" end="81281281t" region="r1"><span style="s1">（男性）</span><br/>
+      <span tts:ruby="container"><span tts:ruby="base">今日</span><span tts:ruby="text">きょう</span></span>は
+      いい天気だね&amp;</p>
+    <p begin="90000000t" end="100000000t">次の行</p>
+    <p begin="00:00:12.000" end="00:00:13:15">フレーム</p>
+  </div></body>
+</tt>"#;
+        let cues = parse(doc);
+        assert_eq!(cues.len(), 3);
+        assert!((cues[0].start - 5.6256256).abs() < 1e-6);
+        assert!((cues[0].end - 8.1281281).abs() < 1e-6);
+        assert_eq!(cues[0].text, "（男性）\n今日は いい天気だね&");
+        assert_eq!(cues[1].text, "次の行");
+        assert!((cues[2].end - 13.5).abs() < 1e-6); // 15 frames at 30 fps
+    }
+
+    #[test]
+    fn prefixed_dfxp_and_seconds() {
+        let doc = r#"<tt:tt xmlns:tt="http://www.w3.org/ns/ttml"><tt:body><tt:div>
+            <tt:p begin="1.5s" end="3000ms">一行目<tt:br/>二行目</tt:p>
+            <tt:p begin="4s" end="5s"/>
+        </tt:div></tt:body></tt:tt>"#;
+        let cues = parse(doc);
+        assert_eq!(cues.len(), 1);
+        assert_eq!(cues[0].text, "一行目\n二行目");
+        assert!((cues[0].start - 1.5).abs() < 1e-9 && (cues[0].end - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn srt_and_vtt_still_parse() {
+        assert_eq!(parse("1\n00:00:01,000 --> 00:00:02,000\nこんにちは\n").len(), 1);
+        assert_eq!(parse("WEBVTT\n\n00:01.000 --> 00:02.000\nやあ\n").len(), 1);
     }
 }

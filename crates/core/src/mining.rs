@@ -256,31 +256,125 @@ pub async fn mine_line(
         }
     };
 
-    Ok(MineOutcome {
-        card: MinedCard {
-            id,
-            created_at: elapsed.as_secs(),
-            text,
-            ass_text: String::new(),
-            source_title,
-            media_title: None,
-            start: Some(line.start),
-            end: Some(line.end),
-            time_pos: line.time,
-            image,
-            audio,
-            note: String::new(),
-            word: line.target.as_ref().map(|t| t.word.clone()),
-            reading: line.target.as_ref().map(|t| t.reading.clone()).filter(|r| !r.is_empty()),
-            definition: line.target.as_ref().map(|t| t.definition.clone()).filter(|d| !d.is_empty()),
-            dictionary: line.target.as_ref().map(|t| t.dictionary.clone()).filter(|d| !d.is_empty()),
-            word_start: line.target.as_ref().and_then(|t| t.start),
-            word_length: line.target.as_ref().and_then(|t| t.length),
-            translation: line.translation.filter(|t| !t.trim().is_empty()),
-            details: line.target.and_then(|t| t.details),
+    Ok(MineOutcome { card: card(id, elapsed, text, line, image, audio, source_title), warnings })
+}
+
+fn card(
+    id: String,
+    elapsed: Duration,
+    text: String,
+    line: LineSelection,
+    image: Option<String>,
+    audio: Option<String>,
+    source_title: Option<String>,
+) -> MinedCard {
+    MinedCard {
+        id,
+        created_at: elapsed.as_secs(),
+        text,
+        ass_text: String::new(),
+        source_title,
+        media_title: None,
+        start: Some(line.start),
+        end: Some(line.end),
+        time_pos: line.time,
+        image,
+        audio,
+        note: String::new(),
+        word: line.target.as_ref().map(|t| t.word.clone()),
+        reading: line.target.as_ref().map(|t| t.reading.clone()).filter(|r| !r.is_empty()),
+        definition: line.target.as_ref().map(|t| t.definition.clone()).filter(|d| !d.is_empty()),
+        dictionary: line.target.as_ref().map(|t| t.dictionary.clone()).filter(|d| !d.is_empty()),
+        word_start: line.target.as_ref().and_then(|t| t.start),
+        word_length: line.target.as_ref().and_then(|t| t.length),
+        translation: line.translation.filter(|t| !t.trim().is_empty()),
+        details: line.target.and_then(|t| t.details),
+    }
+}
+
+/// A screenshot or audio clip captured outside Kotoba's player (a web page,
+/// the browser extension): the file's bytes and its type ("jpg", "png",
+/// "webm", "ogg", "mp3"…).
+#[derive(Debug, Clone)]
+pub struct Captured {
+    pub bytes: Vec<u8>,
+    pub extension: String,
+}
+
+/// Mine a line whose media was captured elsewhere (a streaming site's
+/// player can't be cut with ffmpeg). Stored like player cards: the image as
+/// .jpg, the audio as .mp3 (converted with ffmpeg when needed).
+pub async fn mine_captured(
+    line: LineSelection,
+    image: Option<Captured>,
+    audio: Option<Captured>,
+    media_dir: &Path,
+    source_title: Option<String>,
+) -> Result<MineOutcome> {
+    let text = line.text.trim().to_string();
+    if text.is_empty() {
+        bail!("no subtitle line to mine");
+    }
+    std::fs::create_dir_all(media_dir)?;
+    let elapsed = now();
+    let id = new_card_id(media_dir, elapsed);
+    let mut warnings = Vec::new();
+
+    let (image_saved, audio_saved) = tokio::join!(
+        async {
+            match image {
+                Some(file) => store_as(file, media_dir, &id, "jpg").await.map(Some),
+                None => Ok(None),
+            }
         },
-        warnings,
-    })
+        async {
+            match audio {
+                Some(file) => store_as(file, media_dir, &id, "mp3").await.map(Some),
+                None => Ok(None),
+            }
+        },
+    );
+    let image = image_saved.unwrap_or_else(|err| {
+        warnings.push(format!("screenshot: {err:#}"));
+        None
+    });
+    let audio = audio_saved.unwrap_or_else(|err| {
+        warnings.push(format!("audio: {err:#}"));
+        None
+    });
+    Ok(MineOutcome { card: card(id, elapsed, text, line, image, audio, source_title), warnings })
+}
+
+/// Write `file` as `<id>.<target>` in the media folder, converting it with
+/// ffmpeg when it's another format. Returns the file name.
+async fn store_as(file: Captured, media_dir: &Path, id: &str, target: &str) -> Result<String> {
+    let name = format!("{id}.{target}");
+    let path = media_dir.join(&name);
+    let extension = file.extension.trim_start_matches('.').to_ascii_lowercase();
+    let same = extension == target || (target == "jpg" && extension == "jpeg");
+    if same {
+        std::fs::write(&path, &file.bytes)?;
+        return Ok(name);
+    }
+    if !extension.chars().all(|c| c.is_ascii_alphanumeric()) || extension.is_empty() {
+        bail!("unknown file type {extension:?}");
+    }
+    let source = media_dir.join(format!("{id}.source.{extension}"));
+    std::fs::write(&source, &file.bytes)?;
+    let mut command = tokio::process::Command::new(ffmpeg_binary());
+    command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"]).arg(&source);
+    match target {
+        "mp3" => command.args(["-vn", "-ac", "2", "-codec:a", "libmp3lame", "-q:a", "4"]),
+        _ => command.args(["-frames:v", "1", "-q:v", "3"]),
+    };
+    let output = command.arg(&path).output().await;
+    let _ = std::fs::remove_file(&source);
+    let output = output.context("running ffmpeg")?;
+    if !output.status.success() {
+        let error = String::from_utf8_lossy(&output.stderr);
+        bail!("ffmpeg: {}", error.lines().last().unwrap_or("conversion failed"));
+    }
+    Ok(name)
 }
 
 /// Result of a mining attempt. Missing media is reported, not fatal: a card
@@ -386,4 +480,35 @@ pub fn is_safe_media_name(name: &str) -> bool {
         && name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn captured_media_becomes_a_card() {
+        let dir = std::env::temp_dir().join(format!("kotoba-mine-test-{}", std::process::id()));
+        let line = LineSelection {
+            text: " 今日はいい天気 ".into(),
+            start: 1.0,
+            end: 2.5,
+            time: 1.5,
+            target: None,
+            translation: Some("Nice weather today".into()),
+        };
+        let image = Captured { bytes: b"jpeg bytes".to_vec(), extension: "jpeg".into() };
+        let audio = Captured { bytes: b"x".to_vec(), extension: "../evil".into() };
+        let outcome = mine_captured(line, Some(image), Some(audio), &dir, Some("Show S01E01".into())).await.unwrap();
+        let card = &outcome.card;
+        assert_eq!(card.text, "今日はいい天気");
+        assert_eq!(card.translation.as_deref(), Some("Nice weather today"));
+        let image = card.image.as_deref().unwrap();
+        assert!(image.ends_with(".jpg") && is_safe_media_name(image));
+        assert_eq!(std::fs::read(dir.join(image)).unwrap(), b"jpeg bytes");
+        // A bad file type: no audio, a warning, the card still made.
+        assert!(card.audio.is_none());
+        assert_eq!(outcome.warnings.len(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

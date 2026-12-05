@@ -197,7 +197,7 @@ impl Tmdb {
         Ok(found)
     }
 
-    async fn imdb_id(&self, kind: Kind, tmdb: u64) -> Option<String> {
+    pub async fn imdb_id(&self, kind: Kind, tmdb: u64) -> Option<String> {
         let body = self.get(&format!("/{}/{tmdb}/external_ids", kind.path()), &[]).await.ok()?;
         imdb_from(&body)
     }
@@ -280,6 +280,20 @@ impl Tmdb {
             }
         }
         Ok(titles)
+    }
+
+    /// Streaming services (TMDB provider ids) that include a title in a
+    /// subscription in `country` (two-letter code), from TMDB's "where to
+    /// watch" data (JustWatch).
+    pub async fn providers(&self, kind: Kind, tmdb: u64, country: &str) -> Result<Vec<u64>> {
+        let body = self.get(&format!("/{}/{tmdb}/watch/providers", kind.path()), &[]).await?;
+        let country = country.to_ascii_uppercase();
+        Ok(body["results"][country.as_str()]["flatrate"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|p| p["provider_id"].as_u64())
+            .collect())
     }
 
     pub async fn movie(&self, tmdb: u64, id: &str) -> Result<MetaDetail> {
