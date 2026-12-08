@@ -16,13 +16,16 @@
 //! `kotoba-web` plugin below, granted to this window and these sites only
 //! (capabilities/web-window.json).
 //!
-//! To remove it: delete this file and capabilities/web-window.json; in
-//! lib.rs the `mod web_window;`, `web_window::setup(app);`,
+//! To remove it: delete this file, web_audio.rs (Netflix audio), Info.plist
+//! (its audio permission text) and capabilities/web-window.json; in
+//! Cargo.toml the macOS `flexaudio` dependency; in lib.rs the
+//! `mod web_window;`, `mod web_audio;`, `web_window::setup(app);`,
 //! `.plugin(web_window::plugin())` lines and the `web_window::…` commands in
-//! the invoke handler; the `kotoba-web` plugin in build.rs; and on the
-//! frontend the Netflix sidebar entry and "Watch on Netflix" button
-//! (App.tsx, marked EXPERIMENTAL). The overlay itself is shared with the
-//! browser extension: keep it.
+//! the invoke handler; the `kotoba-web` plugin in build.rs; on the frontend
+//! the Netflix sidebar entry and "Watch on Netflix" button (App.tsx, marked
+//! EXPERIMENTAL) and overlay/sites/netflix.ts with its line in
+//! overlay/sites/index.ts. The overlay itself is shared with the browser
+//! extension: keep it.
 //!
 //! Development: `KOTOBA_OPEN_URL=https://www.netflix.com/browse npm run tauri dev`
 //! also opens the window at start.
@@ -45,6 +48,52 @@ const SAFARI: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKi
 
 /// TMDB's ids for Netflix in its "where to watch" lists (with and without ads).
 const NETFLIX_PROVIDERS: &[u64] = &[8, 1796];
+
+/// Added before the page's own scripts: the window says it can't play Dolby
+/// Vision or HDR, so Netflix streams regular (SDR) video. Copied frames of
+/// Dolby Vision come out green and magenta, HDR ones washed out, so cards'
+/// screenshots need SDR. Netflix decides this when it starts, which is why
+/// it can't wait for the overlay. Only answers capability questions; the
+/// heavier test script that broke playback did much more.
+const SDR_ONLY: &str = r#"(() => {
+  if (window.__kotobaNoDV) return;
+  window.__kotobaNoDV = true;
+  const DV = /\b(dvh1|dvhe|dva1|dvav|dav1)\b/i;
+  // Which video formats the page uses (the overlay logs them).
+  window.__kotobaCodecs = [];
+  const note = (what) => { window.__kotobaCodecs.push(what); if (window.__kotobaCodecs.length > 30) window.__kotobaCodecs.shift(); };
+  try {
+    const add = MediaSource.prototype.addSourceBuffer;
+    MediaSource.prototype.addSourceBuffer = function (type) { note("add " + type); return add.call(this, type); };
+    const change = SourceBuffer.prototype.changeType;
+    if (change) SourceBuffer.prototype.changeType = function (type) { note("change " + type); return change.call(this, type); };
+  } catch (e) {}
+  const HDR = /dynamic-range:\s*high|video-dynamic-range:\s*high/i;
+  try {
+    const isTypeSupported = MediaSource.isTypeSupported.bind(MediaSource);
+    MediaSource.isTypeSupported = (type) => !DV.test(type) && isTypeSupported(type);
+  } catch (e) {}
+  try {
+    const canPlayType = HTMLMediaElement.prototype.canPlayType;
+    HTMLMediaElement.prototype.canPlayType = function (type) {
+      return DV.test(type) ? "" : canPlayType.call(this, type);
+    };
+  } catch (e) {}
+  try {
+    const caps = navigator.mediaCapabilities;
+    const decodingInfo = caps.decodingInfo.bind(caps);
+    caps.decodingInfo = (config) => {
+      const video = (config && config.video) || {};
+      const hdr = DV.test(video.contentType || "") || video.hdrMetadataType ||
+        (video.transferFunction && video.transferFunction !== "srgb");
+      return hdr ? Promise.resolve({ supported: false, smooth: false, powerEfficient: false }) : decodingInfo(config);
+    };
+  } catch (e) {}
+  try {
+    const matchMedia = window.matchMedia.bind(window);
+    window.matchMedia = (query) => (HDR.test(query) ? matchMedia("(max-width: 0px) and (min-width: 1px)") : matchMedia(query));
+  } catch (e) {}
+})();"#;
 
 /// Only macOS plays these sites' copy-protected video in an app window.
 fn supported() -> bool {
@@ -82,13 +131,14 @@ fn open_window<R: Runtime>(app: &AppHandle<R>, url: Url) -> Result<(), String> {
         .title("Kotoba · Netflix")
         .inner_size(1280.0, 800.0)
         .user_agent(SAFARI)
+        .initialization_script(SDR_ONLY)
         // After each page load: the overlay, which waits for a video itself.
         .on_page_load(|webview, payload| {
             if payload.event() == PageLoadEvent::Finished {
                 match overlay_script() {
                     Ok(script) => {
                         let _ = webview.eval(&format!(
-                            "if (!window.KotobaOverlay) {{ {script}\n }} \
+                            "if (!window.KotobaOverlay) {{ {script}\n }} KotobaOverlay.prepare(); \
                              setTimeout(() => console.log('Kotoba overlay:', KotobaOverlay.mount()), 1500);"
                         ));
                     }
@@ -97,8 +147,14 @@ fn open_window<R: Runtime>(app: &AppHandle<R>, url: Url) -> Result<(), String> {
             }
         })
         .build()
-        .map(|_| ())
-        .map_err(|err| err.to_string())
+        .map_err(|err| err.to_string())?;
+    // The page can't hear Netflix's sound: record it outside (web_audio.rs).
+    #[cfg(target_os = "macos")]
+    {
+        let app = app.clone();
+        super::web_audio::recorder().start(move || app.get_webview_window(LABEL).is_some());
+    }
+    Ok(())
 }
 
 /// The built overlay bundle (development builds read it from disk).
@@ -168,7 +224,8 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
             languages,
             translate,
             show_kotoba,
-            coverage
+            coverage,
+            log
         ])
         .build()
 }
@@ -199,8 +256,52 @@ async fn mine<R: Runtime>(
     image: Option<CapturedFile>,
     audio: Option<CapturedFile>,
     title: Option<String>,
+    played: Option<Played>,
 ) -> Result<MineOutcome, String> {
-    super::mine_captured_line(&app, &state, line, image, audio, title).await
+    // No sound from the page: cut it from Kotoba's own recording.
+    let mut audio_problem = None;
+    let audio = match (audio, played.filter(|p| p.to > p.from).ok_or("the line didn't play (mine it after it plays)")) {
+        (Some(audio), _) => Some(audio),
+        (None, Ok(played)) => match recorded(&played) {
+            Ok(file) => Some(file),
+            Err(err) => {
+                audio_problem = Some(err);
+                None
+            }
+        },
+        (None, Err(problem)) => {
+            audio_problem = Some(problem.to_string());
+            None
+        }
+    };
+    if let Some(problem) = &audio_problem {
+        eprintln!("netflix audio: card without audio: {problem}");
+    }
+    let mut outcome = super::mine_captured_line(&app, &state, line, image, audio, title).await?;
+    if let Some(problem) = audio_problem {
+        outcome.warnings.push(format!("no audio: {problem}"));
+    }
+    Ok(outcome)
+}
+
+/// When the mined line played, in wall-clock milliseconds (Date.now()).
+#[derive(serde::Deserialize)]
+struct Played {
+    from: f64,
+    to: f64,
+}
+
+#[cfg(target_os = "macos")]
+fn recorded(played: &Played) -> Result<CapturedFile, String> {
+    use base64::Engine;
+    // A little before and after, as player cards have.
+    let wav = super::web_audio::recorder().clip(played.from - 150.0, played.to + 250.0)?;
+    Ok(CapturedFile { base64: base64::engine::general_purpose::STANDARD.encode(wav), extension: "wav".into() })
+}
+
+#[cfg(not(target_os = "macos"))]
+fn recorded(_played: &Played) -> Result<CapturedFile, String> {
+    Err("needs macOS".into())
 }
 
 /// Languages second subtitles can be in (as the player's menu lists them).
@@ -240,4 +341,10 @@ fn show_kotoba<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
 #[tauri::command]
 fn coverage(state: State<'_, AppState>) -> super::Coverage {
     super::coverage(&state)
+}
+
+/// A diagnostic line from the overlay (screenshot decisions and the like).
+#[tauri::command]
+fn log(text: String) {
+    eprintln!("overlay: {}", text.chars().take(800).collect::<String>());
 }

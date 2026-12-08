@@ -30,3 +30,7 @@ base64 = { version = "0.21" }
 tokio = { version = "1.54.1", features = ["sync"] }
 tauri-plugin-dialog = "2"
 anyhow = "1.0.105"
+
+# EXPERIMENTAL (Netflix window): recording Kotoba's own sound for cards.
+[target.'cfg(target_os = "macos")'.dependencies]
+flexaudio = "0.8"

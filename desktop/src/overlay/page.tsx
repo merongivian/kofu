@@ -13,6 +13,15 @@ import type { Backend } from "./types";
 
 const HOST_ID = "kotoba-overlay";
 
+/** Set the page up for the overlay, right after it loads (the overlay
+ * itself is drawn a moment later). Returns the source's name. */
+export function prepare(): string | null {
+  const url = new URL(location.href);
+  const source = SOURCES.find((candidate) => candidate.matches(url));
+  source?.prepare?.();
+  return source?.name ?? null;
+}
+
 /** Draw the overlay on this page, once. Returns the source's name, or null
  * when no source handles this page. */
 export function mount(backend: Backend = tauriBackend): string | null {

@@ -19,6 +19,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 mod web_window;
+#[cfg(target_os = "macos")]
+mod web_audio;
 use tokio::sync::{Mutex, OnceCell, RwLock};
 
 struct AppState {

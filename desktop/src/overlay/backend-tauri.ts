@@ -17,7 +17,9 @@ export const tauriBackend: Backend = {
       image: media.image ?? null,
       audio: media.audio ?? null,
       title: media.title ?? null,
+      played: media.played ?? null,
     }),
   showApp: () => invoke<void>("plugin:kotoba-web|show_kotoba"),
   coverage: () => invoke<Coverage>("plugin:kotoba-web|coverage"),
+  log: (text) => void invoke("plugin:kotoba-web|log", { text }).catch(() => {}),
 };

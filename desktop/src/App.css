@@ -3045,3 +3045,76 @@ kbd {
   font-size: 12px;
   color: #f0c079;
 }
+
+/* Mining page: cards grouped by show → season → episode. */
+.mined-show {
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: rgba(255, 255, 255, 0.02);
+  padding: 4px 12px 8px;
+}
+
+.mined-show > summary,
+.mined-episode > summary {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+  cursor: pointer;
+  list-style: none;
+  padding: 10px 2px;
+}
+
+.mined-show > summary::-webkit-details-marker,
+.mined-episode > summary::-webkit-details-marker {
+  display: none;
+}
+
+.mined-show > summary::before,
+.mined-episode > summary::before {
+  content: "▸";
+  color: var(--muted);
+  font-size: 11px;
+  transition: transform 0.15s;
+}
+
+.mined-show[open] > summary::before,
+.mined-episode[open] > summary::before {
+  transform: rotate(90deg);
+}
+
+.mined-show-title {
+  font-weight: 650;
+  font-size: 15px;
+}
+
+.mined-season-title {
+  margin: 10px 0 2px;
+  font-size: 12px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.06em;
+  color: var(--muted);
+}
+
+.mined-episode {
+  margin-left: 14px;
+}
+
+.mined-episode > summary {
+  font-size: 13px;
+  font-weight: 600;
+  padding: 6px 2px;
+}
+
+.mined-episode-title {
+  font-weight: 400;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  min-width: 0;
+}
+
+.mined-episode > .mined-card {
+  margin: 0 0 10px;
+}

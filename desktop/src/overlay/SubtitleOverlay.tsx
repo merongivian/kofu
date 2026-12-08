@@ -1,9 +1,9 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { DictionaryPopup, type Coverage, type TargetWord, type TermGroup } from "../dictionary";
-import { screenshot } from "./capture";
+import { encode, grabFrame, screenshot } from "./capture";
 import SubtitleLines from "./SubtitleLines";
 import Toolbar from "./Toolbar";
-import type { Backend, Cue, Language, RubyPart, SubtitleSource, SubtitleTrack } from "./types";
+import type { Backend, Cue, Language, RubyPart, SubtitleSource, SubtitleTrack, CapturedFile } from "./types";
 import { cueKey } from "./types";
 import { hoverOffset, useLookup } from "./useLookup";
 
@@ -195,11 +195,28 @@ export default function SubtitleOverlay({ source, backend }: Props) {
     };
   }, [backend, cues, loadTrack, secondLanguage, secondTrack, showToast, source]);
 
+  // When each stretch of the video played, in wall-clock time: Kotoba
+  // records the sound outside the page, and mining cuts the line from it.
+  // Each entry: video time `from`–`to` played starting at wall time `at`.
+  const played = useRef<{ at: number; from: number; to: number }[]>([]);
+
   // Frame clock and the video's place on screen.
   useEffect(() => {
     if (!video) return;
     let frame = 0;
     const tick = () => {
+      if (!video.paused && video.playbackRate === 1) {
+        const now = Date.now();
+        const t = video.currentTime;
+        const last = played.current[played.current.length - 1];
+        // Same stretch while the clock and the video agree (no seek, no stall).
+        if (last && t >= last.to && Math.abs(last.at + (t - last.from) * 1000 - now) < 250) {
+          last.to = t;
+        } else {
+          played.current.push({ at: now, from: t, to: t });
+          if (played.current.length > 200) played.current.shift();
+        }
+      }
       setTime((current) => (Math.abs(current - video.currentTime) > 0.02 ? video.currentTime : current));
       const box = video.getBoundingClientRect();
       setRect((current) =>
@@ -224,6 +241,59 @@ export default function SubtitleOverlay({ source, backend }: Props) {
     () => cues.filter((cue) => cue.start + offset <= time && time < cue.end + offset).map(shifted),
     [cues, offset, shifted, time],
   );
+  // A frame of each line, taken while it plays: protected video can come out
+  // black once paused (and you usually pause before mining). Encoded to a
+  // JPEG straight away: a canvas only holds on to WebKit's video picture,
+  // which goes black after a long pause too. Keyed by the line's own start
+  // time; only the last few are kept.
+  const frames = useRef(new Map<number, CapturedFile>());
+  const copyableRef = useRef<boolean | null>(null);
+  /** Map key for a line: its start in whole milliseconds (offsets added and
+   * removed again aren't exactly equal in floating point). */
+  const frameKey = (start: number) => Math.round(start * 1000);
+  const lineStart = active[0]?.start;
+  useEffect(() => {
+    if (!video || lineStart === undefined || video.paused) return;
+    const key = frameKey(lineStart - offset);
+    if (frames.current.has(key)) return;
+    const timer = window.setTimeout(() => {
+      if (video.paused) return;
+      const frame = grabFrame(video);
+      if (typeof frame === "string") return;
+      const shot = encode(frame);
+      // Log when copying stops or starts working (diagnostics).
+      const copyable = Boolean(shot.file);
+      if (copyable !== copyableRef.current) {
+        copyableRef.current = copyable;
+        backend.log?.(
+          `frames ${copyable ? "copy again" : `stopped copying (${shot.file ? "" : shot.reason})`} at ${video.currentTime.toFixed(1)}s, ` +
+            `video ${video.videoWidth}x${video.videoHeight}; formats: ${
+              ((window as unknown as { __kotobaCodecs?: string[] }).__kotobaCodecs ?? []).join(" | ") || "unknown"
+            }`,
+        );
+      }
+      if (!shot.file) return;
+      frames.current.set(key, shot.file);
+      if (frames.current.size > 40) frames.current.delete(frames.current.keys().next().value!);
+    }, 150);
+    return () => window.clearTimeout(timer);
+  }, [backend, video, lineStart, offset]);
+
+  // The frame at the moment of pausing (still available then): what's on
+  // screen when mining after a long pause.
+  const pauseFrame = useRef<{ time: number; file: CapturedFile } | null>(null);
+  useEffect(() => {
+    if (!video) return;
+    const onPause = () => {
+      const frame = grabFrame(video);
+      const shot = typeof frame === "string" ? null : encode(frame);
+      pauseFrame.current = shot?.file ? { time: video.currentTime, file: shot.file } : null;
+      backend.log?.(`video paused at ${video.currentTime.toFixed(1)}s${pausedByHover.current ? " (subtitle hover)" : ""}`);
+    };
+    video.addEventListener("pause", onPause);
+    return () => video.removeEventListener("pause", onPause);
+  }, [backend, video]);
+
   const secondActive = useMemo(() => {
     const lag = secondTrack ? 0 : offset;
     return secondCues.filter((cue) => cue.start + lag <= time && time < cue.end + lag && cue.text.trim());
@@ -262,7 +332,7 @@ export default function SubtitleOverlay({ source, backend }: Props) {
     onHide: () => {
       if (pausedByHover.current) {
         pausedByHover.current = false;
-        video?.play().catch(() => {});
+        if (!source.setPaused?.(false)) video?.play().catch(() => {});
       }
     },
   });
@@ -275,13 +345,53 @@ export default function SubtitleOverlay({ source, backend }: Props) {
     return last ? shifted(last) : null;
   }, [active, cues, offset, shifted, time]);
 
+  /** Wall-clock time the line played (the latest stretch that played any
+   * of it; cut short when paused mid-line), if it did. */
+  const playedAt = useCallback((cue: Cue) => {
+    for (const stretch of [...played.current].reverse()) {
+      const from = Math.max(cue.start, stretch.from);
+      const to = Math.min(cue.end, stretch.to);
+      if (to - from > 0.3) {
+        return { from: stretch.at + (from - stretch.from) * 1000, to: stretch.at + (to - stretch.from) * 1000 };
+      }
+    }
+    return { from: 0, to: 0 }; // never played: Kotoba says so
+  }, []);
+
   const mine = useCallback(
     async (cue: Cue | null, target?: TargetWord) => {
       if (!cue || !video) {
         showToast("No subtitle line to mine yet", true);
         return;
       }
-      const image = screenshot(video);
+      // The frame on screen; else the one kept while this line played.
+      let shot = screenshot(video);
+      const screenshotReason = shot.file ? null : shot.reason;
+      // Else the frame from when it was paused (if it hasn't moved since),
+      // else the one kept while this line played.
+      const paused = pauseFrame.current;
+      if (!shot.file && paused && video.paused && Math.abs(paused.time - video.currentTime) < 0.05) {
+        shot = { file: paused.file };
+      }
+      const kept = frames.current.get(frameKey(cue.start - offset));
+      if (!shot.file && kept) shot = { file: kept };
+      // Last: the site's own preview still for this moment (lower quality).
+      let preview = false;
+      if (!shot.file && source.previewImage) {
+        const at = video.paused ? video.currentTime : (cue.start + cue.end) / 2;
+        const still = source.previewImage(Math.min(Math.max(at, cue.start), cue.end));
+        if (still) {
+          shot = { file: still };
+          preview = true;
+        }
+      }
+      backend.log?.(
+        `mine at ${video.currentTime.toFixed(2)} (line ${cue.start.toFixed(2)}–${cue.end.toFixed(2)}, paused ${video.paused}): ` +
+          `screenshot ${screenshotReason ?? "ok"}; paused frame ${
+            paused ? `at ${paused.time.toFixed(2)}` : "none"
+          }; line frame ${kept ? "kept" : "none"} (${frames.current.size} kept); used ${shot.file ? (preview ? "the preview still" : "a frame") : "nothing"}`,
+      );
+      const image = shot.file;
       const translation =
         secondCues
           .filter((line) => line.start < cue.end && line.end > cue.start)
@@ -296,18 +406,19 @@ export default function SubtitleOverlay({ source, backend }: Props) {
             time: Math.min(Math.max(video.currentTime, cue.start), cue.end),
             target: target ?? null,
             translation,
+            show: source.show?.() ?? null,
           },
-          { image: image ?? undefined, title: source.title() ?? undefined },
+          { image: image ?? undefined, title: source.title() ?? undefined, played: playedAt(cue) },
         );
         if (target) setMined((current) => new Set(current).add(target.word));
         const word = target?.word ?? outcome.card.text.split("\n")[0];
-        const missing = [image ? null : "no screenshot", ...outcome.warnings].filter(Boolean);
+        const missing = [shot.file ? null : `no screenshot: ${shot.reason}`, ...outcome.warnings].filter(Boolean);
         showToast(missing.length ? `Mined 「${word}」 (${missing.join("; ")})` : `Mined 「${word}」`, missing.length > 0);
       } catch (err) {
         showToast(String(err), true);
       }
     },
-    [backend, secondCues, showToast, source, video],
+    [backend, offset, playedAt, secondCues, showToast, source, video],
   );
 
   const mineWord = useCallback(
@@ -490,11 +601,15 @@ export default function SubtitleOverlay({ source, backend }: Props) {
         <div
           className={`subtitle-box${furigana ? " furigana" : ""}${dual ? ` dual${swapped ? " swapped" : ""}` : ""}`}
           lang="ja"
-          onMouseEnter={() => {
-            keepOpen();
+          onMouseEnter={keepOpen}
+          // Pause only when the mouse really moves over the line: a new line
+          // appearing under a resting pointer also counts as "entering".
+          onMouseMove={(event) => {
+            if (!event.movementX && !event.movementY) return;
             if (pauseOnHover && video && !video.paused) {
               pausedByHover.current = true;
-              video.pause();
+              if (!source.setPaused?.(true)) video.pause();
+              backend.log?.(`paused by hovering a subtitle at ${video.currentTime.toFixed(1)}s`);
             }
           }}
           onMouseLeave={scheduleHide}

@@ -21,6 +21,17 @@ export type MineLine = {
   target?: TargetWord | null;
   /** The second subtitles shown with the line. */
   translation?: string | null;
+  /** What's playing (the Mining page groups cards by it). */
+  show?: ShowRef | null;
+};
+
+/** The show (or movie) a card comes from: show → season → episode. */
+export type ShowRef = {
+  title: string;
+  season?: number | null;
+  episode?: number | null;
+  episode_title?: string | null;
+  movie?: boolean;
 };
 
 /** A screenshot or audio clip captured on the page, base64-encoded. */
@@ -41,11 +52,17 @@ export interface Backend {
   translate(lines: string[], language: string): Promise<string[]>;
   lookup(text: string): Promise<LookupResult>;
   parseSubtitles(content: string): Promise<Cue[]>;
-  mine(line: MineLine, media: { image?: CapturedFile; audio?: CapturedFile; title?: string }): Promise<MineOutcome>;
+  /** `played`: when the line played (wall-clock ms), for sound recorded outside the page. */
+  mine(
+    line: MineLine,
+    media: { image?: CapturedFile; audio?: CapturedFile; title?: string; played?: { from: number; to: number } },
+  ): Promise<MineOutcome>;
   /** Bring Kotoba's main window forward, where that's possible. */
   showApp?(): Promise<void>;
   /** Which kinds of dictionaries are installed (to say what's missing). */
   coverage?(): Promise<Coverage>;
+  /** A line in Kotoba's log (diagnostics). */
+  log?(text: string): void;
 }
 
 /** One of a site's text subtitle tracks. */
@@ -64,6 +81,17 @@ export interface SubtitleSource {
   name: string;
   /** Does this source handle the current page? */
   matches(url: URL): boolean;
+  /** The site's own still for `time` (e.g. seek-bar previews), when the
+   * video itself can't be copied. */
+  previewImage?(time: number): CapturedFile | null;
+  /** Pause or resume through the site's own player, which otherwise loses
+   * track (Netflix keeps showing its pause screen while the video plays). */
+  setPaused?(paused: boolean): boolean;
+  /** What's playing: show, season, episode (null when unknown). */
+  show?(): ShowRef | null;
+  /** Run as soon as the page has loaded, before the video starts (e.g.
+   * what the site may stream). */
+  prepare?(): void;
   /** The page's main video, once it exists. */
   video(): HTMLVideoElement | null;
   /** The text subtitle tracks the current title has (empty until known). */

@@ -13,7 +13,7 @@ import {
 } from "./dictionary";
 import SubtitleLines from "./overlay/SubtitleLines";
 import { hoverOffset, useLookup } from "./overlay/useLookup";
-import { cueKey, type Cue, type MineOutcome, type RubyPart } from "./overlay/types";
+import { cueKey, type Cue, type MineOutcome, type RubyPart, type ShowRef } from "./overlay/types";
 
 export type Track = {
   index: number;
@@ -124,6 +124,17 @@ type MediaIdentity = {
   imdb?: string | null;
 };
 type IdentityView = { identity: MediaIdentity; label: string };
+
+/** A card's show/season/episode from the player's identification. */
+function showOf(identity: MediaIdentity | null): ShowRef | null {
+  if (!identity?.title) return null;
+  if (identity.kind === "movie") return { title: identity.title, movie: true };
+  return {
+    title: identity.title,
+    season: identity.season ?? (identity.episode != null ? 1 : null),
+    episode: identity.episode ?? null,
+  };
+}
 type SearchResult = IdentityView & { candidates: SubtitleCandidate[] };
 
 /** Subtitles searched (and the best one loaded) while the player opened. */
@@ -432,6 +443,9 @@ export default function Player({
     [session.id, showToast],
   );
 
+  /** What's playing, as identified for the subtitle search (cards record it). */
+  const identityRef = useRef<MediaIdentity | null>(null);
+
   /** `over` = a correction typed in the panel; omitted for the automatic search. */
   const searchSubtitles = useCallback(
     async (over: { title: string; episode: number | null } | null, autoLoad: boolean) => {
@@ -442,6 +456,7 @@ export default function Player({
         const found = result.candidates;
         setMatchLabel(result.label);
         setSubQuery({ title: result.identity.title, episode: result.identity.episode ?? null });
+        identityRef.current = result.identity;
         setCandidates(found);
         if (autoLoad && found.length) await loadSubtitle(found[0]);
         if (autoLoad && !found.length) {
@@ -465,6 +480,7 @@ export default function Player({
       if (!alive || !view) return;
       setMatchLabel(view.label);
       setSubQuery({ title: view.identity.title, episode: view.identity.episode ?? null });
+      identityRef.current = view.identity;
       const settings = await invoke<{ jimaku_api_key?: string | null }>("get_settings").catch(() => null);
       const hasKey = Boolean(settings?.jimaku_api_key);
       if (!alive) return;
@@ -482,6 +498,7 @@ export default function Player({
           title: prepared.search.identity.title,
           episode: prepared.search.identity.episode ?? null,
         });
+        identityRef.current = prepared.search.identity;
         setCandidates(prepared.search.candidates);
       }
       if (prepared.loaded) {
@@ -819,6 +836,7 @@ export default function Player({
             end: cue.end * scale + offset,
             time: Math.min(Math.max(video.currentTime, cue.start * scale + offset), cue.end * scale + offset),
             target: target ?? null,
+            show: showOf(identityRef.current),
             // The second subtitles shown with this line: its translation.
             translation:
               secondaryPairs?.byJapanese

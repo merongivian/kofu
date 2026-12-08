@@ -1,7 +1,8 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { Glossary, KanjiList, PitchView, type Coverage, type WordDetails } from "./dictionary";
+import type { ShowRef } from "./overlay/types";
 
 export type MinedCard = {
   id: string;
@@ -24,7 +25,82 @@ export type MinedCard = {
   word_start?: number | null;
   word_length?: number | null;
   translation?: string | null;
+  show?: ShowRef | null;
 };
+
+/** A card's show, season and episode: recorded on newer cards, else read
+ * from its title ("Show - S01E02 - Title.mkv", "Show S02E01 Title"). */
+function showOf(card: MinedCard): ShowRef {
+  if (card.show?.title) return card.show;
+  const raw = card.source_title ?? card.media_title ?? "";
+  const name = raw
+    .replace(/\.(mkv|mp4|avi|webm|m4v|ts)$/i, "")
+    .replace(/^\s*(\[[^\]]*\]\s*)+/, "")
+    .replace(/[._]+/g, " ");
+  const match = name.match(/^(.*?)[\s-]*\bS(\d{1,2})\s?E(\d{1,3})\b[\s-]*(.*)$/i);
+  const tidy = (text: string) => text.replace(/\s+/g, " ").replace(/^[\s-]+|[\s-]+$/g, "");
+  if (match) {
+    return {
+      title: tidy(match[1]) || "Unknown",
+      season: Number(match[2]),
+      episode: Number(match[3]),
+      episode_title: tidy(match[4]) || null,
+    };
+  }
+  return { title: tidy(name) || "Unknown", movie: true };
+}
+
+type EpisodeGroup = { key: string; episode: number | null; title: string | null; cards: MinedCard[] };
+type SeasonGroup = { season: number | null; episodes: EpisodeGroup[] };
+type ShowGroup = { title: string; movie: boolean; latest: number; count: number; seasons: SeasonGroup[]; cards: MinedCard[] };
+
+/** Cards by show → season → episode (movies: just the title), newest show first. */
+function groupCards(cards: MinedCard[]): ShowGroup[] {
+  const shows = new Map<string, ShowGroup>();
+  for (const card of cards) {
+    const show = showOf(card);
+    const movie = Boolean(show.movie) && show.episode == null;
+    const key = `${show.title.toLowerCase()}|${movie}`;
+    let group = shows.get(key);
+    if (!group) {
+      group = { title: show.title, movie, latest: 0, count: 0, seasons: [], cards: [] };
+      shows.set(key, group);
+    }
+    group.latest = Math.max(group.latest, card.created_at);
+    group.count += 1;
+    if (movie) {
+      group.cards.push(card);
+      continue;
+    }
+    const seasonNo = show.season ?? null;
+    let season = group.seasons.find((s) => s.season === seasonNo);
+    if (!season) {
+      season = { season: seasonNo, episodes: [] };
+      group.seasons.push(season);
+    }
+    const episodeKey = `${show.episode ?? "?"}`;
+    let episode = season.episodes.find((e) => e.key === episodeKey);
+    if (!episode) {
+      episode = { key: episodeKey, episode: show.episode ?? null, title: show.episode_title ?? null, cards: [] };
+      season.episodes.push(episode);
+    }
+    episode.title ??= show.episode_title ?? null;
+    episode.cards.push(card);
+  }
+  const byNumber = (a: number | null, b: number | null) => (a ?? 1e9) - (b ?? 1e9);
+  const inEpisode = (a: MinedCard, b: MinedCard) => (a.start ?? a.time_pos) - (b.start ?? b.time_pos);
+  for (const group of shows.values()) {
+    group.cards.sort(inEpisode);
+    group.seasons.sort((a, b) => byNumber(a.season, b.season));
+    for (const season of group.seasons) {
+      season.episodes.sort((a, b) => byNumber(a.episode, b.episode));
+      for (const episode of season.episodes) episode.cards.sort(inEpisode);
+    }
+  }
+  return [...shows.values()].sort((a, b) => b.latest - a.latest);
+}
+
+const pad = (n: number) => String(n).padStart(2, "0");
 
 /** What kanji-learn will get for a card (see core study_card.rs). */
 type StudyCard = {
@@ -360,6 +436,8 @@ export default function MiningPage({ onError, onNotice }: Props) {
     loadCards();
   }, [loadCards]);
 
+  const groups = useMemo(() => groupCards(cards), [cards]);
+
   async function save(card: MinedCard, text: string, note: string) {
     try {
       const updated = await invoke<MinedCard>("update_mined_card", { id: card.id, text, note });
@@ -438,9 +516,41 @@ export default function MiningPage({ onError, onNotice }: Props) {
             </p>
           </div>
         )}
-        {cards.map((card) => (
-          <CardRow key={card.id} card={card} coverage={coverage} onSave={save} onDelete={remove} onError={onError} />
-        ))}
+        {groups.map((group, index) => {
+          const row = (card: MinedCard) => (
+            <CardRow key={card.id} card={card} coverage={coverage} onSave={save} onDelete={remove} onError={onError} />
+          );
+          const manySeasons = group.seasons.length > 1;
+          return (
+            <details key={`${group.title}|${group.movie}`} className="mined-show" open={index === 0}>
+              <summary>
+                <span className="mined-show-title">{group.title}</span>
+                <span className="muted">{group.count}</span>
+              </summary>
+              {group.movie
+                ? group.cards.map(row)
+                : group.seasons.map((season) => (
+                    <div key={season.season ?? "?"} className={manySeasons ? "mined-season" : undefined}>
+                      {manySeasons && <h4 className="mined-season-title">Season {season.season ?? "?"}</h4>}
+                      {season.episodes.map((episode) => (
+                        <details key={episode.key} className="mined-episode" open>
+                          <summary>
+                            <span>
+                              {episode.episode != null
+                                ? `${season.season != null ? `S${pad(season.season)}` : ""}E${pad(episode.episode)}`
+                                : "Episode ?"}
+                            </span>
+                            {episode.title && <span className="mined-episode-title">{episode.title}</span>}
+                            <span className="muted">{episode.cards.length}</span>
+                          </summary>
+                          {episode.cards.map(row)}
+                        </details>
+                      ))}
+                    </div>
+                  ))}
+            </details>
+          );
+        })}
       </section>
     </>
   );
