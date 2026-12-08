@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import { DictionaryPopup, type TargetWord, type TermGroup } from "../dictionary";
+import { DictionaryPopup, type Coverage, type TargetWord, type TermGroup } from "../dictionary";
 import { screenshot } from "./capture";
 import SubtitleLines from "./SubtitleLines";
 import Toolbar from "./Toolbar";
@@ -88,8 +88,11 @@ export default function SubtitleOverlay({ source, backend }: Props) {
     return () => window.clearInterval(timer);
   }, [source]);
 
+  /** Which kinds of dictionaries are installed (null: unknown, say nothing). */
+  const [coverage, setCoverage] = useState<Coverage | null>(null);
   useEffect(() => {
     backend.languages().then(setLanguages).catch(() => {});
+    backend.coverage?.().then(setCoverage).catch(() => {});
   }, [backend]);
 
   // The title's tracks, again whenever the page moves to another title.
@@ -255,7 +258,7 @@ export default function SubtitleOverlay({ source, backend }: Props) {
   const { hover, scan, hide, scheduleHide, keepOpen } = useLookup({
     stage: stageRef,
     lookup,
-    hasDictionaries: true,
+    hasDictionaries: coverage === null || coverage.words || coverage.kanji,
     onHide: () => {
       if (pausedByHover.current) {
         pausedByHover.current = false;
@@ -525,7 +528,7 @@ export default function SubtitleOverlay({ source, backend }: Props) {
         >
           <DictionaryPopup
             result={hover.result}
-            hasDictionaries
+            coverage={coverage}
             mined={mined}
             miningWord={miningWord}
             onMine={mineWord}

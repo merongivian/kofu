@@ -7,7 +7,7 @@ fn main() {
             .plugin(
                 "kotoba-web",
                 tauri_build::InlinedPlugin::new()
-                    .commands(&["lookup", "furigana", "parse_subtitles", "mine", "languages", "translate", "show_kotoba"])
+                    .commands(&["lookup", "furigana", "parse_subtitles", "mine", "languages", "translate", "show_kotoba", "coverage"])
                     .default_permission(tauri_build::DefaultPermissionRule::AllowAllCommands),
             ),
     )

@@ -251,24 +251,6 @@ export default function App() {
     }
   }, []);
 
-  // Required dictionaries download in the background on first launch.
-  const [dictionaryDownload, setDictionaryDownload] = useState<number | null>(null);
-  useEffect(() => {
-    const progress = listen<{ stage: string; progress: number }>("dictionary-progress", ({ payload }) =>
-      setDictionaryDownload(payload.progress),
-    );
-    const changed = listen("dictionaries-changed", async () => {
-      const downloading = await invoke<string[]>("dictionary_installing").catch(() => []);
-      if (downloading.length === 0) setDictionaryDownload(null);
-    });
-    const failed = listen<string>("dictionary-failed", ({ payload }) => {
-      setDictionaryDownload(null);
-      setError(`Couldn't download a dictionary (${payload}). Kotoba retries next launch, or from Settings.`);
-    });
-    return () => {
-      for (const stop of [progress, changed, failed]) stop.then((unlisten) => unlisten());
-    };
-  }, []);
 
   useEffect(() => {
     const stop = listen("addons-changed", () => loadAddons());
@@ -902,11 +884,6 @@ export default function App() {
           </div>
         )}
         {notice && <div className="banner notice">{notice}</div>}
-        {dictionaryDownload !== null && section !== "settings" && (
-          <div className="banner notice">
-            Setting up dictionaries{dictionaryDownload >= 0 ? ` (${Math.round(dictionaryDownload * 100)}%)` : "…"}
-          </div>
-        )}
 
         {section === "discover" && (
           <>

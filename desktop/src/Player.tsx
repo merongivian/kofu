@@ -6,7 +6,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import Hls from "hls.js";
 import {
   DictionaryPopup,
-  type DictionaryInfo,
+  type Coverage,
   type LookupResult,
   type TargetWord,
   type TermGroup,
@@ -199,7 +199,9 @@ export default function Player({
   const [fullscreen, setFullscreen] = useState(false);
   const [controls, setControls] = useState(true);
   const [pauseOnHover, setPauseOnHover] = useState(true);
-  const [hasDictionaries, setHasDictionaries] = useState(true);
+  /** Which kinds of dictionaries are on (null until known). */
+  const [coverage, setCoverage] = useState<Coverage | null>(null);
+  const hasDictionaries = coverage === null || coverage.words || coverage.kanji;
   const [mined, setMined] = useState<Set<string>>(new Set());
   const [miningWord, setMiningWord] = useState<string | null>(null);
   const [subsPanel, setSubsPanel] = useState(false);
@@ -258,8 +260,8 @@ export default function Player({
   }, []);
 
   useEffect(() => {
-    invoke<DictionaryInfo[]>("dictionary_list")
-      .then((list) => setHasDictionaries(list.some((d) => d.enabled)))
+    invoke<Coverage>("dictionary_coverage")
+      .then(setCoverage)
       .catch(() => {});
     invoke<{ word?: string | null }[]>("list_mined_cards")
       .then((cards) => setMined(new Set(cards.flatMap((c) => (c.word ? [c.word] : [])))))
@@ -1192,7 +1194,7 @@ export default function Player({
         >
           <DictionaryPopup
             result={hover.result}
-            hasDictionaries={hasDictionaries}
+            coverage={coverage}
             mined={mined}
             miningWord={miningWord}
             onMine={mineWord}

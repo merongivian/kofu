@@ -167,7 +167,8 @@ pub fn plugin<R: Runtime>() -> TauriPlugin<R> {
             mine,
             languages,
             translate,
-            show_kotoba
+            show_kotoba,
+            coverage
         ])
         .build()
 }
@@ -233,4 +234,10 @@ fn show_kotoba<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     let _ = window.unminimize();
     window.show().map_err(|err| err.to_string())?;
     window.set_focus().map_err(|err| err.to_string())
+}
+
+/// Which kinds of dictionaries are on (the popup says what's missing).
+#[tauri::command]
+fn coverage(state: State<'_, AppState>) -> super::Coverage {
+    super::coverage(&state)
 }

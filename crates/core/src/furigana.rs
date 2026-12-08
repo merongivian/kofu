@@ -8,6 +8,13 @@
 //!
 //! The compiled dictionary ships zstd-compressed (~8.5 MB instead of 45 MB)
 //! and is unpacked into the data folder the first time it's needed.
+//!
+//! IPADIC (2007) gets some readings wrong. When the user's dictionaries are
+//! there (a [`ReadingSource`]: Jitendex, JmdictFurigana), `annotate_checked`
+//! also: uses the dictionaries' reading when IPADIC's isn't one of the
+//! readings they list for a word; joins words IPADIC splits apart that the
+//! dictionaries know as one (一/人 → 一人); and spreads readings over the
+//! kanji as JmdictFurigana does. Without them, nothing changes.
 
 use std::borrow::Cow;
 use std::path::{Path, PathBuf};
@@ -139,9 +146,23 @@ impl Furigana {
 
     /// `line` split into parts whose texts join back into `line`.
     pub fn annotate(&self, line: &str) -> Vec<Part> {
+        self.annotate_checked(line, &NoDictionaries)
+    }
+
+    /// Like `annotate`, with readings checked against the user's dictionaries.
+    pub fn annotate_checked(&self, line: &str, source: &impl ReadingSource) -> Vec<Part> {
         let mut parts: Vec<Part> = Vec::new();
-        for token in self.tokens(line) {
-            token_parts(&token).into_iter().for_each(|part| push(&mut parts, part));
+        for token in checked(self.tokens(line), source) {
+            let split = token
+                .reading
+                .as_deref()
+                .filter(|_| token.text.chars().any(needs_reading))
+                .and_then(|reading| source.split(&token.text, reading))
+                .filter(|split| split.iter().map(|p| p.text.as_str()).collect::<String>() == token.text);
+            split
+                .unwrap_or_else(|| token_parts(&token))
+                .into_iter()
+                .for_each(|part| push(&mut parts, part));
         }
         // Never change what is shown: if lindera dropped or altered anything,
         // show the line as it is.
@@ -151,6 +172,91 @@ impl Furigana {
         }
         parts
     }
+}
+
+/// What the user's dictionaries know about readings.
+pub trait ReadingSource {
+    /// Every reading (hiragana) the dictionaries give this exact written
+    /// form, most likely first; empty when they don't know it.
+    fn readings(&self, word: &str) -> Vec<String>;
+    /// How `reading` spreads over `word`'s kanji, when known (JmdictFurigana).
+    fn split(&self, word: &str, reading: &str) -> Option<Vec<Part>>;
+}
+
+/// No dictionaries installed: IPADIC alone.
+pub struct NoDictionaries;
+
+impl ReadingSource for NoDictionaries {
+    fn readings(&self, _word: &str) -> Vec<String> {
+        Vec::new()
+    }
+    fn split(&self, _word: &str, _reading: &str) -> Option<Vec<Part>> {
+        None
+    }
+}
+
+/// Parts of speech that can join into one dictionary word (一/人, 日本/人).
+fn joinable(token: &Token) -> bool {
+    matches!(token.pos.first().map(String::as_str), Some("名詞" | "接頭詞")) && token.text.chars().any(is_kanji)
+}
+
+/// Words never checked: names (their readings are their own) and anything
+/// conjugated (the dictionaries list the dictionary form, not this one).
+fn checkable(token: &Token) -> bool {
+    let proper = token.pos.get(1).is_some_and(|p| p == "固有名詞");
+    let uninflected = token.base.as_deref().is_none_or(|base| base == token.text);
+    !proper && uninflected && token.text.chars().any(needs_reading)
+}
+
+/// Tokens with the dictionaries' corrections (see the module notes).
+pub(crate) fn checked(tokens: Vec<Token>, source: &impl ReadingSource) -> Vec<Token> {
+    let mut out: Vec<Token> = Vec::with_capacity(tokens.len());
+    let mut i = 0;
+    while i < tokens.len() {
+        // Longest run of 2–3 nouns the dictionaries know as one word.
+        let joined = (2..=3).rev().filter(|n| i + n <= tokens.len()).find_map(|n| {
+            let run = &tokens[i..i + n];
+            if !run.iter().all(joinable) || run.iter().any(|t| t.pos.get(1).is_some_and(|p| p == "固有名詞")) {
+                return None;
+            }
+            let text: String = run.iter().map(|t| t.text.as_str()).collect();
+            let readings = source.readings(&text);
+            if readings.is_empty() {
+                return None;
+            }
+            let theirs: Option<String> = run.iter().map(|t| t.reading.clone()).collect::<Option<Vec<_>>>().map(|r| r.concat());
+            // Already right as separate words (行方+不明): keep them apart, so
+            // each keeps its own furigana. Joined only to correct the reading.
+            if theirs.as_ref().is_some_and(|reading| readings.contains(reading)) {
+                return None;
+            }
+            let reading = readings[0].clone();
+            Some((n, Token {
+                base: Some(text.clone()),
+                text,
+                reading: Some(reading),
+                pos: run[0].pos.clone(),
+                form: String::new(),
+            }))
+        });
+        if let Some((n, token)) = joined {
+            out.push(token);
+            i += n;
+            continue;
+        }
+
+        let mut token = tokens[i].clone();
+        i += 1;
+        if checkable(&token) {
+            let readings = source.readings(&token.text);
+            let known = token.reading.as_ref().is_some_and(|reading| readings.contains(reading));
+            if !readings.is_empty() && !known {
+                token.reading = Some(readings[0].clone());
+            }
+        }
+        out.push(token);
+    }
+    out
 }
 
 /// One word of a line, as `Furigana::tokens` gives it.
@@ -340,6 +446,58 @@ mod tests {
         let filled = fill_unknown(given, |word| (word == "鉗子").then(|| "かんし".to_string()));
         // Found → reading; not found (特注, 渥見) → plain, merged with its neighbours.
         assert_eq!(filled, parts(&[("特注の", None), ("鉗子", Some("かんし")), ("なんだ渥見", None)]));
+    }
+
+    /// A few words as Jitendex/JmdictFurigana list them.
+    struct Fake;
+    impl ReadingSource for Fake {
+        fn readings(&self, word: &str) -> Vec<String> {
+            let list: &[&str] = match word {
+                "今日中" => &["きょうじゅう"],
+                "日本人" => &["にほんじん", "にっぽんじん"],
+                "風車" => &["ふうしゃ", "かざぐるま"],
+                "山田" => &["さんでん"],
+                "行方不明" => &["ゆくえふめい"],
+                _ => &[],
+            };
+            list.iter().map(|r| r.to_string()).collect()
+        }
+        fn split(&self, word: &str, reading: &str) -> Option<Vec<Part>> {
+            (word == "少女" && reading == "しょうじょ").then(|| parts(&[("少", Some("しょう")), ("女", Some("じょ"))]))
+        }
+    }
+
+    fn shown(parts: &[Part]) -> String {
+        parts
+            .iter()
+            .map(|p| match &p.reading {
+                Some(r) => format!("{}({r})", p.text),
+                None => p.text.clone(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn readings_checked_against_dictionaries() {
+        let furigana = Furigana::open(&std::env::temp_dir().join("kotoba-furigana-test")).unwrap();
+        let with = |line: &str| shown(&furigana.annotate_checked(line, &Fake));
+        // Split by IPADIC (今日 + 中 read ちゅう), one word to the dictionary.
+        assert_eq!(with("今日中に終わる"), "今日中(きょうじゅう)に終(お)わる");
+        // IPADIC's reading is one the dictionary lists: kept.
+        assert_eq!(with("日本人です"), "日本人(にっぽんじん)です");
+        assert_eq!(with("風車が回る"), "風車(かざぐるま)が回(まわ)る");
+        // Names aren't checked (a dictionary word with the same kanji isn't the name).
+        assert_eq!(with("山田さん"), "山田(やまだ)さん");
+        // Already right as two words (行方+不明): not joined, each keeps its
+        // own furigana; JmdictFurigana's split over the kanji where it has one.
+        assert_eq!(with("行方不明の少女"), "行方(ゆくえ)不明(ふめい)の少(しょう)女(じょ)");
+        // Without dictionaries: exactly as before.
+        assert_eq!(shown(&furigana.annotate("今日中に終わる")), "今日(きょう)中(ちゅう)に終(お)わる");
+        // The text itself never changes.
+        for line in ["今日中に終わる", "日本人です", "(鈴木) いや　分がんね｡"] {
+            let joined: String = furigana.annotate_checked(line, &Fake).iter().map(|p| p.text.as_str()).collect();
+            assert_eq!(joined, line);
+        }
     }
 
     #[test]

@@ -1108,7 +1108,9 @@ async fn subtitle_furigana(
         lines
             .iter()
             .map(|line| {
-                jp_tv_core::furigana::fill_unknown(furigana.annotate(line), |word| {
+                // Checked against the installed dictionaries (Jitendex,
+                // JmdictFurigana); IPADIC alone when there are none.
+                jp_tv_core::furigana::fill_unknown(furigana.annotate_checked(line, &*dictionaries), |word| {
                     dictionaries.reading_of(word).ok().flatten()
                 })
             })
@@ -1557,6 +1559,14 @@ impl jp_tv_core::study_card::Lookups for DictionaryLookups {
     fn reading_of(&self, word: &str) -> Option<String> {
         self.0.reading_of(word).ok().flatten()
     }
+
+    fn readings(&self, word: &str) -> Vec<String> {
+        jp_tv_core::furigana::ReadingSource::readings(&*self.0, word)
+    }
+
+    fn furigana_split(&self, word: &str, reading: &str) -> Option<Vec<jp_tv_core::furigana::Part>> {
+        jp_tv_core::furigana::ReadingSource::split(&*self.0, word, reading)
+    }
 }
 
 /// The kanji-learn study card for a mined card (preview; sending comes later).
@@ -1796,22 +1806,6 @@ async fn download_and_import(app: &AppHandle, url: &str) -> Result<DictionaryInf
     result
 }
 
-/// Install the required dictionaries that are missing (all of them on first
-/// launch). Runs at every start, so one that failed offline comes next time.
-async fn install_required_dictionaries(app: AppHandle) {
-    let state = app.state::<AppState>();
-    let installed = state.dictionaries.list().unwrap_or_default();
-    for entry in dictionary::catalog().iter().filter(|entry| entry.required) {
-        if installed.iter().any(|d| d.source_url.as_deref() == Some(entry.url.as_str())) {
-            continue;
-        }
-        if let Err(err) = install_catalog_dictionary(&app, &entry.url).await {
-            eprintln!("installing {}: {err}", entry.family);
-            let _ = app.emit("dictionary-failed", format!("{}: {err}", entry.family));
-        }
-    }
-}
-
 /// Catalog URLs downloading right now (for Settings opened mid-install).
 #[tauri::command]
 fn dictionary_installing() -> Vec<String> {
@@ -1834,16 +1828,7 @@ async fn dictionary_set_enabled(
     id: i64,
     enabled: bool,
 ) -> Result<(), String> {
-    if !enabled && is_required_dictionary(&state, id) {
-        return Err("This dictionary is required and can't be turned off".to_string());
-    }
     state.dictionaries.set_enabled(id, enabled).map_err(|err| format!("{err:#}"))
-}
-
-fn is_required_dictionary(state: &AppState, id: i64) -> bool {
-    state.dictionaries.list().unwrap_or_default().iter().any(|d| {
-        d.id == id && d.source_url.as_deref().is_some_and(dictionary::is_required)
-    })
 }
 
 #[tauri::command]
@@ -1853,14 +1838,44 @@ async fn dictionary_move(state: tauri::State<'_, AppState>, id: i64, direction: 
 
 #[tauri::command]
 async fn dictionary_delete(state: tauri::State<'_, AppState>, id: i64) -> Result<(), String> {
-    if is_required_dictionary(&state, id) {
-        return Err("This dictionary is required and can't be removed".to_string());
-    }
     let store = state.dictionaries.clone();
     tauri::async_runtime::spawn_blocking(move || store.delete(id))
         .await
         .map_err(blocking_err)?
         .map_err(|err| format!("{err:#}"))
+}
+
+/// Which kinds of dictionaries are on, for saying what's missing instead
+/// of showing nothing (popup, Mining page). Any dictionary of a kind counts.
+#[derive(Serialize)]
+struct Coverage {
+    /// Word meanings (definitions, monolingual; not name dictionaries).
+    words: bool,
+    kanji: bool,
+    frequency: bool,
+    furigana: bool,
+}
+
+fn coverage(state: &AppState) -> Coverage {
+    let list = state.dictionaries.list().unwrap_or_default();
+    let on: Vec<_> = list.iter().filter(|d| d.enabled).collect();
+    let category = |d: &DictionaryInfo| {
+        dictionary::catalog()
+            .iter()
+            .find(|entry| Some(entry.url.as_str()) == d.source_url.as_deref())
+            .map(|entry| entry.category)
+    };
+    Coverage {
+        words: on.iter().any(|d| d.terms > 0 && category(d) != Some("Names")),
+        kanji: on.iter().any(|d| d.kanji > 0),
+        frequency: on.iter().any(|d| d.frequency > 0),
+        furigana: on.iter().any(|d| d.furigana > 0),
+    }
+}
+
+#[tauri::command]
+fn dictionary_coverage(state: tauri::State<'_, AppState>) -> Coverage {
+    coverage(&state)
 }
 
 #[tauri::command]
@@ -1967,7 +1982,6 @@ pub fn run() {
                 secondary: Mutex::new(std::collections::HashMap::new()),
             });
             tauri::async_runtime::spawn(install_default_catalogs(app.handle().clone()));
-            tauri::async_runtime::spawn(install_required_dictionaries(app.handle().clone()));
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2015,6 +2029,7 @@ pub fn run() {
             dictionary_catalog,
             dictionary_install,
             dictionary_installing,
+            dictionary_coverage,
             dictionary_import_file,
             dictionary_set_enabled,
             dictionary_move,

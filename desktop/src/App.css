@@ -2958,3 +2958,90 @@ kbd {
   background: var(--accent-soft);
   color: #cfc9ff;
 }
+
+/* Settings → Dictionaries: what Kotoba needs, kind by kind. */
+.kinds {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin: 4px 0 18px;
+}
+
+.kinds-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  font-size: 13px;
+  margin-bottom: 2px;
+}
+
+.kind-row {
+  display: grid;
+  grid-template-columns: 22px minmax(160px, 1fr) minmax(200px, 1.4fr);
+  align-items: center;
+  gap: 12px;
+  padding: 10px 14px;
+  background: var(--card);
+  border: 1px dashed rgba(124, 108, 255, 0.4);
+  border-radius: var(--radius);
+}
+
+.kind-row.ok {
+  border-style: solid;
+  border-color: var(--border);
+}
+
+.kind-mark {
+  font-size: 15px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.kind-row.ok .kind-mark {
+  color: var(--ok, #35d0ba);
+}
+
+.kind-main,
+.kind-status {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  min-width: 0;
+  font-size: 12.5px;
+}
+
+.kind-suggestion {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.catalog-use {
+  margin: -4px 0 8px;
+}
+
+@media (max-width: 720px) {
+  .kind-row {
+    grid-template-columns: 22px 1fr;
+  }
+  .kind-status {
+    grid-column: 2;
+  }
+}
+
+/* Above the installed dictionaries: what their order does. */
+.dict-order-note {
+  margin: 0 0 4px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+/* Mining page: a part a card lacks because its dictionary type is missing. */
+.mined-missing {
+  display: block;
+  margin: 4px 0;
+  font-size: 12px;
+  color: #f0c079;
+}

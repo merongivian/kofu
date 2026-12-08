@@ -1,7 +1,7 @@
 // Shapes shared by Kotoba's player and the overlay added to streaming pages.
 // Nothing here knows about a particular site or how Kotoba is reached.
 
-import type { LookupResult, TargetWord } from "../dictionary";
+import type { Coverage, LookupResult, TargetWord } from "../dictionary";
 
 /** One timed subtitle line (or block of lines, joined by "\n"). Seconds. */
 export type Cue = { start: number; end: number; text: string; style: string; positioned: boolean };
@@ -44,6 +44,8 @@ export interface Backend {
   mine(line: MineLine, media: { image?: CapturedFile; audio?: CapturedFile; title?: string }): Promise<MineOutcome>;
   /** Bring Kotoba's main window forward, where that's possible. */
   showApp?(): Promise<void>;
+  /** Which kinds of dictionaries are installed (to say what's missing). */
+  coverage?(): Promise<Coverage>;
 }
 
 /** One of a site's text subtitle tracks. */

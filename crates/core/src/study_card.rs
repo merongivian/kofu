@@ -51,6 +51,28 @@ pub trait Lookups {
     fn reading_of(&self, _word: &str) -> Option<String> {
         None
     }
+    /// Every reading the word dictionaries give this written form, most
+    /// likely first (corrects the analysis, as the player's furigana does).
+    /// Empty without word dictionaries.
+    fn readings(&self, _word: &str) -> Vec<String> {
+        Vec::new()
+    }
+    /// How `reading` spreads over `word`'s kanji (JmdictFurigana), when known.
+    fn furigana_split(&self, _word: &str, _reading: &str) -> Option<Vec<Part>> {
+        None
+    }
+}
+
+/// The lookups as the furigana checker's reading source.
+struct Source<'a>(&'a dyn Lookups);
+
+impl furigana::ReadingSource for Source<'_> {
+    fn readings(&self, word: &str) -> Vec<String> {
+        self.0.readings(word)
+    }
+    fn split(&self, word: &str, reading: &str) -> Option<Vec<Part>> {
+        self.0.furigana_split(word, reading)
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -136,7 +158,9 @@ pub fn build(mined: &Mined, analyzer: &Furigana, lookups: &dyn Lookups) -> Study
         !at.is_empty() && mined.word.is_none_or(|word| at.chars().any(|c| word.contains(c)))
     });
 
-    let mut units = group(analyzer.tokens(&sentence));
+    // Readings checked against the installed dictionaries, as in the player
+    // (今日中 → きょうじゅう); the analysis alone without them.
+    let mut units = group(furigana::checked(analyzer.tokens(&sentence), &Source(lookups)));
     // Same fallback as the player's furigana: unknown words read from the
     // installed dictionaries.
     for unit in units.iter_mut() {
@@ -437,7 +461,7 @@ fn kanji_entries(unit: &Unit, mined: &Mined, lookups: &dyn Lookups) -> Vec<Kanji
     for part in &unit.parts {
         let Some(run_reading) = &part.reading else { continue };
         let run: Vec<char> = part.text.chars().collect();
-        let split = if run.len() > 1 { split_reading(&run, run_reading, lookups) } else { None };
+        let split = if run.len() > 1 { per_kanji(&run, run_reading, lookups) } else { None };
         for (i, c) in run.iter().enumerate() {
             if !is_kanji(*c) || *c == '々' || entries.iter().any(|e: &KanjiEntry| e.kanji == c.to_string()) {
                 continue;
@@ -445,7 +469,7 @@ fn kanji_entries(unit: &Unit, mined: &Mined, lookups: &dyn Lookups) -> Vec<Kanji
             let (kanji_reading, compound_reading) = if run.len() == 1 {
                 (Some(run_reading.clone()), None)
             } else {
-                (split.as_ref().map(|s| s[i].clone()), Some(run_reading.clone()))
+                (split.as_ref().and_then(|s| s[i].clone()), Some(run_reading.clone()))
             };
             entries.push(KanjiEntry {
                 kanji: c.to_string(),
@@ -506,6 +530,27 @@ fn voice(c: char) -> Vec<char> {
         out.push("ぱぴぷぺぽ".chars().nth(i).unwrap_or(c));
     }
     out
+}
+
+/// Each kanji's share of a compound's reading: JmdictFurigana's split when
+/// installed (None for kanji read together, 今日 きょう), else worked out
+/// from the kanji dictionary's readings, else unknown.
+fn per_kanji(run: &[char], reading: &str, lookups: &dyn Lookups) -> Option<Vec<Option<String>>> {
+    let text: String = run.iter().collect();
+    let from_furigana = lookups
+        .furigana_split(&text, reading)
+        .filter(|parts| parts.iter().map(|p| p.text.as_str()).collect::<String>() == text)
+        .map(|parts| {
+            parts
+                .iter()
+                .flat_map(|part| {
+                    let single = part.text.chars().count() == 1;
+                    let share = if single { part.reading.clone().or_else(|| Some(to_hiragana(&part.text))) } else { None };
+                    std::iter::repeat(share).take(part.text.chars().count())
+                })
+                .collect::<Vec<_>>()
+        });
+    from_furigana.or_else(|| split_reading(run, reading, lookups).map(|split| split.into_iter().map(Some).collect()))
 }
 
 /// `reading` split over the kanji of `run`, when its kanji's readings explain
@@ -594,6 +639,64 @@ mod tests {
         assert_eq!((shin.before.as_str(), shin.after.as_str()), ("地", ""));
         let ji = card.entries.iter().find(|e| e.kanji == "地").unwrap();
         assert_eq!(ji.kanji_reading.as_deref(), Some("じ"));
+    }
+
+    /// Word dictionaries and JmdictFurigana installed (no kanji dictionary).
+    struct WithWords;
+    impl Lookups for WithWords {
+        fn gloss(&self, _text: &str, _base: Option<&str>) -> Option<Gloss> {
+            None
+        }
+        fn kanji_readings(&self, _kanji: char) -> Option<Vec<String>> {
+            None
+        }
+        fn readings(&self, word: &str) -> Vec<String> {
+            match word {
+                "今日中" => vec!["きょうじゅう".into()],
+                "地震" => vec!["じしん".into()],
+                _ => Vec::new(),
+            }
+        }
+        fn furigana_split(&self, word: &str, reading: &str) -> Option<Vec<Part>> {
+            let part = |text: &str, reading: &str| Part { text: text.into(), reading: Some(reading.into()) };
+            match (word, reading) {
+                ("地震", "じしん") => Some(vec![part("地", "じ"), part("震", "しん")]),
+                ("今日", "きょう") => Some(vec![part("今日", "きょう")]),
+                _ => None,
+            }
+        }
+    }
+
+    #[test]
+    fn dictionaries_correct_and_split_readings() {
+        // Checked reading, as in the player: 今日中 is きょうじゅう, not こんにちちゅう.
+        let card = build(&mined("今日中に終わる", "終わる", "おわる", None), analyzer(), &WithWords);
+        assert!(card.sentence_hiragana.starts_with("きょうじゅうに"), "{}", card.sentence_hiragana);
+        assert!(units_fit(&card));
+        // Kanji shares from JmdictFurigana, with no kanji dictionary.
+        let card = build(&mined("大きな地震が来る", "地震", "じしん", Some((3, 2))), analyzer(), &WithWords);
+        let shin = card.entries.iter().find(|e| e.kanji == "震").unwrap();
+        assert_eq!(shin.kanji_reading.as_deref(), Some("しん"));
+        // Read together (今日): no share per kanji.
+        let card = build(&mined("今日は", "今日", "きょう", Some((0, 2))), analyzer(), &WithWords);
+        assert_eq!(card.entries[0].kanji_reading, None);
+    }
+
+    #[test]
+    fn no_dictionaries_at_all() {
+        struct Nothing;
+        impl Lookups for Nothing {
+            fn gloss(&self, _text: &str, _base: Option<&str>) -> Option<Gloss> {
+                None
+            }
+            fn kanji_readings(&self, _kanji: char) -> Option<Vec<String>> {
+                None
+            }
+        }
+        let card = build(&mined("大きな地震が来る", "地震", "じしん", Some((3, 2))), analyzer(), &Nothing);
+        assert_eq!(card.sentence_hiragana, "おおきなじしんがくる");
+        assert!(units_fit(&card));
+        assert_eq!(card.entries.iter().find(|e| e.kanji == "震").unwrap().kanji_reading, None);
     }
 
     #[test]

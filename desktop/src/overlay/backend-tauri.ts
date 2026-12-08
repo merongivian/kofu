@@ -1,5 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
-import type { LookupResult } from "../dictionary";
+import type { Coverage, LookupResult } from "../dictionary";
 import type { Backend, Cue, Language, MineOutcome, RubyPart } from "./types";
 
 /** Kotoba reached from a streaming page that Kotoba itself opened (the web
@@ -19,4 +19,5 @@ export const tauriBackend: Backend = {
       title: media.title ?? null,
     }),
   showApp: () => invoke<void>("plugin:kotoba-web|show_kotoba"),
+  coverage: () => invoke<Coverage>("plugin:kotoba-web|coverage"),
 };

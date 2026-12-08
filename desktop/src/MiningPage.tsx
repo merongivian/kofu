@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
-import { Glossary, KanjiList, PitchView, type WordDetails } from "./dictionary";
+import { Glossary, KanjiList, PitchView, type Coverage, type WordDetails } from "./dictionary";
 
 export type MinedCard = {
   id: string;
@@ -47,7 +47,15 @@ type StudyCard = {
 };
 
 /** Preview of the kanji-learn card: hiragana sentence, tappable words, kanji. */
-function StudyPreview({ id, onError }: { id: string; onError: (message: string | null) => void }) {
+function StudyPreview({
+  id,
+  coverage,
+  onError,
+}: {
+  id: string;
+  coverage: Coverage | null;
+  onError: (message: string | null) => void;
+}) {
   const [study, setStudy] = useState<StudyCard | null>(null);
 
   useEffect(() => {
@@ -119,6 +127,17 @@ function StudyPreview({ id, onError }: { id: string; onError: (message: string |
       ) : (
         <p className="muted">No kanji to quiz (mine a word with kanji from the dictionary popup).</p>
       )}
+      {coverage && !coverage.kanji && study.entries.some((entry) => !entry.kanjiReading) && (
+        <p className="mined-missing">
+          Kanji readings need a Kanji dictionary (e.g. KANJIDIC): add one in Settings → Dictionaries.
+        </p>
+      )}
+      {coverage && !coverage.words && (
+        <p className="mined-missing">
+          Word meanings need a word dictionary (e.g. Jitendex, or JMdict in your language): add one in Settings →
+          Dictionaries.
+        </p>
+      )}
     </div>
   );
 }
@@ -164,11 +183,13 @@ function useMedia(name?: string | null): string | null {
 
 function CardRow({
   card,
+  coverage,
   onSave,
   onDelete,
   onError,
 }: {
   card: MinedCard;
+  coverage: Coverage | null;
   onSave: (card: MinedCard, text: string, note: string) => Promise<void>;
   onDelete: (card: MinedCard) => void;
   onError: (message: string | null) => void;
@@ -227,6 +248,17 @@ function CardRow({
             )}
           </div>
         )}
+        {card.word && coverage && (() => {
+          const missing = [
+            !coverage.frequency && !details?.frequencies.length ? "frequency (a Frequency dictionary)" : null,
+            !coverage.kanji && /\p{sc=Han}/u.test(card.word) && !details?.kanji.length
+              ? "kanji details (a Kanji dictionary)"
+              : null,
+          ].filter(Boolean);
+          return missing.length ? (
+            <span className="mined-missing">No {missing.join(" or ")}: add in Settings → Dictionaries.</span>
+          ) : null;
+        })()}
 
         {details && details.definitions.length > 0 ? (
           <div className="mined-defs">
@@ -294,7 +326,7 @@ function CardRow({
             </button>
           </div>
         </div>
-        {showStudy && <StudyPreview id={card.id} onError={onError} />}
+        {showStudy && <StudyPreview id={card.id} coverage={coverage} onError={onError} />}
       </div>
     </article>
   );
@@ -303,6 +335,18 @@ function CardRow({
 export default function MiningPage({ onError, onNotice }: Props) {
   const [cards, setCards] = useState<MinedCard[]>([]);
   const [exporting, setExporting] = useState(false);
+  /** Which kinds of dictionaries are installed, to say what cards will lack. */
+  const [coverage, setCoverage] = useState<Coverage | null>(null);
+  useEffect(() => {
+    invoke<Coverage>("dictionary_coverage").then(setCoverage).catch(() => {});
+  }, []);
+  const lacking = coverage
+    ? [
+        !coverage.words ? "word meanings and word cards (a Word meanings dictionary, e.g. Jitendex)" : null,
+        !coverage.kanji ? "kanji details (a Kanji dictionary, e.g. KANJIDIC)" : null,
+        !coverage.frequency ? "how common words are (a Frequency dictionary, e.g. JPDB)" : null,
+      ].filter((item): item is string => Boolean(item))
+    : [];
 
   const loadCards = useCallback(async () => {
     try {
@@ -368,6 +412,13 @@ export default function MiningPage({ onError, onNotice }: Props) {
         </div>
       </section>
 
+      {lacking.length > 0 && (
+        <div className="banner warn">
+          New cards will have no {lacking.join(", no ")}. Sentence, screenshot and audio are saved anyway. Add the
+          missing types in Settings → Dictionaries (any dictionary of the type works).
+        </div>
+      )}
+
       <div className="mining-bar">
         <div className="mined-actions">
           <button className="ghost" disabled={!cards.length || exporting} onClick={exportCards}>
@@ -388,7 +439,7 @@ export default function MiningPage({ onError, onNotice }: Props) {
           </div>
         )}
         {cards.map((card) => (
-          <CardRow key={card.id} card={card} onSave={save} onDelete={remove} onError={onError} />
+          <CardRow key={card.id} card={card} coverage={coverage} onSave={save} onDelete={remove} onError={onError} />
         ))}
       </section>
     </>

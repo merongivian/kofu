@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import type { DictionaryInfo } from "./dictionary";
+import { CATEGORY_USE, NEEDED_KINDS, kindOf } from "./dictionaryTypes";
 
 type CatalogItem = {
   id: string;
@@ -13,8 +14,8 @@ type CatalogItem = {
   description: string;
   size_mb: number;
   url: string;
-  /** Installed automatically; can't be removed or turned off. */
-  required: boolean;
+  /** Suggested while missing: a good starting set (nothing installs by itself). */
+  recommended: boolean;
   installed: boolean;
 };
 
@@ -26,13 +27,14 @@ type Props = {
 };
 
 const CATEGORY_ORDER = [
-  "Definitions",
-  "Monolingual (日本語)",
+  "Word meanings",
+  "Word meanings in Japanese",
   "Names",
   "Kanji",
   "Frequency",
   "Kanji frequency",
   "Pitch accent",
+  "Furigana",
 ];
 
 function formatSize(mb: number): string {
@@ -44,6 +46,7 @@ function describe(dictionary: DictionaryInfo): string {
   if (dictionary.terms) parts.push(`${dictionary.terms.toLocaleString()} terms`);
   if (dictionary.meta) parts.push(`${dictionary.meta.toLocaleString()} frequency/pitch entries`);
   if (dictionary.kanji) parts.push(`${dictionary.kanji.toLocaleString()} kanji`);
+  if (dictionary.furigana) parts.push(`${dictionary.furigana.toLocaleString()} words with furigana`);
   return parts.join(" · ");
 }
 
@@ -80,8 +83,9 @@ export default function SettingsPage({ onError, onNotice }: Props) {
   const [expanded, setExpanded] = useState<Set<string>>(new Set());
   const [progress, setProgress] = useState<Record<string, Progress>>({});
   const [busy, setBusy] = useState<Set<string>>(new Set());
-  /** Catalog URLs the app is downloading by itself (required dictionaries). */
-  const [autoInstalling, setAutoInstalling] = useState<string[]>([]);
+  /** Catalog URLs downloading from an earlier visit (installs keep going
+   * when Settings is closed). */
+  const [inFlight, setInFlight] = useState<string[]>([]);
   const [jimakuKey, setJimakuKey] = useState("");
   const [savedKey, setSavedKey] = useState("");
   const [deeplKey, setDeeplKey] = useState("");
@@ -146,7 +150,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
       ]);
       setInstalled(list);
       setCatalog(items);
-      setAutoInstalling(downloading);
+      setInFlight(downloading);
     } catch (err) {
       onError(String(err));
     }
@@ -191,6 +195,13 @@ export default function SettingsPage({ onError, onNotice }: Props) {
       markBusy(item.url, false);
       clearProgress(item.url);
       await reload();
+    }
+  }
+
+  /** The suggestion for every kind still missing, one after another. */
+  async function installRecommended() {
+    for (const item of missingSuggestions.filter((c) => !installing(c.url))) {
+      await install(item);
     }
   }
 
@@ -254,7 +265,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
       return next;
     });
 
-  const installing = (url: string) => busy.has(url) || autoInstalling.includes(url);
+  const installing = (url: string) => busy.has(url) || inFlight.includes(url);
 
   const installButton = (item: CatalogItem) =>
     item.installed ? (
@@ -265,8 +276,18 @@ export default function SettingsPage({ onError, onNotice }: Props) {
       </button>
     );
 
-  /** Required dictionaries still missing (downloading, or failed offline). */
-  const requiredMissing = catalog.filter((c) => c.required && !c.installed);
+  /** Catalog category of an installed dictionary (when it came from the catalog). */
+  const categoryOf = (d: DictionaryInfo) => catalog.find((c) => c.url === d.source_url)?.category;
+  /** What mining needs, kind by kind: which dictionaries provide it, else the suggestion. */
+  const kinds = NEEDED_KINDS.map((kind) => ({
+    kind,
+    providers: installed.filter((d) => d.enabled && kind.provides(d, categoryOf(d))),
+    turnedOff: installed.some((d) => !d.enabled && kind.provides(d, categoryOf(d))),
+    suggestion: catalog.find((c) => c.id === kind.recommended),
+  }));
+  const missingSuggestions = kinds
+    .filter(({ providers, suggestion }) => providers.length === 0 && suggestion && !suggestion.installed)
+    .map(({ suggestion }) => suggestion!);
   const importing = [...busy].filter((key) => !key.startsWith("http") && !/^\d+$/.test(key));
 
   return (
@@ -381,9 +402,8 @@ export default function SettingsPage({ onError, onNotice }: Props) {
           <h2>Dictionaries</h2>
           <p className="hero-sub">
             Hover a subtitle to look words up. Kotoba reads Yomitan-format dictionaries: pick from
-            the list, or import any Yomitan <code>.zip</code> you already have. The three required
-            ones are installed for you. When several dictionaries define the same word, the one
-            higher in the list shows first.
+            the list, or import any Yomitan <code>.zip</code> you already have. Nothing is installed
+            for you: the recommended ones below are a good start, and any others work just as well.
           </p>
         </div>
       </section>
@@ -397,24 +417,56 @@ export default function SettingsPage({ onError, onNotice }: Props) {
         </button>
       </div>
 
-      {requiredMissing.map((item) => (
-        <div key={item.url} className="dict-row">
-          <div className="dict-row-main">
-            <strong>{item.id === "jitendex" ? "Jitendex" : item.family}</strong>
-            <span className="catalog-desc">{item.description}</span>
-            {installing(item.url) ? (
-              <ProgressBar progress={progress[item.url] ?? { key: item.url, stage: "downloading", progress: -1 }} />
-            ) : (
-              <span className="muted">Not downloaded yet (offline?)</span>
-            )}
-          </div>
-          {!installing(item.url) && (
-            <button className="play" onClick={() => install(item)}>
-              Retry
+      <section className="kinds">
+        <div className="kinds-head">
+          <span>
+            <strong>What Kotoba needs</strong>
+            <span className="muted"> · any dictionary of each kind works; the recommended one is a good default</span>
+          </span>
+          {missingSuggestions.length > 1 && (
+            <button
+              className="play"
+              onClick={installRecommended}
+              disabled={missingSuggestions.every((c) => installing(c.url))}
+            >
+              Install all recommended ({formatSize(missingSuggestions.reduce((sum, c) => sum + c.size_mb, 0))})
             </button>
           )}
         </div>
-      ))}
+        {kinds.map(({ kind, providers, turnedOff, suggestion }) => (
+          <div key={kind.key} className={`kind-row${providers.length ? " ok" : ""}`}>
+            <span className="kind-mark" aria-hidden>
+              {providers.length ? "✓" : "○"}
+            </span>
+            <div className="kind-main">
+              <strong>{kind.label}</strong>
+              <span className="catalog-desc">{kind.use}</span>
+            </div>
+            <div className="kind-status">
+              {providers.length > 0 ? (
+                <span>{providers.map((d) => d.title).join(", ")}</span>
+              ) : (
+                <>
+                  {suggestion && (
+                    <div className="kind-suggestion">
+                      <span className="muted">
+                        Recommended: {suggestion.family}
+                        {suggestion.variant !== "—" ? ` · ${suggestion.variant}` : ""} ({formatSize(suggestion.size_mb)})
+                      </span>
+                      {installButton(suggestion)}
+                    </div>
+                  )}
+                  <span className="muted">
+                    {turnedOff ? "Installed but turned off. " : ""}Or any “{kind.categories.join("” / “")}” dictionary
+                    from Add dictionary.
+                  </span>
+                  {suggestion && <ProgressBar progress={progress[suggestion.url]} />}
+                </>
+              )}
+            </div>
+          </div>
+        ))}
+      </section>
 
       {importing.map((key) => (
         <div key={key} className="dict-row">
@@ -426,19 +478,24 @@ export default function SettingsPage({ onError, onNotice }: Props) {
       ))}
 
       <section className="dict-list">
-        {installed.length === 0 && importing.length === 0 && requiredMissing.length === 0 && (
+        {installed.length > 1 && (
+          <p className="dict-order-note">
+            Order matters: when several dictionaries have the same word, the one higher in the list shows
+            first in the popup, and its reading and definition go on word cards. Use ↑ ↓ to rearrange.
+          </p>
+        )}
+        {installed.length === 0 && importing.length === 0 && (
           <div className="empty" onClick={() => setShowCatalog(true)}>
             <div className="empty-mark">辞</div>
             <h3>No dictionaries yet</h3>
             <p>
-              Add at least one definitions dictionary (Jitendex for English, JMdict for Spanish
+              Add at least one word meanings dictionary (Jitendex for English, JMdict for Spanish
               and others). A frequency list sorts results by how common words are.
             </p>
           </div>
         )}
 
         {installed.map((dictionary, index) => {
-          const required = catalog.some((c) => c.required && c.url === dictionary.source_url);
           return (
           <article key={dictionary.id} className={`dict-row${dictionary.enabled ? "" : " disabled"}`}>
             <div className="dict-order">
@@ -460,7 +517,10 @@ export default function SettingsPage({ onError, onNotice }: Props) {
               </button>
             </div>
             <div className="dict-row-main">
-              <strong>{dictionary.title}</strong>
+              <div className="catalog-title">
+                <strong>{dictionary.title}</strong>
+                <span className="badge">{kindOf(dictionary, categoryOf(dictionary))}</span>
+              </div>
               {catalog.find((c) => c.url === dictionary.source_url) && (
                 <span className="catalog-desc">
                   {catalog.find((c) => c.url === dictionary.source_url)!.description}
@@ -472,12 +532,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
               </span>
               {dictionary.attribution && <span className="dict-attribution">{dictionary.attribution}</span>}
             </div>
-            {required ? (
-              <span className="badge ok" title="Installed automatically; Kotoba needs it">
-                Required
-              </span>
-            ) : (
-              <>
+            <>
                 <label className="switch" title={dictionary.enabled ? "Enabled" : "Disabled"}>
                   <input
                     type="checkbox"
@@ -495,8 +550,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
                 >
                   {busy.has(String(dictionary.id)) ? "Removing…" : "Remove"}
                 </button>
-              </>
-            )}
+            </>
           </article>
           );
         })}
@@ -517,6 +571,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
             {grouped.map(([category, families]) => (
               <section key={category} className="catalog-group">
                 <h3>{category}</h3>
+                {CATEGORY_USE[category] && <p className="catalog-desc catalog-use">{CATEGORY_USE[category]}</p>}
                 {families.map(([family, variants]) => {
                   if (variants.length === 1) {
                     const item = variants[0];
@@ -526,7 +581,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
                           <div className="catalog-title">
                             <strong>{family}</strong>
                             <span className="muted">{formatSize(item.size_mb)}</span>
-                            {item.required && <span className="badge ok">required</span>}
+                            {item.recommended && <span className="badge">recommended</span>}
                           </div>
                           <span className="catalog-desc">{item.description}</span>
                           <ProgressBar progress={progress[item.url]} />
@@ -545,7 +600,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
                           <strong>{family}</strong>
                           <span className="muted">{variants.length} options</span>
                           {installedCount > 0 && <span className="badge ok">{installedCount} installed</span>}
-                          {variants.some((v) => v.required) && <span className="badge ok">required</span>}
+                          {variants.some((v) => v.recommended) && <span className="badge">recommended</span>}
                         </div>
                         <span className="catalog-desc">{variants[0].description}</span>
                       </button>

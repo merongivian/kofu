@@ -30,6 +30,10 @@ pub struct DictionaryInfo {
     pub terms: i64,
     pub meta: i64,
     pub kanji: i64,
+    /// Words with furigana (JmdictFurigana).
+    pub furigana: i64,
+    /// Frequency entries (`meta` also counts pitch accent and the like).
+    pub frequency: i64,
     pub priority: i64,
     pub enabled: bool,
     /// Where it was downloaded from, so the catalog can show it as installed.
@@ -142,8 +146,35 @@ impl DictionaryStore {
              CREATE INDEX IF NOT EXISTS kanji_meta_character ON kanji_meta(character);
              CREATE TABLE IF NOT EXISTS tags (
                  dict INTEGER NOT NULL, name TEXT NOT NULL, category TEXT, notes TEXT);
-             CREATE INDEX IF NOT EXISTS tags_name ON tags(dict, name);",
+             CREATE INDEX IF NOT EXISTS tags_name ON tags(dict, name);
+             CREATE TABLE IF NOT EXISTS furigana (
+                 dict INTEGER NOT NULL, text TEXT NOT NULL, reading TEXT NOT NULL, parts TEXT NOT NULL);
+             CREATE INDEX IF NOT EXISTS furigana_text ON furigana(text);",
         )?;
+        // Older databases: the furigana count column (JmdictFurigana).
+        let has_furigana_count = conn
+            .prepare("SELECT 1 FROM pragma_table_info('dictionaries') WHERE name = 'furigana'")?
+            .exists([])?;
+        if !has_furigana_count {
+            // JmdictFurigana installed before the column existed kept its
+            // count as `terms`: move it, so it isn't taken for a word dictionary.
+            conn.execute_batch(
+                "ALTER TABLE dictionaries ADD COLUMN furigana INTEGER NOT NULL DEFAULT 0;
+                 UPDATE dictionaries SET furigana = terms, terms = 0
+                  WHERE id IN (SELECT DISTINCT dict FROM furigana);",
+            )?;
+        }
+        // Older databases: the frequency count column, counted once.
+        let has_frequency_count = conn
+            .prepare("SELECT 1 FROM pragma_table_info('dictionaries') WHERE name = 'frequency'")?
+            .exists([])?;
+        if !has_frequency_count {
+            conn.execute_batch(
+                "ALTER TABLE dictionaries ADD COLUMN frequency INTEGER NOT NULL DEFAULT 0;
+                 UPDATE dictionaries SET frequency =
+                     (SELECT COUNT(*) FROM term_meta WHERE term_meta.dict = dictionaries.id AND mode = 'freq');",
+            )?;
+        }
         // Imports interrupted by a crash leave half a dictionary behind.
         let broken: Vec<i64> = conn
             .prepare("SELECT id FROM dictionaries WHERE complete = 0")?
@@ -163,7 +194,7 @@ impl DictionaryStore {
         let conn = self.lock();
         let mut stmt = conn.prepare(
             "SELECT id, title, revision, author, url, description, attribution, terms, meta,
-                    kanji, priority, enabled, source_url
+                    kanji, priority, enabled, source_url, furigana, frequency
              FROM dictionaries WHERE complete = 1 ORDER BY priority",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -181,6 +212,8 @@ impl DictionaryStore {
                 priority: row.get(10)?,
                 enabled: row.get::<_, i64>(11)? != 0,
                 source_url: row.get(12)?,
+                furigana: row.get(13)?,
+                frequency: row.get(14)?,
             })
         })?;
         Ok(rows.collect::<rusqlite::Result<_>>()?)
@@ -241,6 +274,16 @@ impl DictionaryStore {
     ) -> Result<DictionaryInfo> {
         let file = std::fs::File::open(zip_path)?;
         let mut archive = zip::ZipArchive::new(file).context("not a valid zip file")?;
+
+        // JmdictFurigana: not a Yomitan dictionary, a single JSON list.
+        let names: Vec<String> = (0..archive.len())
+            .filter_map(|i| archive.by_index(i).ok().and_then(|f| f.name().ok().map(|n| n.to_string())))
+            .collect();
+        if !names.iter().any(|n| n.rsplit('/').next() == Some("index.json")) {
+            if let Some(name) = names.iter().find(|n| n.ends_with("Furigana.json")) {
+                return self.import_furigana(&mut archive, &name.clone(), source_url, progress);
+            }
+        }
 
         let index: Value = serde_json::from_slice(&read_entry(&mut archive, "index.json")?)
             .context("index.json is not valid JSON — is this a Yomitan dictionary?")?;
@@ -326,7 +369,9 @@ impl DictionaryStore {
                 progress((done + 1) as f32 / banks.len() as f32);
             }
             self.lock().execute(
-                "UPDATE dictionaries SET terms = ?1, meta = ?2, kanji = ?3, complete = 1 WHERE id = ?4",
+                "UPDATE dictionaries SET terms = ?1, meta = ?2, kanji = ?3, complete = 1,
+                     frequency = (SELECT COUNT(*) FROM term_meta WHERE dict = ?4 AND mode = 'freq')
+                 WHERE id = ?4",
                 params![terms, meta, kanji, id],
             )?;
             self.lock().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
@@ -515,6 +560,137 @@ impl DictionaryStore {
         })
     }
 
+    /// Every reading the enabled dictionaries give an exact written form:
+    /// word dictionaries first (by priority, best-ranked entry first), then
+    /// JmdictFurigana. Empty when none knows it.
+    pub fn readings(&self, expression: &str) -> Result<Vec<String>> {
+        let conn = self.lock();
+        let mut out: Vec<String> = Vec::new();
+        let mut terms = conn.prepare_cached(
+            "SELECT t.reading FROM terms t JOIN dictionaries d ON d.id = t.dict
+             WHERE t.expression = ?1 AND d.enabled = 1 AND d.complete = 1
+               AND t.reading <> '' AND t.reading <> t.expression
+             ORDER BY d.priority, t.score DESC",
+        )?;
+        let mut furigana = conn.prepare_cached(
+            "SELECT f.reading FROM furigana f JOIN dictionaries d ON d.id = f.dict
+             WHERE f.text = ?1 AND d.enabled = 1 AND d.complete = 1 ORDER BY f.rowid",
+        )?;
+        for stmt in [&mut terms, &mut furigana] {
+            for reading in stmt.query_map([expression], |row| row.get::<_, String>(0))? {
+                let reading = reading?;
+                if !out.contains(&reading) {
+                    out.push(reading);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// How `reading` spreads over the kanji of `text`, from JmdictFurigana:
+    /// (written part, its reading — None for kana written as is).
+    pub fn furigana_split(&self, text: &str, reading: &str) -> Result<Option<Vec<(String, Option<String>)>>> {
+        let conn = self.lock();
+        let mut stmt = conn.prepare_cached(
+            "SELECT f.parts FROM furigana f JOIN dictionaries d ON d.id = f.dict
+             WHERE f.text = ?1 AND f.reading = ?2 AND d.enabled = 1 AND d.complete = 1 LIMIT 1",
+        )?;
+        let mut rows = stmt.query(params![text, reading])?;
+        let Some(row) = rows.next()? else { return Ok(None) };
+        let parts: String = row.get(0)?;
+        Ok(serde_json::from_str(&parts).ok())
+    }
+
+    /// Import JmdictFurigana (`JmdictFurigana.json` in the zip): each word
+    /// and reading with the reading split over its kanji.
+    fn import_furigana(
+        &self,
+        archive: &mut zip::ZipArchive<std::fs::File>,
+        name: &str,
+        source_url: Option<&str>,
+        mut progress: impl FnMut(f32),
+    ) -> Result<DictionaryInfo> {
+        #[derive(serde::Deserialize)]
+        struct Piece {
+            ruby: String,
+            #[serde(default)]
+            rt: Option<String>,
+        }
+        #[derive(serde::Deserialize)]
+        struct Entry {
+            text: String,
+            reading: String,
+            furigana: Vec<Piece>,
+        }
+        let title = name.rsplit('/').next().unwrap_or(name).trim_end_matches(".json").to_string();
+        let bytes = read_entry(archive, name)?;
+        let text = std::str::from_utf8(&bytes).context("not UTF-8")?.trim_start_matches('\u{feff}');
+        let entries: Vec<Entry> = serde_json::from_str(text).with_context(|| format!("parsing {name}"))?;
+        progress(0.2);
+
+        let id = {
+            let conn = self.lock();
+            let exists: Option<i64> = conn
+                .query_row("SELECT id FROM dictionaries WHERE title = ?1", [&title], |r| r.get(0))
+                .optional()?;
+            if exists.is_some() {
+                bail!("“{title}” is already installed — remove it first to reinstall");
+            }
+            let priority: i64 =
+                conn.query_row("SELECT COALESCE(MAX(priority), 0) + 1 FROM dictionaries", [], |r| r.get(0))?;
+            conn.execute(
+                "INSERT INTO dictionaries (title, revision, author, url, description, attribution,
+                     priority, enabled, source_url, imported_at, complete)
+                 VALUES (?1, NULL, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8, 0)",
+                params![
+                    title,
+                    "Doublevil",
+                    "https://github.com/Doublevil/JmdictFurigana",
+                    "How each JMdict word's reading spreads over its kanji, for better furigana.",
+                    "JmdictFurigana (MIT), from JMdict (EDRDG, CC BY-SA 4.0)",
+                    priority,
+                    source_url,
+                    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0) as i64,
+                ],
+            )?;
+            conn.last_insert_rowid()
+        };
+
+        let result = (|| -> Result<()> {
+            let total = entries.len().max(1);
+            for (chunk_index, chunk) in entries.chunks(20_000).enumerate() {
+                let mut conn = self.lock();
+                let tx = conn.transaction()?;
+                {
+                    let mut insert =
+                        tx.prepare_cached("INSERT INTO furigana (dict, text, reading, parts) VALUES (?1, ?2, ?3, ?4)")?;
+                    for entry in chunk {
+                        let parts: Vec<(&str, Option<&str>)> =
+                            entry.furigana.iter().map(|p| (p.ruby.as_str(), p.rt.as_deref())).collect();
+                        insert.execute(params![id, entry.text, entry.reading, serde_json::to_string(&parts)?])?;
+                    }
+                }
+                tx.commit()?;
+                drop(conn);
+                progress(0.2 + 0.8 * ((chunk_index + 1) * 20_000).min(total) as f32 / total as f32);
+            }
+            self.lock().execute(
+                "UPDATE dictionaries SET furigana = ?1, complete = 1 WHERE id = ?2",
+                params![entries.len() as i64, id],
+            )?;
+            self.lock().execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+            Ok(())
+        })();
+        if let Err(err) = result {
+            let _ = delete_rows(&self.lock(), id);
+            return Err(err);
+        }
+        self.list()?
+            .into_iter()
+            .find(|d| d.id == id)
+            .ok_or_else(|| anyhow!("import vanished"))
+    }
+
     /// Kanji details for every distinct kanji in `text`, from enabled dictionaries.
     pub fn kanji(&self, text: &str) -> Result<Vec<KanjiEntry>> {
         let conn = self.lock();
@@ -545,7 +721,7 @@ fn is_kanji(c: char) -> bool {
 }
 
 fn delete_rows(conn: &Connection, id: i64) -> Result<()> {
-    for table in ["terms", "term_meta", "kanji", "kanji_meta", "tags"] {
+    for table in ["terms", "term_meta", "kanji", "kanji_meta", "tags", "furigana"] {
         conn.execute(&format!("DELETE FROM {table} WHERE dict = ?1"), [id])?;
     }
     conn.execute("DELETE FROM dictionaries WHERE id = ?1", [id])?;
@@ -977,15 +1153,10 @@ pub struct CatalogEntry {
     pub description: &'static str,
     pub size_mb: f32,
     pub url: String,
-    /// Installed automatically and can't be removed or turned off: Jitendex
-    /// (word meanings), KANJIDIC (kanji readings, used by study cards) and
-    /// the JPDB frequency list (puts common words first).
-    pub required: bool,
-}
-
-/// Whether a dictionary installed from `url` is one of the required ones.
-pub fn is_required(url: &str) -> bool {
-    catalog().iter().any(|entry| entry.required && entry.url == url)
+    /// Suggested in Settings while missing: a good set to start with (word
+    /// meanings, kanji, frequency, furigana). Nothing is installed without
+    /// the user, and Kotoba works with whichever dictionaries they choose.
+    pub recommended: bool,
 }
 
 pub fn catalog() -> &'static [CatalogEntry] {
@@ -1006,7 +1177,7 @@ struct Family {
 
 fn build_catalog() -> Vec<CatalogEntry> {
     let mut list = Vec::new();
-    let mut add = |f: &Family, id: &str, variant: &str, size_mb: f32, url: String, required: bool| {
+    let mut add = |f: &Family, id: &str, variant: &str, size_mb: f32, url: String, recommended: bool| {
         list.push(CatalogEntry {
             id: id.to_string(),
             family: f.family,
@@ -1015,26 +1186,31 @@ fn build_catalog() -> Vec<CatalogEntry> {
             description: f.description,
             size_mb,
             url,
-            required,
+            recommended,
         });
     };
 
     // ------------------------------------------------------- definitions --
-    // Jitendex is JMdict reformatted (structured layout, example sentences),
-    // so it is listed as JMdict's English edition, not separately.
-    let jmdict = Family {
-        family: "JMdict",
-        category: "Definitions",
-        description: "Meanings of words, in the language you pick.",
+    // Jitendex is JMdict reformatted (structured layout, example sentences):
+    // listed under its own name, since that's how people look for it.
+    let jitendex = Family {
+        family: "Jitendex",
+        category: "Word meanings",
+        description: "English meanings of words, with example sentences (built from JMdict).",
     };
     add(
-        &jmdict,
+        &jitendex,
         "jitendex",
-        "English — Jitendex",
+        "English",
         38.9,
         "https://github.com/stephenmk/stephenmk.github.io/releases/latest/download/jitendex-yomitan.zip".into(),
         true,
     );
+    let jmdict = Family {
+        family: "JMdict",
+        category: "Word meanings",
+        description: "Meanings of words, in the language you pick.",
+    };
     for (id, variant, file, size) in [
         ("jmdict-en", "English — plain", "JMdict_english.zip", 15.7),
         ("jmdict-en-examples", "English — plain, with examples", "JMdict_english_with_examples.zip", 18.2),
@@ -1053,7 +1229,7 @@ fn build_catalog() -> Vec<CatalogEntry> {
 
     let wiktionary = Family {
         family: "Wiktionary",
-        category: "Definitions",
+        category: "Word meanings",
         description: "Extra meanings from Wiktionary, incl. slang and newer words.",
     };
     for (code, variant, size) in [
@@ -1081,14 +1257,14 @@ fn build_catalog() -> Vec<CatalogEntry> {
     // ------------------------------------------------------- monolingual --
     let wiktionary_ja = Family {
         family: "Wiktionary 日本語版",
-        category: "Monolingual (日本語)",
+        category: "Word meanings in Japanese",
         description: "Meanings explained in Japanese.",
     };
     add(&wiktionary_ja, "wiktionary-ja-ja", "日本語", 13.1, format!("{WIKTIONARY}kty-ja-ja.zip"), false);
 
     let wikipedia = Family {
         family: "Wikipedia 日本語版",
-        category: "Monolingual (日本語)",
+        category: "Word meanings in Japanese",
         description: "Short encyclopedia summaries for names, places and titles.",
     };
     add(
@@ -1114,13 +1290,13 @@ fn build_catalog() -> Vec<CatalogEntry> {
         category: "Kanji",
         description: "Readings and meaning of each kanji.",
     };
-    for (id, variant, file, size, required) in [
+    for (id, variant, file, size, recommended) in [
         ("kanjidic-en", "English", "KANJIDIC_english.zip", 0.7, true),
         ("kanjidic-es", "Spanish", "KANJIDIC_spanish.zip", 0.3, false),
         ("kanjidic-fr", "French", "KANJIDIC_french.zip", 0.3, false),
         ("kanjidic-pt", "Portuguese", "KANJIDIC_portuguese.zip", 0.3, false),
     ] {
-        add(&kanjidic, id, variant, size, format!("{JMDICT}{file}"), required);
+        add(&kanjidic, id, variant, size, format!("{JMDICT}{file}"), recommended);
     }
     let wiktionary_kanji = Family {
         family: "Wiktionary Kanji",
@@ -1148,12 +1324,12 @@ fn build_catalog() -> Vec<CatalogEntry> {
         category: "Frequency",
         description: "Shows how common a word is and puts common words first.",
     };
-    for (id, variant, file, size, required) in [
+    for (id, variant, file, size, recommended) in [
         ("jpdb-freq", "Kana", "JPDB_v2.2_Frequency_Kana_2024-10-13.zip", 6.0, true),
         ("jpdb-freq-kana-display", "Kana, display only", "JPDB_v2.2_Frequency_Kana_Display_Only_2024-10-13.zip", 5.6, false),
         ("jpdb-freq-plain", "Exact word only", "JPDB_v2.2_Frequency_2024-10-13.zip", 5.2, false),
     ] {
-        add(&jpdb, id, variant, size, format!("{KUUUBE}{file}"), required);
+        add(&jpdb, id, variant, size, format!("{KUUUBE}{file}"), recommended);
     }
     let bccwj = Family {
         family: "BCCWJ",
@@ -1203,8 +1379,48 @@ fn build_catalog() -> Vec<CatalogEntry> {
         false,
     );
 
+    // ---------------------------------------------------------- furigana --
+    // Not a Yomitan dictionary: imported into its own table (import_furigana).
+    let furigana = Family {
+        family: "JmdictFurigana",
+        category: "Furigana",
+        description: "Which kanji each part of a word's reading belongs to, and every reading a word has: better furigana.",
+    };
+    add(
+        &furigana,
+        FURIGANA_ID,
+        "—",
+        5.3,
+        "https://github.com/Doublevil/JmdictFurigana/releases/latest/download/JmdictFurigana.json.zip".into(),
+        true,
+    );
+
     list
 }
+
+/// The installed dictionaries as a source of readings for furigana.
+impl crate::furigana::ReadingSource for DictionaryStore {
+    fn readings(&self, word: &str) -> Vec<String> {
+        self.readings(word)
+            .unwrap_or_default()
+            .into_iter()
+            .map(|reading| crate::furigana::to_hiragana(&reading))
+            .collect()
+    }
+
+    fn split(&self, word: &str, reading: &str) -> Option<Vec<crate::furigana::Part>> {
+        let parts = self.furigana_split(word, reading).ok()??;
+        Some(
+            parts
+                .into_iter()
+                .map(|(text, reading)| crate::furigana::Part { text, reading: reading.filter(|r| !r.is_empty()) })
+                .collect(),
+        )
+    }
+}
+
+/// Catalog id of JmdictFurigana.
+pub const FURIGANA_ID: &str = "jmdict-furigana";
 
 #[cfg(test)]
 mod tests {

@@ -75,10 +75,29 @@ export type DictionaryInfo = {
   terms: number;
   meta: number;
   kanji: number;
+  /** Words with furigana (JmdictFurigana). */
+  furigana: number;
+  /** Frequency entries (meta also counts pitch accent). */
+  frequency: number;
   priority: number;
   enabled: boolean;
   source_url?: string | null;
 };
+
+/** Which kinds of dictionaries are on (Kotoba's `dictionary_coverage`), so
+ * the popup and Mining page say what's missing instead of showing nothing.
+ * Any dictionary of a kind counts: Jitendex, a JMdict in another language… */
+export type Coverage = { words: boolean; kanji: boolean; frequency: boolean; furigana: boolean };
+
+/** "Missing: kanji details, frequency — …" for what a word's entry lacks. */
+export function missingNote(coverage: Coverage | null, hasKanji: boolean): string | null {
+  if (!coverage) return null;
+  const missing = [
+    !coverage.kanji && hasKanji ? "kanji details (a Kanji dictionary, e.g. KANJIDIC)" : null,
+    !coverage.frequency ? "how common it is (a Frequency dictionary, e.g. JPDB)" : null,
+  ].filter(Boolean);
+  return missing.length ? `Missing ${missing.join(" and ")}: add in Settings → Dictionaries.` : null;
+}
 
 export type TargetWord = {
   word: string;
@@ -275,29 +294,33 @@ function Furigana({ expression, reading }: { expression: string; reading: string
 
 export function DictionaryPopup({
   result,
-  hasDictionaries,
+  coverage,
   mined,
   miningWord,
   onMine,
 }: {
   result: LookupResult | null;
-  hasDictionaries: boolean;
+  /** Unknown (null): assume both, say nothing. */
+  coverage: Coverage | null;
   mined: Set<string>;
   miningWord: string | null;
   onMine: (group: TermGroup) => void;
 }) {
-  if (!hasDictionaries) {
-    return (
-      <div className="dict-empty">
-        No dictionaries installed yet. Add some in <strong>Settings → Dictionaries</strong>.
-      </div>
-    );
-  }
+  const noWords = coverage !== null && !coverage.words;
+  const noKanji = coverage !== null && !coverage.kanji;
+  const missingWords = (
+    <div className="dict-empty">
+      No word dictionary installed, so no meanings. Add one in <strong>Settings → Dictionaries</strong>: Jitendex
+      (English, recommended), JMdict in your language, or a Japanese-only one.
+    </div>
+  );
+  if (noWords && noKanji) return missingWords;
   if (!result) return <div className="dict-empty">Looking up…</div>;
-  if (!result.groups.length && !result.kanji.length) return <div className="dict-empty">No matches</div>;
+  if (!result.groups.length && !result.kanji.length) return noWords ? missingWords : <div className="dict-empty">No matches</div>;
 
   return (
     <div className="dict-results">
+      {noWords && missingWords}
       {result.groups.map((group) => {
         const key = `${group.expression}|${group.reading}`;
         const isMined = mined.has(group.expression);
@@ -352,6 +375,11 @@ export function DictionaryPopup({
       })}
 
       <KanjiList kanji={result.kanji} />
+      {result.groups.length > 0 && missingNote(coverage, result.groups.some((g) => /\p{sc=Han}/u.test(g.expression))) && (
+        <div className="dict-note">
+          {missingNote(coverage, result.groups.some((g) => /\p{sc=Han}/u.test(g.expression)))}
+        </div>
+      )}
     </div>
   );
 }
