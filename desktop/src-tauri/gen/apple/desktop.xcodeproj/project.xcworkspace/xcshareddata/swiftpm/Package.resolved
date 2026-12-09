@@ -1,0 +1,15 @@
+{
+  "originHash" : "8c92798aca54f3f069df6406248fd07aa2eb9fe8adf4c860f13c4c9510bbcb7c",
+  "pins" : [
+    {
+      "identity" : "ffmpegkit-apple",
+      "kind" : "remoteSourceControl",
+      "location" : "https://github.com/thalesfp/ffmpegkit-apple",
+      "state" : {
+        "revision" : "27b5296ef8087296648b37f61383540267f475b9",
+        "version" : "9.0.3"
+      }
+    }
+  ],
+  "version" : 3
+}

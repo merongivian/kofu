@@ -333,7 +333,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
             <span>
               <strong>Machine-translate when no second subtitles exist</strong>
               <span className="catalog-desc">
-                When there are no real subtitles in the language picked in the player's 訳 panel, the Japanese is
+                When there are no real subtitles in the language picked in the player's Translation panel, the Japanese is
                 translated with Google Translate's free web service (unofficial, may stop working). A DeepL key below
                 takes over if it does.
               </span>

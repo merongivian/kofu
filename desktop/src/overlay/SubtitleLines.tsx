@@ -30,6 +30,10 @@ export default function SubtitleLines({ cues, rubies, lit, onScan }: Props) {
                     key={index}
                     className={`sub-char${on ? " lit" : ""}`}
                     onMouseEnter={(event) => onScan(cue, lineIndex, line, index, event.currentTarget)}
+                    // Touch and Pencil (iPad): no hover, so a tap looks the word up.
+                    onPointerDown={(event) => {
+                      if (event.pointerType !== "mouse") onScan(cue, lineIndex, line, index, event.currentTarget);
+                    }}
                   >
                     {value}
                   </span>

@@ -168,6 +168,32 @@ const NAV = [
 
 // Metadata-only catalogs (titles, posters, episode lists, IDs; no video).
 // Installed automatically on first launch; listed here to re-add if removed.
+/** What the stream add-ons have for a title: the dot on its poster. */
+type SeedRank = { direct: boolean; seeds: number };
+
+/** "1 seeder", "23 seeders", "1.2k seeders". */
+function seedersText(seeds: number): string {
+  if (seeds === 1) return "1 seeder";
+  const count = seeds >= 1000 ? `${(seeds / 1000).toFixed(seeds >= 10_000 ? 0 : 1).replace(/\.0$/, "")}k` : `${seeds}`;
+  return `${count} seeders`;
+}
+
+/** The poster label: a working direct link, then how well seeded (for a
+ * series, its first episode's best release). */
+function seedDot(rank: SeedRank): { level: string; text: string; title: string } {
+  if (rank.direct) return { level: "direct", text: "Direct link", title: "Plays from a direct link, no torrent needed" };
+  const level = rank.seeds >= 50 ? "high" : rank.seeds >= 10 ? "mid" : rank.seeds >= 1 ? "low" : "none";
+  if (rank.seeds === 0) return { level, text: "No sources", title: "Your stream add-ons have nothing for this" };
+  return { level, text: seedersText(rank.seeds), title: `${rank.seeds} seeders: people sharing it right now` };
+}
+
+/** Longest wait for a page's seeders before showing it anyway (a slow or
+ * stuck add-on mustn't hold the list back; late dots fill in after). */
+const SEEDS_WAIT_MS = 12_000;
+
+/** How long a green notice stays up. */
+const NOTICE_MS = 4000;
+
 const SUGGESTED_ADDONS = [
   { name: "Japan (dramas, reality, films)", url: "kotoba://japan" },
   { name: "Anime", url: "kotoba://anime" },
@@ -178,7 +204,31 @@ export default function App() {
   const [info, setInfo] = useState<EngineInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  /** The show or episode whose sources are listed. */
+  const [streamsId, setStreamsId] = useState<string | null>(null);
+  /** The latest sources request: answers to older ones are ignored. */
+  const streamsRequest = useRef(0);
+  /** What the listed sources are for, to ask again when add-ons change. */
+  const streamsFor = useRef<{ ty: string; id: string } | null>(null);
+  /** Why the catalog is still changing (first build, seeds being checked):
+   * shown above the grid; while `busy`, the list refreshes itself. */
+  const [catalogStatus, setCatalogStatus] = useState<{ note: string; busy: boolean } | null>(null);
+  /** The first build of the Japanese catalogs, with nothing to show yet. */
+  const [catalogBuilding, setCatalogBuilding] = useState(false);
+  const catalogLoad = useRef(0);
+  /** Seeders per title on screen (the dot on each poster), for this list. */
+  const [seedRanks, setSeedRanks] = useState<Record<string, SeedRank>>({});
+  /** The list whose seeders are being followed (one loop per list). */
+  const seedsFollowed = useRef(0);
+  /** Next titles being checked before they're shown (placeholder posters). */
+  const [moreBusy, setMoreBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
+  // Green notices go by themselves (errors stay until dismissed).
+  useEffect(() => {
+    if (!notice) return;
+    const timer = window.setTimeout(() => setNotice(null), NOTICE_MS);
+    return () => window.clearTimeout(timer);
+  }, [notice]);
   const [section, setSection] = useState("discover");
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -253,9 +303,16 @@ export default function App() {
 
 
   useEffect(() => {
+    // Sources arrive add-on by add-on: show each as it comes in.
+    const partial = listen<{ request: number; results: StreamResults }>("streams-partial", (event) => {
+      if (event.payload.request !== streamsRequest.current) return;
+      setStreams(event.payload.results.streams);
+      setStreamErrors(event.payload.results.errors);
+    });
     const stop = listen("addons-changed", () => loadAddons());
     return () => {
       stop.then((unlisten) => unlisten());
+      partial.then((unlisten) => unlisten());
     };
   }, [loadAddons]);
 
@@ -341,31 +398,123 @@ export default function App() {
       order: string | null = null,
       menus: Record<string, string> = {},
     ) => {
+      const load = ++catalogLoad.current;
+      setSeedRanks({});
       if (!entry) {
         setMetas([]);
+        setCatalogBuilding(false);
+        setCatalogStatus(null);
         return;
       }
       setMetaBusy(true);
       setError(null);
       setHasMore(false);
-      try {
-        const result = await invoke<MetaPreview[]>("addon_catalog", {
+      setCatalogBuilding(false);
+      setCatalogStatus(null);
+      const stale = () => load !== catalogLoad.current;
+      const pageAt = (skip: number) =>
+        invoke<MetaPreview[]>("addon_catalog", {
           baseUrl: entry.base_url,
           ty: entry.ty,
           id: entry.id,
           search: search.trim() || null,
           genre: filter,
           sort: order,
-          skip: 0,
+          skip,
           filters: menus,
+          // A Seeds sort is checked afresh each time it's picked: this load's.
+          seedsRun: load,
         });
+      const firstPage = () => pageAt(0);
+      // Every page loaded so far again (new shows join as the catalog fills
+      // in; Seeds pages re-sort as counts arrive), keeping the scroll position.
+      const refresh = async () => {
+        try {
+          const wanted = Math.max(1, metasRef.current.length);
+          const result: MetaPreview[] = [];
+          while (result.length < wanted) {
+            const page = await pageAt(result.length);
+            if (stale()) return;
+            if (page.length === 0) break;
+            result.push(...page);
+          }
+          const key = (m: MetaPreview) => `${m.type}-${m.id}`;
+          setMetas((current) => {
+            const fresh = new Set(result.map(key));
+            return [...result, ...current.filter((m) => !fresh.has(key(m)))];
+          });
+          setHasMore(entry.pageable && result.length > 0 && order !== "Seeds");
+        } catch (err) {
+          if (!stale() && String(err) !== "catalog-building") setError(String(err));
+        }
+      };
+      type Status = { note: string; busy: boolean } | null;
+      const status = () =>
+        invoke<Status>("catalog_status", { baseUrl: entry.base_url, sort: order }).catch((): Status => null);
+      // Still changing (the Japanese catalogs' first build, seeds being
+      // checked): refresh every few seconds until done (at most 20 minutes,
+      // in case it never finishes, e.g. offline).
+      let following = false;
+      const follow = async () => {
+        if (following) return;
+        following = true;
+        try {
+          await followLoop();
+        } finally {
+          following = false;
+        }
+      };
+      const followLoop = async () => {
+        const until = Date.now() + 20 * 60_000;
+        while (!stale() && Date.now() < until) {
+          const current = await status();
+          if (stale()) return;
+          setCatalogStatus(current);
+          if (!current?.busy) {
+            setCatalogBuilding(false);
+            await refresh();
+            return;
+          }
+          // Seeds come in fast: look again sooner.
+          await new Promise((resolve) => window.setTimeout(resolve, order === "Seeds" ? 2000 : 5000));
+          if (stale()) return;
+          await refresh();
+        }
+        if (!stale()) {
+          setCatalogBuilding(false);
+          setCatalogStatus(null);
+        }
+      };
+      try {
+        const result = await firstPage();
+        if (stale()) return;
+        // Loading posters until these titles' seeders are in (their dots).
+        await awaitSeeds(load, result);
+        if (stale()) return;
         setMetas(result);
-        setHasMore(entry.pageable && result.length > 0);
+        // Any still out (a slow add-on): their dots fill in as they come.
+        followSeeds(load, result);
+        setHasMore(entry.pageable && result.length > 0 && order !== "Seeds");
+        (async () => {
+          // Seeds start being checked with this request: give them a moment.
+          if (order === "Seeds") await new Promise((resolve) => window.setTimeout(resolve, 300));
+          const current = await status();
+          if (stale()) return;
+          setCatalogStatus(current);
+          // Seeds: always re-sort once (checks may have finished in between).
+          if (current?.busy || order === "Seeds") follow();
+        })();
       } catch (err) {
-        setError(String(err));
+        if (stale()) return;
         setMetas([]);
+        if (String(err) === "catalog-building") {
+          setCatalogBuilding(true);
+          follow();
+        } else {
+          setError(String(err));
+        }
       } finally {
-        setMetaBusy(false);
+        if (load === catalogLoad.current) setMetaBusy(false);
       }
     },
     [],
@@ -387,6 +536,58 @@ export default function App() {
   }, [activeCatalogEntry, loadCatalog]);
 
   /** Next page as the grid scrolls (Stremio `skip` paging). */
+  const hasStreamAddonRef = useRef(false);
+  const metasRef = useRef(metas);
+  metasRef.current = metas;
+
+  /** Ask for the seeders of the titles on screen (`shown`, plus whatever the
+   * list holds by then), checking back until every one is done. One loop
+   * per list; a newer list ends it. */
+  const followSeeds = useCallback(async (load: number, shown: MetaPreview[]) => {
+    if (seedsFollowed.current === load) {
+      // Already following this list: just add the new titles.
+      invoke("seed_ranks", { run: load, titles: shown.map((m) => [m.type, m.id]) }).catch(() => {});
+      return;
+    }
+    seedsFollowed.current = load;
+    let titles = shown;
+    // Titles no add-on could answer are asked again each round: give up
+    // after a while (an add-on may stay paused).
+    const until = Date.now() + 2 * 60_000;
+    while (catalogLoad.current === load && Date.now() < until) {
+      const answer = await invoke<{ ranks: Record<string, SeedRank>; busy: boolean }>("seed_ranks", {
+        run: load,
+        titles: titles.map((m) => [m.type, m.id]),
+      }).catch(() => null);
+      if (!answer || catalogLoad.current !== load) break;
+      setSeedRanks((current) => ({ ...current, ...answer.ranks }));
+      if (!answer.busy) break;
+      await new Promise((resolve) => window.setTimeout(resolve, 1500));
+      titles = metasRef.current;
+    }
+    if (seedsFollowed.current === load) seedsFollowed.current = 0;
+  }, []);
+
+  /** Wait (at most `SEEDS_WAIT_MS`) for the seeders of `titles`, so they're
+   * shown with their dots: true when every one that can be checked is in.
+   * Skipped without stream add-ons (nothing to check). */
+  const awaitSeeds = useCallback(async (load: number, titles: MetaPreview[]) => {
+    if (!hasStreamAddonRef.current) return;
+    const checkable = titles.filter((m) => m.id.startsWith("tt") || m.id.startsWith("kitsu:"));
+    if (checkable.length === 0) return;
+    const until = Date.now() + SEEDS_WAIT_MS;
+    while (catalogLoad.current === load && Date.now() < until) {
+      const answer = await invoke<{ ranks: Record<string, SeedRank>; busy: boolean }>("seed_ranks", {
+        run: load,
+        titles: checkable.map((m) => [m.type, m.id]),
+      }).catch(() => null);
+      if (!answer || catalogLoad.current !== load) return;
+      setSeedRanks((current) => ({ ...current, ...answer.ranks }));
+      if (!answer.busy || checkable.every((m) => answer.ranks[m.id])) return;
+      await new Promise((resolve) => window.setTimeout(resolve, 400));
+    }
+  }, []);
+
   const loadMore = useCallback(async () => {
     const entry = activeCatalogEntry;
     if (!entry || !hasMore || loadingMore.current || metaBusy) return;
@@ -404,14 +605,20 @@ export default function App() {
       });
       const known = new Set(metas.map((m) => `${m.type}-${m.id}`));
       const fresh = page.filter((m) => !known.has(`${m.type}-${m.id}`));
+      const load = catalogLoad.current;
+      setMoreBusy(true);
+      await awaitSeeds(load, fresh);
+      setMoreBusy(false);
+      if (catalogLoad.current !== load) return;
       setMetas((current) => [...current, ...fresh]);
       setHasMore(fresh.length > 0);
+      followSeeds(catalogLoad.current, fresh);
     } catch {
       setHasMore(false);
     } finally {
       loadingMore.current = false;
     }
-  }, [activeCatalogEntry, filters, genre, hasMore, metaBusy, metas, sort]);
+  }, [activeCatalogEntry, awaitSeeds, filters, followSeeds, genre, hasMore, metaBusy, metas, sort]);
 
   useEffect(() => {
     const sentinel = sentinelRef.current;
@@ -535,17 +742,21 @@ export default function App() {
   }, [browsableCatalogs]);
 
   async function loadStreams(ty: string, id: string) {
+    const request = ++streamsRequest.current;
+    streamsFor.current = { ty, id };
+    setStreamsId(id);
     setStreams([]);
     setStreamErrors([]);
     setStreamBusy(true);
     try {
-      const result = await invoke<StreamResults>("addon_streams", { ty, id });
+      const result = await invoke<StreamResults>("addon_streams", { ty, id, request });
+      if (request !== streamsRequest.current) return;
       setStreams(result.streams);
       setStreamErrors(result.errors);
     } catch (err) {
-      setError(String(err));
+      if (request === streamsRequest.current) setError(String(err));
     } finally {
-      setStreamBusy(false);
+      if (request === streamsRequest.current) setStreamBusy(false);
     }
   }
 
@@ -696,6 +907,27 @@ export default function App() {
     () => addons.some((addon) => (addon.manifest.resources ?? []).includes("stream")),
     [addons],
   );
+  hasStreamAddonRef.current = hasStreamAddon;
+
+  // Stream add-ons added or removed: the open show's sources are out of
+  // date, so ask again.
+  const streamAddonKey = useMemo(
+    () =>
+      addons
+        .filter((addon) => (addon.manifest.resources ?? []).includes("stream"))
+        .map((addon) => addon.base_url)
+        .sort()
+        .join(","),
+    [addons],
+  );
+  const lastStreamAddonKey = useRef(streamAddonKey);
+  useEffect(() => {
+    if (lastStreamAddonKey.current === streamAddonKey) return;
+    lastStreamAddonKey.current = streamAddonKey;
+    const current = streamsFor.current;
+    if (selected && current) loadStreams(current.ty, current.id);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [streamAddonKey]);
 
 
   const activeVideo = videos.find((video) => video.id === episodeId) ?? null;
@@ -706,18 +938,56 @@ export default function App() {
   // Shared between the movie layout and the right-hand pane of a series.
   const streamPanel = (
     <>
-      {streamBusy && <p className="muted">Asking your add-ons for sources…</p>}
+      {streamBusy && (
+        <p className="muted">
+          {streams.length > 0 ? "Still asking your other add-ons…" : "Asking your add-ons for sources…"}
+        </p>
+      )}
 
       {!streamBusy && streams.length > 0 && japaneseStreams.length === 0 && (
         <p className="muted">Only dubbed or other-language sources for this episode.</p>
       )}
 
       {!streamBusy && streams.length === 0 && (
-        <p className="muted">
-          {hasStreamAddon
-            ? "No sources for this episode. Torrent add-ons match by IMDb or Kitsu id, so obscure Japanese releases often come back empty."
-            : "Catalogs only list titles. To play from here, add a stream add-on by its manifest URL in Sources."}
-        </p>
+        <div className="no-sources">
+          {!hasStreamAddon ? (
+            <>
+              <strong>No sources yet</strong>
+              <p>
+                Kotoba doesn't come with any sources. Add a stream add-on (by its manifest URL) in Sources to play
+                shows.
+              </p>
+            </>
+          ) : streamsId?.startsWith("tvmaze:") ? (
+            <>
+              <strong>Your add-ons can't look up this show</strong>
+              <p>
+                It's only listed on TVmaze, without an IMDb ID, and add-ons find sources by IMDb or Kitsu ID. An add-on
+                that searches by title would be needed.
+              </p>
+            </>
+          ) : (
+            <>
+              <strong>No sources found</strong>
+              {streamErrors.length > 0 ? (
+                // Why, when an add-on couldn't answer (e.g. limiting requests).
+                streamErrors.map((message, index) => <p key={index}>{message}</p>)
+              ) : (
+                <p>Your add-ons have nothing for this one. Obscure Japanese releases are often missing; try another add-on.</p>
+              )}
+            </>
+          )}
+          <button
+            className="ghost"
+            onClick={() => {
+              // The show is a sheet over the page: close it too.
+              setSelected(null);
+              setSection("sources");
+            }}
+          >
+            Open Sources
+          </button>
+        </div>
       )}
 
       <ul className="stream-list">
@@ -772,7 +1042,7 @@ export default function App() {
         ))}
       </ul>
 
-      {streamErrors.length > 0 && (
+      {streamErrors.length > 0 && streams.length > 0 && (
         <div className="stream-errors">
           {streamErrors.map((message, index) => (
             <p key={index} className="muted">
@@ -874,16 +1144,27 @@ export default function App() {
           />
         </header>
 
-        {/* Floats above sheets (the episode list) so it's never hidden. */}
-        {error && (
-          <div className="app-alert banner error" role="alert">
-            <span>{error}</span>
-            <button className="app-alert-close" onClick={() => setError(null)} aria-label="Dismiss">
-              ✕
-            </button>
+        {/* Float above sheets (the episode list) so they're never hidden. */}
+        {(error || notice) && (
+          <div className="app-alerts">
+            {error && (
+              <div className="app-alert banner error" role="alert">
+                <span>{error}</span>
+                <button className="app-alert-close" onClick={() => setError(null)} aria-label="Dismiss">
+                  ✕
+                </button>
+              </div>
+            )}
+            {notice && (
+              <div className="app-alert banner notice" role="status">
+                <span>{notice}</span>
+                <button className="app-alert-close" onClick={() => setNotice(null)} aria-label="Dismiss">
+                  ✕
+                </button>
+              </div>
+            )}
           </div>
         )}
-        {notice && <div className="banner notice">{notice}</div>}
 
         {section === "discover" && (
           <>
@@ -1026,6 +1307,11 @@ export default function App() {
                 )}
 
                   <>
+                    {catalogStatus && !metaBusy && metas.length > 0 && (
+                      <p className="catalog-building">
+                        {catalogStatus.busy && <span className="spinner" aria-hidden="true" />} {catalogStatus.note}
+                      </p>
+                    )}
                     <section className={`poster-grid${metaBusy ? "" : " fade-in"}`} key={metaBusy ? "loading" : "ready"}>
                       {metaBusy &&
                         Array.from({ length: 18 }, (_, i) => (
@@ -1043,6 +1329,16 @@ export default function App() {
                           title={meta.name}
                         >
                           <PosterArt name={meta.name} poster={meta.poster} />
+                          {hasStreamAddon && seedRanks[meta.id] && (() => {
+                            const dot = seedDot(seedRanks[meta.id]);
+                            return (
+                              <span className={`seed-badge ${dot.level}`} title={dot.title}>
+                                <span className="seed-dot" aria-hidden="true" />
+                                {dot.text}
+                              </span>
+                            );
+                          })()}
+
                           <div className="poster-meta">
                             <strong>{meta.name}</strong>
                             <span>{meta.releaseInfo ?? meta.type}</span>
@@ -1050,7 +1346,26 @@ export default function App() {
                         </button>
                       ))}
 
-                      {!metaBusy && metas.length === 0 && (
+                      {/* The next titles, until their seeders are in. */}
+                      {!metaBusy &&
+                        moreBusy &&
+                        Array.from({ length: 6 }, (_, i) => (
+                          <div key={`more-${i}`} className="poster skeleton-poster">
+                            <span className="skeleton-art" />
+                            <span className="skeleton-line" />
+                            <span className="skeleton-line short" />
+                          </div>
+                        ))}
+                      {!metaBusy && metas.length === 0 && catalogBuilding && (
+                        <div className="empty">
+                          <div className="empty-mark">
+                            <div className="spinner" role="status" aria-label="Building" />
+                          </div>
+                          <h3>Building the Japanese catalogs</h3>
+                          <p>First run only, it takes a few minutes. Shows appear here on their own.</p>
+                        </div>
+                      )}
+                      {!metaBusy && metas.length === 0 && !catalogBuilding && (
                         <div className="empty">
                           <div className="empty-mark">∅</div>
                           <h3>Nothing here</h3>
@@ -1059,7 +1374,7 @@ export default function App() {
                       )}
                     </section>
                     <div ref={sentinelRef} className="grid-sentinel">
-                      {hasMore && metas.length > 0 && <span className="muted">Loading more…</span>}
+                      {hasMore && metas.length > 0 && !moreBusy && <span className="muted">Loading more…</span>}
                     </div>
                   </>
               </>

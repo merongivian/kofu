@@ -13,3 +13,8 @@ strip = true
 # faster links. Our own crates keep full debug info.
 [profile.dev.package."*"]
 debug = false
+
+# librqbit's socket helper with iOS support (upstream only handles macOS):
+# one cfg in src/bind_device.rs. Drop once upstream covers iOS.
+[patch.crates-io]
+librqbit-dualstack-sockets = { path = "vendor/librqbit-dualstack-sockets" }

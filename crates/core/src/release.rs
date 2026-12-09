@@ -227,7 +227,7 @@ pub fn languages(text: &str) -> Languages {
             continue;
         }
 
-        // Flag-only bits (Some add-ons' language line), kept for the fallback.
+        // Flag-only bits (some add-ons' language line), kept for the fallback.
         let indicators: Vec<char> = trimmed.chars().filter(|c| ('\u{1F1E6}'..='\u{1F1FF}').contains(c)).collect();
         flags.extend(indicators.chunks(2).map(|pair| pair.iter().collect::<String>()));
 

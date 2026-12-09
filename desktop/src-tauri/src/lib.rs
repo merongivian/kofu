@@ -12,7 +12,7 @@ use jp_tv_core::anime_catalog::{self, AnimeCatalog};
 use jp_tv_core::japan_catalog::{self, JapanCatalog};
 use jp_tv_core::subtitle_sources::{self, SubtitleCandidate};
 use jp_tv_core::{
-    mining, title_search, subtitles, Cue, DictionaryInfo, DictionaryStore, Engine, LookupResult, FileView, HlsServer, LineSelection, MineOutcome,
+    episodes, mining, subtitles, Cue, DictionaryInfo, DictionaryStore, Engine, LookupResult, FileView, HlsServer, LineSelection, MineOutcome,
     MinedCard, MiningStore, SessionView, TorrentView,
 };
 use serde::Serialize;
@@ -34,6 +34,8 @@ struct AppState {
     /// Built-in Japanese dramas / reality / films catalogs (no API key).
     japan: Arc<JapanCatalog>,
     anime: Arc<AnimeCatalog>,
+    /// Seeders per title, for the Seeds sort.
+    seeds: Arc<jp_tv_core::seeds::Seeds>,
     settings: RwLock<AppSettings>,
     /// What each player session is playing, for subtitle search.
     sessions_identity: Mutex<std::collections::HashMap<String, PlayingIdentity>>,
@@ -90,9 +92,10 @@ struct AppSettings {
     /// The user's own TMDB key; None = the one built into the app.
     #[serde(default)]
     tmdb_api_key: Option<String>,
-    /// The default catalogs were installed once; removing one later sticks.
+    /// The Cinemeta add-on (international films and series, once installed
+    /// by default) was removed: Kotoba is for Japanese media.
     #[serde(default)]
-    default_catalogs_installed: bool,
+    cinemeta_removed: bool,
     #[serde(default)]
     japan_catalog_installed: bool,
     #[serde(default)]
@@ -114,7 +117,7 @@ impl Default for AppSettings {
             machine_translation: true,
             deepl_api_key: None,
             tmdb_api_key: None,
-            default_catalogs_installed: false,
+            cinemeta_removed: false,
             japan_catalog_installed: false,
             anime_catalog_installed: false,
             kitsu_removed: false,
@@ -122,9 +125,9 @@ impl Default for AppSettings {
     }
 }
 
-/// Metadata-only catalogs (no video): Discover and exact-ID subtitle matching
-/// rely on them, so they are installed on first launch.
-const DEFAULT_CATALOGS: &[&str] = &["https://v3-cinemeta.strem.io/manifest.json"];
+/// The Cinemeta add-on, installed by default in earlier versions. The
+/// Japanese catalog asks Cinemeta's API for episode lists itself.
+const CINEMETA_ADDON: &str = "https://v3-cinemeta.strem.io";
 
 /// The Kitsu add-on, superseded by the built-in anime catalog.
 const KITSU_ADDON: &str = "https://anime-kitsu.strem.fun";
@@ -183,30 +186,19 @@ async fn install_default_catalogs(app: AppHandle) {
         let _ = app.emit("addons-changed", ());
     }
 
-    if state.settings.read().await.default_catalogs_installed {
-        return;
-    }
-    let mut all_ok = true;
-    for url in DEFAULT_CATALOGS {
-        match addons::install(url).await {
-            Ok(addon) => {
-                let mut store = state.addons.write().await;
-                if !store.addons.iter().any(|a| a.base_url == addon.base_url) {
-                    store.insert(addon);
-                    let _ = store.save(&state.addons_path());
-                }
-            }
-            Err(_) => all_ok = false, // offline: try again next launch
+    // Cinemeta's international catalogs (once installed by default): once.
+    if !state.settings.read().await.cinemeta_removed {
+        {
+            let mut store = state.addons.write().await;
+            store.addons.retain(|a| !a.base_url.starts_with(CINEMETA_ADDON));
+            let _ = store.save(&state.addons_path());
         }
-    }
-    if all_ok {
         let mut settings = state.settings.write().await;
-        settings.default_catalogs_installed = true;
-        if let Ok(bytes) = serde_json::to_vec_pretty(&*settings) {
-            let _ = std::fs::write(state.settings_path(), bytes);
-        }
+        settings.cinemeta_removed = true;
+        save_settings_file(&state, &settings);
+        drop(settings);
+        let _ = app.emit("addons-changed", ());
     }
-    let _ = app.emit("addons-changed", ());
 }
 
 impl AppSettings {
@@ -261,22 +253,30 @@ impl AppState {
     }
 }
 
+/// The local video server, started again if it stopped answering (iOS
+/// closes it while the iPad sleeps).
 async fn hls(state: &AppState) -> Result<Arc<HlsServer>, String> {
-    state
+    let server = state
         .hls
         .get_or_try_init(|| async { HlsServer::start(state.data_dir.join("hls")).await })
         .await
         .map(|server| server.clone())
-        .map_err(|err| format!("{err:#}"))
+        .map_err(|err| format!("{err:#}"))?;
+    server.ensure_listening().await.map_err(|err| format!("{err:#}"))?;
+    Ok(server)
 }
 
+/// The torrent engine, its stream server started again if it stopped
+/// answering (iOS closes it while the iPad sleeps).
 async fn engine(state: &AppState) -> Result<Arc<Engine>, String> {
-    state
+    let engine = state
         .engine
         .get_or_try_init(|| async { Engine::start(state.data_dir.join("downloads")).await })
         .await
         .map(|engine| engine.clone())
-        .map_err(|err| format!("{err:#}"))
+        .map_err(|err| format!("{err:#}"))?;
+    engine.ensure_listening().await.map_err(|err| format!("{err:#}"))?;
+    Ok(engine)
 }
 
 #[derive(Serialize)]
@@ -346,6 +346,121 @@ async fn addon_catalogs(state: tauri::State<'_, AppState>) -> Result<Vec<Catalog
     Ok(state.addons.read().await.catalogs())
 }
 
+/// `addon_catalog`'s answer while the Japanese catalogs are first built.
+const CATALOG_BUILDING: &str = "catalog-building";
+
+/// How many of a catalog's most popular titles the Seeds sort covers:
+/// checking more takes too long.
+const SEEDS_TITLES: usize = 20;
+
+/// A Japanese catalog sorted by seeders: its most popular titles only
+/// ([`SEEDS_TITLES`]), checked against the stream add-ons in the background
+/// and ordered by what's known so far. `run` is the page's Seeds sort: a new
+/// one checks afresh, the same one (the page refreshing while checks go on)
+/// just reads what's found. No further pages.
+async fn japan_by_seeds(
+    state: &AppState,
+    id: &str,
+    search: Option<&str>,
+    genre: Option<&str>,
+    skip: usize,
+    run: u64,
+) -> Result<Vec<MetaPreview>, String> {
+    if skip > 0 {
+        return Ok(Vec::new());
+    }
+    let page = state.japan.catalog(id, search, genre, None, skip).await;
+    if page.is_empty() && skip == 0 && search.is_none() && state.japan.is_building().await {
+        return Err(CATALOG_BUILDING.to_string());
+    }
+    Ok(sort_page_by_seeds(state, page, run).await)
+}
+
+/// The first [`SEEDS_TITLES`] of a list, checked against the stream add-ons
+/// (`run`: the page's Seeds sort, see [`japan_by_seeds`]) and sorted by what
+/// they have: direct links, then seeds.
+async fn sort_page_by_seeds(state: &AppState, mut page: Vec<MetaPreview>, run: u64) -> Vec<MetaPreview> {
+    page.truncate(SEEDS_TITLES);
+    let installed = state.addons.read().await.addons.clone();
+    // IMDb ids (Japanese catalogs) and Kitsu ids (anime): what add-ons know.
+    let titles = page
+        .iter()
+        .filter(|m| m.id.starts_with("tt") || m.id.starts_with("kitsu:"))
+        .map(|m| (m.ty.clone(), m.id.clone()))
+        .collect();
+    // A new pick: answer once the checks are done (they take a second or two),
+    // so the first list shown is already sorted; the page re-sorts after.
+    if state.seeds.check(run, titles, installed).await {
+        state.seeds.wait(run, std::time::Duration::from_secs(4)).await;
+    }
+    let ranks = state.seeds.ranks(run).await;
+    jp_tv_core::seeds::sort_by_seeds(&mut page, &ranks, |m| m.id.as_str());
+    page
+}
+
+/// The seeders found so far for titles a list shows (the dot on each
+/// poster), and whether checks are still going. `run` is the list (as with
+/// the Seeds sort): its titles are checked once; a new list asks afresh.
+#[derive(Serialize)]
+struct SeedRanks {
+    ranks: std::collections::HashMap<String, jp_tv_core::seeds::Rank>,
+    busy: bool,
+}
+
+#[tauri::command]
+async fn seed_ranks(
+    state: tauri::State<'_, AppState>,
+    run: u64,
+    titles: Vec<(String, String)>,
+) -> Result<SeedRanks, String> {
+    // IMDb ids (Japanese catalogs) and Kitsu ids (anime): what add-ons know.
+    let titles: Vec<(String, String)> =
+        titles.into_iter().filter(|(_, id)| id.starts_with("tt") || id.starts_with("kitsu:")).collect();
+    let wanted: Vec<String> = titles.iter().map(|(_, id)| id.clone()).collect();
+    let installed = state.addons.read().await.addons.clone();
+    state.seeds.check(run, titles, installed).await;
+    let mut ranks = state.seeds.ranks(run).await;
+    ranks.retain(|id, _| wanted.contains(id));
+    Ok(SeedRanks { ranks, busy: state.seeds.progress().await.running })
+}
+
+/// Why a catalog is still changing, for a note above it: the Japanese
+/// catalogs' first build, or seeders being checked. `busy`: the page keeps
+/// refreshing the list until it's done.
+#[derive(Serialize)]
+struct CatalogStatus {
+    note: String,
+    busy: bool,
+}
+
+#[tauri::command]
+async fn catalog_status(
+    state: tauri::State<'_, AppState>,
+    base_url: String,
+    sort: Option<String>,
+) -> Result<Option<CatalogStatus>, String> {
+    if base_url != japan_catalog::BASE_URL && base_url != anime_catalog::BASE_URL {
+        return Ok(None);
+    }
+    if base_url == japan_catalog::BASE_URL && state.japan.is_building().await {
+        let note = "Still adding shows (first run, a few minutes)…".to_string();
+        return Ok(Some(CatalogStatus { note, busy: true }));
+    }
+    if sort.as_deref() != Some("Seeds") {
+        return Ok(None);
+    }
+    let installed = state.addons.read().await.addons.clone();
+    if !installed.iter().any(|a| a.manifest.provides(jp_tv_core::ResourceKind::Stream)) {
+        let note = "Seeds come from stream add-ons: add one in Sources to sort by seeds.".to_string();
+        return Ok(Some(CatalogStatus { note, busy: false }));
+    }
+    let progress = state.seeds.progress().await;
+    Ok(progress.running.then(|| CatalogStatus {
+        note: format!("Checking seeds: {} of {} titles…", progress.done, progress.total),
+        busy: true,
+    }))
+}
+
 #[tauri::command]
 async fn addon_catalog(
     state: tauri::State<'_, AppState>,
@@ -357,6 +472,8 @@ async fn addon_catalog(
     sort: Option<String>,
     skip: Option<usize>,
     filters: Option<std::collections::HashMap<String, String>>,
+    // The page's Seeds sort (see `japan_by_seeds`).
+    seeds_run: Option<u64>,
 ) -> Result<Vec<MetaPreview>, String> {
     let filters = filters.unwrap_or_default();
     let filter = |name: &str| filters.get(name).map(String::as_str).filter(|v| !v.is_empty());
@@ -366,6 +483,11 @@ async fn addon_catalog(
     }
     .map_err(|err| format!("{err:#}"))?;
 
+    if addon.base_url == japan_catalog::BASE_URL && sort.as_deref() == Some("Seeds") {
+        state.japan.refresh_in_background();
+        let run = seeds_run.unwrap_or_default();
+        return japan_by_seeds(&state, &id, search.as_deref(), genre.as_deref(), skip.unwrap_or(0), run).await;
+    }
     if addon.base_url == japan_catalog::BASE_URL {
         state.japan.refresh_in_background();
         let items = state
@@ -373,16 +495,22 @@ async fn addon_catalog(
             .catalog(&id, search.as_deref(), genre.as_deref(), sort.as_deref(), skip.unwrap_or(0))
             .await;
         if items.is_empty() && search.is_none() && skip.unwrap_or(0) == 0 && state.japan.is_building().await {
-            return Err("Building the Japanese catalogs (first run only, a few minutes) — this list fills in as it goes. Try again shortly.".to_string());
+            // The page shows its own note and asks again until items arrive.
+            return Err(CATALOG_BUILDING.to_string());
         }
         return Ok(items);
     }
     if addon.base_url == anime_catalog::BASE_URL {
-        return state
+        let seeds = sort.as_deref() == Some("Seeds");
+        if seeds && skip.unwrap_or(0) > 0 {
+            return Ok(Vec::new()); // Seeds: one list, no further pages
+        }
+        let page = state
             .anime
             .catalog(
                 search.as_deref(),
-                sort.as_deref(),
+                // Seeds: the trending titles, sorted below.
+                if seeds { None } else { sort.as_deref() },
                 skip.unwrap_or(0),
                 anime_catalog::Filters {
                     genre: genre.as_deref(),
@@ -393,7 +521,11 @@ async fn addon_catalog(
                 },
             )
             .await
-            .map_err(|err| format!("{err:#}"));
+            .map_err(|err| format!("{err:#}"))?;
+        if !seeds {
+            return Ok(page);
+        }
+        return Ok(sort_page_by_seeds(&state, page, seeds_run.unwrap_or_default()).await);
     }
 
     let mut extra: Vec<(String, String)> = filters.iter().map(|(k, v)| (k.clone(), v.clone())).collect();
@@ -533,7 +665,7 @@ async fn addon_meta(
 
 /// What a stream request's id asks for: a film, or a season and episode
 /// (`tt…:1:3`, `tmdb:5:1:3`, `kitsu:12:3`). None for a bare series id.
-fn wanted_from_id(ty: &str, id: &str) -> Option<title_search::Wanted> {
+fn wanted_from_id(ty: &str, id: &str) -> Option<episodes::Wanted> {
     let parts: Vec<&str> = id.split(':').collect();
     let number = |i: usize| parts.get(i).and_then(|p| p.parse::<u32>().ok());
     let (season, episode) = match parts.first().copied() {
@@ -542,24 +674,38 @@ fn wanted_from_id(ty: &str, id: &str) -> Option<title_search::Wanted> {
         _ => (number(1), number(2)),
     };
     match (season, episode) {
-        (Some(season), Some(episode)) => Some(title_search::Wanted::Episode { season, episode }),
-        _ if ty == "movie" => Some(title_search::Wanted::Movie),
+        (Some(season), Some(episode)) => Some(episodes::Wanted::Episode { season, episode }),
+        _ if ty == "movie" => Some(episodes::Wanted::Movie),
         _ => None,
     }
 }
 
-#[derive(Serialize)]
+#[derive(Serialize, Clone)]
 struct StreamResults {
     streams: Vec<StreamResult>,
     /// Per-add-on failures, so one dead add-on does not blank the whole list.
     errors: Vec<String>,
 }
 
+/// Sorted for the list: direct links first (they play at once, with no
+/// torrent to download), then torrents; the same release found by several
+/// add-ons listed once.
+fn order_streams(mut streams: Vec<StreamResult>) -> Vec<StreamResult> {
+    streams.sort_by_key(|stream| stream.kind != jp_tv_core::StreamKind::Url);
+    addons::dedupe_streams(streams)
+}
+
+/// Every installed add-on's sources for a title or episode. Each add-on's
+/// answer is sent to the page as it arrives (`streams-partial`, tagged with
+/// `request`), so a slow add-on doesn't hold up the others; the full list is
+/// the return value. Always asked fresh: add-ons change, and so do sources.
 #[tauri::command]
 async fn addon_streams(
+    app: AppHandle,
     state: tauri::State<'_, AppState>,
     ty: String,
     id: String,
+    request: Option<u64>,
 ) -> Result<StreamResults, String> {
     let installed = state.addons.read().await.addons.clone();
     let mut tasks = tokio::task::JoinSet::new();
@@ -569,43 +715,34 @@ async fn addon_streams(
         let id = id.clone();
         tasks.spawn(async move {
             let result = addons::fetch_streams(&addon, &ty, &id).await;
+            // Direct links some site already refuses: not worth listing.
+            let result = match result {
+                Ok(found) => Ok(addons::drop_dead_links(found).await),
+                Err(err) => Err(err),
+            };
             (addon.manifest.name, result)
         });
     }
-    // Torrents found by the show's titles (Japanese, romaji, English), which
-    // add-ons miss when a name never got matched to the show's id.
-    if let Some(wanted) = wanted_from_id(&ty, &id) {
-        let japan = state.japan.clone();
-        let anime = state.anime.clone();
-        let (ty, id) = (ty.clone(), id.clone());
-        tasks.spawn(async move {
-            let titles = if id.starts_with("kitsu:") {
-                anime.titles(&id).await.unwrap_or_default()
-            } else {
-                japan.titles(&ty, &id).await
-            };
-            let found = if titles.is_empty() { Vec::new() } else { title_search::streams(&titles, wanted).await };
-            ("Title search".to_string(), Ok(found))
-        });
-    }
-
     let mut streams = Vec::new();
     let mut errors = Vec::new();
     while let Some(joined) = tasks.join_next().await {
         let Ok((name, result)) = joined else { continue };
         match result {
-            Ok(mut found) => streams.append(&mut found),
+            Ok(mut found) if !found.is_empty() => {
+                streams.append(&mut found);
+                if !tasks.is_empty() {
+                    let partial = StreamResults { streams: order_streams(streams.clone()), errors: errors.clone() };
+                    let _ = app.emit("streams-partial", serde_json::json!({ "request": request, "results": partial }));
+                }
+            }
+            Ok(_) => {}
+            // "Torrentio is limiting requests right now, …"
+            Err(err) if addons::is_limited(&err) => errors.push(format!("{name} {err:#}")),
             Err(err) => errors.push(format!("{name}: {err:#}")),
         }
     }
 
-    // Torrents first: they are the ones we can mine, and they stream through
-    // the local engine rather than an expiring third-party URL.
-    streams.sort_by_key(|stream| stream.kind != jp_tv_core::StreamKind::Torrent);
-    // The same release found by several add-ons: list it once.
-    let streams = addons::dedupe_streams(streams);
-
-    Ok(StreamResults { streams, errors })
+    Ok(StreamResults { streams: order_streams(streams), errors })
 }
 
 #[derive(Serialize)]
@@ -700,8 +837,8 @@ async fn open_player(
             // The episode clicked, to pick it out of a season pack.
             let episode = hint.as_ref().and_then(|h| h.video_id.as_deref()).and_then(|video| {
                 match wanted_from_id(&hint_type(&hint), video)? {
-                    title_search::Wanted::Episode { season, episode } => Some((season, episode)),
-                    title_search::Wanted::Movie => None,
+                    episodes::Wanted::Episode { season, episode } => Some((season, episode)),
+                    episodes::Wanted::Movie => None,
                 }
             });
             let (source, played) = resolve_source(&state, magnet, file_idx, episode, url, &progress).await?;
@@ -909,7 +1046,7 @@ async fn save_settings(state: tauri::State<'_, AppState>, mut settings: AppSetti
     // Internal flags aren't edited by the UI; keep them.
     {
         let current = state.settings.read().await;
-        settings.default_catalogs_installed = current.default_catalogs_installed;
+        settings.cinemeta_removed = current.cinemeta_removed;
         settings.japan_catalog_installed = current.japan_catalog_installed;
         settings.anime_catalog_installed = current.anime_catalog_installed;
         settings.kitsu_removed = current.kitsu_removed;
@@ -1648,6 +1785,7 @@ async fn mining_media(state: tauri::State<'_, AppState>, name: String) -> Result
         Some("jpg" | "jpeg") => "image/jpeg",
         Some("png") => "image/png",
         Some("mp3") => "audio/mpeg",
+        Some("m4a") => "audio/mp4",
         _ => "application/octet-stream",
     };
     let bytes = tokio::fs::read(state.media_dir().join(&name))
@@ -1656,16 +1794,15 @@ async fn mining_media(state: tauri::State<'_, AppState>, name: String) -> Result
     Ok(format!("data:{mime};base64,{}", b64_engine.encode(bytes)))
 }
 
-/// Writes `cards.json` + media into a new folder in Downloads and returns its path.
+/// Writes `cards.json` + media into a new folder in Downloads (on iPad: the
+/// app's Documents, shown in the Files app) and returns its path.
 #[tauri::command]
 async fn export_mined_cards(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
 ) -> Result<String, String> {
-    let parent = app
-        .path()
-        .download_dir()
-        .unwrap_or_else(|_| state.data_dir.join("exports"));
+    let folder = if cfg!(target_os = "ios") { app.path().document_dir() } else { app.path().download_dir() };
+    let parent = folder.unwrap_or_else(|_| state.data_dir.join("exports"));
     let store = state.mining.lock().await;
     if store.cards.is_empty() {
         return Err("no cards to export yet".to_string());
@@ -1903,7 +2040,7 @@ fn pick_file(torrent: &TorrentView, file_idx: Option<usize>, episode: Option<(u3
     if let (Some((season, number)), true) = (episode, videos.len() > 1) {
         let name = |f: &FileView| f.name.rsplit('/').next().unwrap_or(&f.name).to_string();
         let matching: Vec<&&FileView> =
-            videos.iter().filter(|f| title_search::file_is_episode(&name(f), season, number)).collect();
+            videos.iter().filter(|f| episodes::file_is_episode(&name(f), season, number)).collect();
         return match matching.iter().max_by_key(|f| f.len) {
             Some(file) => Ok((**file).clone()),
             // Playing another episode would be worse than saying so.
@@ -1923,6 +2060,106 @@ fn hint_type(hint: &Option<IdentityHint>) -> String {
     hint.as_ref().map(|h| h.meta_type.clone()).unwrap_or_else(|| "series".into())
 }
 
+/// iPad debug builds, with KOTOBA_SELFTEST set: run every kind of ffmpeg job
+/// once on a generated clip (FFmpegKit inside the app), results in
+/// `<app data>/selftest.txt`.
+#[cfg(all(target_os = "ios", debug_assertions))]
+async fn ffmpeg_selftest(data_dir: std::path::PathBuf) {
+    use jp_tv_core::{ffrun, media, mining};
+    let dir = data_dir.join("selftest");
+    let _ = std::fs::remove_dir_all(&dir);
+    let _ = std::fs::create_dir_all(&dir);
+    let mut report = Vec::new();
+    let clip = dir.join("clip.mp4");
+    let made = ffrun::ffmpeg()
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc=d=3:s=640x360:r=24"])
+        .args(["-f", "lavfi", "-i", "sine=f=440:d=3"])
+        .args(["-c:v", "h264_videotoolbox", "-b:v", "2M", "-c:a", "aac", "-shortest"])
+        .arg(&clip)
+        .output()
+        .await;
+    report.push(match made {
+        Ok(out) => format!("encode clip: success={} {}", out.success, out.stderr.trim()),
+        Err(err) => format!("encode clip: {err:#}"),
+    });
+    let source = clip.display().to_string();
+    match media::probe(&source).await {
+        Ok(info) => report.push(format!(
+            "probe: duration {:.2}s video {:?} audio {}",
+            info.duration,
+            info.video.as_ref().map(|v| v.codec.clone()),
+            info.audio.len()
+        )),
+        Err(err) => report.push(format!("probe: {err:#}")),
+    }
+    let shot = dir.join("shot.jpg");
+    report.push(match media::screenshot(&source, 0, 1.0, &shot).await {
+        Ok(()) => format!("screenshot: {} bytes", std::fs::metadata(&shot).map(|m| m.len()).unwrap_or(0)),
+        Err(err) => format!("screenshot: {err:#}"),
+    });
+    let audio = dir.join(format!("audio.{}", mining::AUDIO_EXTENSION));
+    report.push(match mining::extract_audio(&source, Some(1), 0.5, 2.0, &audio).await {
+        Ok(()) => format!("audio clip: {} bytes", std::fs::metadata(&audio).map(|m| m.len()).unwrap_or(0)),
+        Err(err) => format!("audio clip: {err:#}"),
+    });
+    report.push(format!("encoder: {}", media::detect_encoder().await.name));
+    // Playback: a 40 s clip through the HLS server, then a jump ahead (the
+    // encoder is stopped and restarted, as when seeking).
+    let long = dir.join("long.mp4");
+    let _ = ffrun::ffmpeg()
+        .args(["-hide_banner", "-loglevel", "error", "-y"])
+        .args(["-f", "lavfi", "-i", "testsrc=d=40:s=1280x720:r=24"])
+        .args(["-f", "lavfi", "-i", "sine=f=440:d=40"])
+        .args(["-c:v", "h264_videotoolbox", "-b:v", "2M", "-c:a", "aac", "-shortest"])
+        .arg(&long)
+        .output()
+        .await;
+    let fetch = |url: String| async move {
+        tauri::async_runtime::spawn_blocking(move || -> Result<(u16, usize), String> {
+            use std::io::{Read, Write};
+            let rest = url.trim_start_matches("http://");
+            let (host, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+            let mut stream = std::net::TcpStream::connect(host).map_err(|e| e.to_string())?;
+            stream.set_read_timeout(Some(std::time::Duration::from_secs(60))).ok();
+            write!(stream, "GET {path} HTTP/1.0\r\nHost: {host}\r\n\r\n").map_err(|e| e.to_string())?;
+            let mut body = Vec::new();
+            stream.read_to_end(&mut body).map_err(|e| e.to_string())?;
+            let head = String::from_utf8_lossy(&body[..body.len().min(64)]).to_string();
+            let status = head.split_whitespace().nth(1).and_then(|c| c.parse().ok()).unwrap_or(0);
+            if body.len() < 1000 {
+                return Err(format!("short reply: {:?}", String::from_utf8_lossy(&body)));
+            }
+            Ok((status, body.len()))
+        })
+        .await
+        .map_err(|e| e.to_string())?
+    };
+    match jp_tv_core::hls::HlsServer::start(dir.join("hls")).await {
+        Ok(server) => match server.open(long.display().to_string(), "selftest".into()).await {
+            Ok(session) => {
+                let view = session.view().await;
+                let base = view.playlist_url.trim_end_matches("index.m3u8").to_string();
+                report.push(format!("hls: {:.1}s, encoder {}", view.duration, view.encoder.name));
+                for file in ["index.m3u8", "seg0.ts", "seg1.ts", "seg6.ts", "seg2.ts"] {
+                    let started = std::time::Instant::now();
+                    report.push(match fetch(format!("{base}{file}")).await {
+                        Ok((status, bytes)) => format!(
+                            "  {file}: HTTP {status}, {bytes} bytes, {:.1}s",
+                            started.elapsed().as_secs_f32()
+                        ),
+                        Err(err) => format!("  {file}: {err}"),
+                    });
+                }
+                server.close_all().await;
+            }
+            Err(err) => report.push(format!("hls open: {err:#}")),
+        },
+        Err(err) => report.push(format!("hls server: {err:#}")),
+    }
+    let _ = std::fs::write(data_dir.join("selftest.txt"), report.join("\n") + "\n");
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     tauri::Builder::default()
@@ -1933,6 +2170,10 @@ pub fn run() {
             web_window::setup(app); // experimental, see web_window.rs
             let data_dir = app.path().app_data_dir()?;
             std::fs::create_dir_all(&data_dir)?;
+            #[cfg(all(target_os = "ios", debug_assertions))]
+            if std::env::var("KOTOBA_SELFTEST").is_ok() {
+                tauri::async_runtime::spawn(ffmpeg_selftest(data_dir.clone()));
+            }
             let translator = jp_tv_core::translate::Translator::new(data_dir.join("translations"));
             // Player chunks a forced quit left behind (normally removed when
             // the player closes), and the old mpv socket.
@@ -1961,6 +2202,9 @@ pub fn run() {
             let japan = JapanCatalog::open(japan_catalog::cache_path(&data_dir));
             japan.set_tmdb_key(settings.tmdb_api_key.clone());
             let anime = AnimeCatalog::open(anime_catalog::cache_path(&data_dir));
+            let seeds = jp_tv_core::seeds::Seeds::new();
+            // Seed counts were once kept on disk; they're checked fresh now.
+            let _ = std::fs::remove_file(data_dir.join("seeds.json"));
             let identities = std::fs::read(data_dir.join("identities.json"))
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
@@ -1974,6 +2218,7 @@ pub fn run() {
                 dictionaries,
                 japan,
                 anime,
+                seeds,
                 settings: RwLock::new(settings),
                 sessions_identity: Mutex::new(Default::default()),
                 library_identities: Mutex::new(identities),
@@ -1994,6 +2239,8 @@ pub fn run() {
             remove_addon,
             addon_catalogs,
             addon_catalog,
+            catalog_status,
+            seed_ranks,
             search_all,
             addon_meta,
             anime_episode_art,
@@ -2046,6 +2293,22 @@ pub fn run() {
         .build(tauri::generate_context!())
         .expect("error while building tauri application")
         .run(|app, event| {
+            // Back in the foreground (e.g. the iPad woke up): the local
+            // servers may have been closed while asleep; reopen them now so a
+            // paused video carries on.
+            #[cfg(mobile)]
+            if let tauri::RunEvent::Resumed = event {
+                let state = app.state::<AppState>();
+                let (hls, engine) = (state.hls.get().cloned(), state.engine.get().cloned());
+                tauri::async_runtime::spawn(async move {
+                    if let Some(server) = hls {
+                        let _ = server.ensure_listening().await;
+                    }
+                    if let Some(engine) = engine {
+                        let _ = engine.ensure_listening().await;
+                    }
+                });
+            }
             // Don't leave ffmpeg transcodes running after the window closes,
             // nor watched torrents on disk.
             if let tauri::RunEvent::Exit = event {

@@ -122,6 +122,7 @@ fn open_window<R: Runtime>(app: &AppHandle<R>, url: Url) -> Result<(), String> {
     }
     if let Some(window) = app.get_webview_window(LABEL) {
         window.navigate(url).map_err(|err| err.to_string())?;
+        #[cfg(desktop)]
         let _ = window.unminimize();
         let _ = window.show();
         let _ = window.set_focus();
@@ -332,6 +333,7 @@ async fn translate(state: State<'_, AppState>, lines: Vec<String>, language: Str
 #[tauri::command]
 fn show_kotoba<R: Runtime>(app: AppHandle<R>) -> Result<(), String> {
     let window = app.get_webview_window("main").ok_or("Kotoba's window isn't open")?;
+    #[cfg(desktop)]
     let _ = window.unminimize();
     window.show().map_err(|err| err.to_string())?;
     window.set_focus().map_err(|err| err.to_string())

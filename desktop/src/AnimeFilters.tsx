@@ -4,7 +4,7 @@ import type { CatalogEntry } from "./types";
 export const ANIME_CATALOG = "kotoba://anime";
 
 /** Which list: one tap each. */
-export const ANIME_VIEWS = ["Trending", "Popular", "Top rated", "Airing", "Season"] as const;
+export const ANIME_VIEWS = ["Trending", "Popular", "Top rated", "Airing", "Season", "Seeds"] as const;
 export type AnimeView = (typeof ANIME_VIEWS)[number];
 
 /** What kind of title: combines with every list. */
@@ -60,6 +60,10 @@ export function animeQuery(choice: AnimeChoice, entry: CatalogEntry): { sort: st
     case "Season":
       sort = "Popular";
       filters.season = choice.season ?? seasons[0] ?? "";
+      break;
+    case "Seeds":
+      // The 20 trending titles, sorted by what your stream add-ons have.
+      sort = "Seeds";
       break;
   }
   return { sort, filters };

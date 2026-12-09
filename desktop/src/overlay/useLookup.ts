@@ -8,9 +8,12 @@ export type Hover = {
   line: number;
   start: number;
   length: number;
-  /** Popup position, relative to the stage. */
+  /** Popup position, relative to the stage: the word's top (popup above
+   * it) or bottom (`below`), and the height that fits inside the stage. */
   left: number;
   top: number;
+  below: boolean;
+  maxHeight: number;
   cue: Cue;
   result: LookupResult | null;
 };
@@ -62,9 +65,18 @@ export function useLookup({ stage, lookup, hasDictionaries, onHide }: Options) {
       const box = stage.current?.getBoundingClientRect();
       const rect = element.getBoundingClientRect();
       if (!box) return;
+      // Above the word, as tall as the room there allows; below it when
+      // there's little room above (a top line of dual subtitles) and more below.
+      const GAP = 10;
+      const MARGIN = 8;
+      const roomAbove = rect.top - box.top - GAP - MARGIN;
+      const roomBelow = box.bottom - rect.bottom - GAP - MARGIN;
+      const below = roomAbove < 260 && roomBelow > roomAbove;
       const position = {
         left: Math.min(Math.max(rect.left - box.left, 16), box.width - 16),
-        top: rect.top - box.top,
+        top: below ? rect.bottom - box.top : rect.top - box.top,
+        below,
+        maxHeight: Math.max(120, Math.min(560, below ? roomBelow : roomAbove)),
       };
       const base = { cueKey: key, line: lineIndex, start: charIndex, cue, ...position };
       if (!hasDictionaries) {

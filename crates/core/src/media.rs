@@ -1,20 +1,13 @@
 //! ffmpeg/ffprobe plumbing shared by in-app playback (HLS) and mining.
 
 use std::path::Path;
-use std::process::Stdio;
 use std::time::Duration;
 
 use anyhow::{anyhow, bail, Context, Result};
 use serde::Serialize;
 use serde_json::Value;
 
-pub fn ffmpeg_binary() -> String {
-    std::env::var("KOTOBA_FFMPEG").unwrap_or_else(|_| "ffmpeg".to_string())
-}
-
-pub fn ffprobe_binary() -> String {
-    std::env::var("KOTOBA_FFPROBE").unwrap_or_else(|_| "ffprobe".to_string())
-}
+use crate::ffrun;
 
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Track {
@@ -65,22 +58,34 @@ impl MediaInfo {
     }
 }
 
+/// ffmpeg's "Server returned 403 Forbidden (access denied)" and the like,
+/// as something to act on.
+fn refused_link(stderr: &str) -> Option<String> {
+    let line = stderr.lines().find(|l| l.contains("Server returned 4"))?;
+    let code: String = line.split("Server returned ").nth(1)?.chars().take(3).collect();
+    let why = match code.as_str() {
+        "401" | "403" => "refused access",
+        "404" | "410" => "no longer has this video",
+        _ => "refused the request",
+    };
+    Some(format!(
+        "This source {why} ({code}): the link may have expired or be locked to another site. Try another source."
+    ))
+}
+
 pub async fn probe(input: &str) -> Result<MediaInfo> {
-    let output = tokio::process::Command::new(ffprobe_binary())
+    let mut command = ffrun::ffprobe();
+    command
         .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
-        .arg(input)
-        .stdin(Stdio::null())
-        .kill_on_drop(true)
-        .output();
-    let output = tokio::time::timeout(Duration::from_secs(60), output)
+        .arg(input);
+    let output = tokio::time::timeout(Duration::from_secs(60), command.output())
         .await
-        .map_err(|_| anyhow!("ffprobe timed out — is the torrent downloading?"))?
-        .with_context(|| format!("launching {} — is ffmpeg installed?", ffprobe_binary()))?;
-    if !output.status.success() {
-        bail!(
-            "ffprobe failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        );
+        .map_err(|_| anyhow!("ffprobe timed out — is the torrent downloading?"))??;
+    if !output.success {
+        if let Some(refused) = refused_link(&output.stderr) {
+            bail!("{refused}");
+        }
+        bail!("ffprobe failed: {}", output.stderr.trim());
     }
 
     let json: Value = serde_json::from_slice(&output.stdout).context("parsing ffprobe output")?;
@@ -149,8 +154,9 @@ fn encoder(name: &str, hardware: bool, args: &[&str]) -> Encoder {
 
 fn candidates() -> Vec<Encoder> {
     let mut list = Vec::new();
-    if cfg!(target_os = "macos") {
-        // Every Mac since ~2011 has a hardware H.264 encoder behind VideoToolbox.
+    if cfg!(target_vendor = "apple") {
+        // Every Mac since ~2011, and every iPad, has a hardware H.264 encoder
+        // behind VideoToolbox (the iPad's ffmpeg has no libx264 at all).
         list.push(encoder("h264_videotoolbox", true, &["-b:v", "8M", "-maxrate", "12M"]));
     } else {
         list.push(encoder("h264_nvenc", true, &["-preset", "p4", "-rc", "vbr", "-cq", "21", "-b:v", "0"]));
@@ -181,46 +187,46 @@ pub async fn detect_encoder() -> Encoder {
 }
 
 async fn encoder_works(candidate: &Encoder) -> bool {
-    let run = tokio::process::Command::new(ffmpeg_binary())
+    let mut command = ffrun::ffmpeg();
+    command
         .args(["-hide_banner", "-loglevel", "error", "-f", "lavfi"])
         .args(["-i", "color=c=black:s=320x240:d=0.5"])
         .args(["-vf", "format=yuv420p", "-c:v", &candidate.name])
         .args(&candidate.args)
-        .args(["-f", "null", "-"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .kill_on_drop(true)
-        .status();
+        .args(["-f", "null", "-"]);
     matches!(
-        tokio::time::timeout(Duration::from_secs(15), run).await,
-        Ok(Ok(status)) if status.success()
+        tokio::time::timeout(Duration::from_secs(15), command.output()).await,
+        Ok(Ok(output)) if output.success
     )
 }
 
 /// Grab one frame at `time` as a JPEG (no subtitles burned in).
 pub async fn screenshot(source: &str, video_index: usize, time: f64, output: &Path) -> Result<()> {
-    let run = tokio::process::Command::new(ffmpeg_binary())
+    let mut command = ffrun::ffmpeg();
+    command
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(["-ss", &format!("{:.3}", time.max(0.0))])
         .arg("-i")
         .arg(source)
         .args(["-map", &format!("0:{video_index}"), "-frames:v", "1"])
         .args(["-vf", "scale='min(1280,iw)':-2,format=yuvj420p", "-q:v", "3"])
-        .arg(output)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .output();
-    let result = tokio::time::timeout(Duration::from_secs(30), run)
+        .arg(output);
+    let result = tokio::time::timeout(Duration::from_secs(30), command.output())
         .await
         .map_err(|_| anyhow!("ffmpeg screenshot timed out"))??;
-    if !result.status.success() || !output.exists() {
-        bail!(
-            "ffmpeg screenshot failed: {}",
-            String::from_utf8_lossy(&result.stderr).lines().last().unwrap_or("unknown error")
-        );
+    if !result.success || !output.exists() {
+        bail!("ffmpeg screenshot failed: {}", result.last_error());
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod refused_tests {
+    #[test]
+    fn explains_refused_links() {
+        let message = super::refused_link("[https @ 0x1] Server returned 403 Forbidden (access denied)\nfoo: error").unwrap();
+        assert!(message.starts_with("This source refused access (403)"), "{message}");
+        assert!(super::refused_link("Server returned 404 Not Found").unwrap().contains("no longer has"));
+        assert!(super::refused_link("Invalid data found when processing input").is_none());
+    }
 }

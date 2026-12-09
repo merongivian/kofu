@@ -634,8 +634,8 @@ export default function SubtitleOverlay({ source, backend }: Props) {
 
       {hover && (
         <div
-          className="dict-popup"
-          style={{ left: hover.left, top: hover.top }}
+          className={`dict-popup${hover.below ? " below" : ""}`}
+          style={{ left: hover.left, top: hover.top, maxHeight: hover.maxHeight }}
           onMouseEnter={keepOpen}
           onMouseLeave={scheduleHide}
           onClick={(event) => event.stopPropagation()}

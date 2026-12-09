@@ -10,7 +10,6 @@
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -21,7 +20,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use serde::Serialize;
-use tokio::process::Child;
+use crate::ffrun::{self, Child};
 use tokio::sync::{Mutex, OnceCell, RwLock};
 
 use crate::media::{self, Encoder, MediaInfo};
@@ -42,7 +41,10 @@ const MAX_AHEAD: usize = 60;
 const RESUME_AHEAD: usize = 30;
 
 pub struct HlsServer {
-    port: u16,
+    /// Local port (may change if the server has to be rebound).
+    port: std::sync::atomic::AtomicU16,
+    /// The server's task, to replace it when it stops answering.
+    task: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     root: PathBuf,
     encoder: OnceCell<Encoder>,
     sessions: RwLock<HashMap<String, Arc<HlsSession>>>,
@@ -59,25 +61,55 @@ impl HlsServer {
             .await
             .context("binding HLS server")?;
         let server = Arc::new(Self {
-            port: listener.local_addr()?.port(),
+            port: std::sync::atomic::AtomicU16::new(listener.local_addr()?.port()),
+            task: std::sync::Mutex::new(None),
             root,
             encoder: OnceCell::new(),
             sessions: RwLock::new(HashMap::new()),
         });
+        server.serve(listener);
+        Ok(server)
+    }
 
+    fn serve(self: &Arc<Self>, listener: tokio::net::TcpListener) {
         let app = Router::new()
             .route("/hls/{id}/{generation}/{file}", get(serve_file))
-            .with_state(server.clone());
-        tokio::spawn(async move {
+            .with_state(self.clone());
+        let task = tokio::spawn(async move {
             if let Err(err) = axum::serve(listener, app).await {
                 eprintln!("HLS server stopped: {err}");
             }
         });
-        Ok(server)
+        if let Ok(mut current) = self.task.lock() {
+            if let Some(old) = current.replace(task) {
+                old.abort();
+            }
+        }
+    }
+
+    /// Make sure the server still answers, and start it again if not: iOS
+    /// closes an app's listening sockets while it's in the background (the
+    /// iPad asleep), and the player then gets "connection refused". Same
+    /// port when possible, so playlists already handed out keep working.
+    pub async fn ensure_listening(self: &Arc<Self>) -> Result<()> {
+        if crate::engine::local_port_answers(self.port()).await {
+            return Ok(());
+        }
+        if let Some(old) = self.task.lock().ok().and_then(|mut t| t.take()) {
+            old.abort();
+        }
+        let listener = match tokio::net::TcpListener::bind(("127.0.0.1", self.port())).await {
+            Ok(listener) => listener,
+            Err(_) => tokio::net::TcpListener::bind("127.0.0.1:0").await.context("binding HLS server")?,
+        };
+        self.port.store(listener.local_addr()?.port(), std::sync::atomic::Ordering::Relaxed);
+        self.serve(listener);
+        eprintln!("HLS server restarted on port {}", self.port());
+        Ok(())
     }
 
     pub fn port(&self) -> u16 {
-        self.port
+        self.port.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub async fn encoder(&self) -> Encoder {
@@ -114,7 +146,7 @@ impl HlsServer {
             info,
             encoder,
             dir,
-            port: self.port,
+            port: self.port(),
             log: self.root.with_file_name("playback.log"),
             opened: Instant::now(),
         });
@@ -286,7 +318,7 @@ impl HlsSession {
         state.audio = audio;
         state.generation += 1;
         if let Some(mut job) = state.job.take() {
-            let _ = job.child.kill().await;
+            job.child.kill().await;
         }
         true
     }
@@ -337,16 +369,19 @@ impl HlsSession {
             return; // a restart for this request is coming
         }
         if !job.parked {
-            if let Ok(Some(status)) = job.child.try_wait() {
+            if let Ok(Some(success)) = job.child.try_wait() {
                 job.parked = true;
                 let frontier = self.frontier(&dir, job.start);
+                let status = if success { "ok" } else { "failed" };
                 self.log(&format!("encoder from seg {} exited ({status}), frontier seg {frontier}", job.start));
                 self.drop_cut_short(&dir, frontier);
             } else {
                 let frontier = self.frontier(&dir, job.start);
                 if frontier.saturating_sub(wanted) > MAX_AHEAD {
-                    let _ = job.child.start_kill();
+                    job.child.kill().await;
                     job.parked = true;
+                    let frontier = self.frontier(&dir, job.start);
+                    self.drop_cut_short(&dir, frontier);
                     self.log(&format!("encoder parked at seg {frontier}, player at seg {wanted}"));
                 }
                 return;
@@ -423,15 +458,16 @@ impl HlsSession {
                         true
                     }
                     Some(job) => match job.child.try_wait() {
-                        Ok(Some(status)) => {
+                        Ok(Some(success)) => {
                             job.parked = true;
+                            let status = if success { "ok" } else { "failed" };
                             let (start, frontier) = (job.start, self.frontier(&dir, job.start));
                             self.log(&format!("encoder from seg {start} exited ({status}), frontier seg {frontier}"));
                             self.drop_cut_short(&dir, frontier);
                             if path.exists() {
                                 return Ok(path);
                             }
-                            if job.start == n && !status.success() {
+                            if job.start == n && !success {
                                 bail!("ffmpeg failed: {}", self.log_tail());
                             }
                             true
@@ -461,16 +497,19 @@ impl HlsSession {
     }
 
     async fn start_job(&self, state: &mut SessionState, n: usize) -> Result<()> {
+        let dir = self.generation_dir(state.generation);
         if let Some(mut job) = state.job.take() {
-            let _ = job.child.kill().await;
+            job.child.kill().await;
+            // Stopped mid-segment (see drop_cut_short).
+            let frontier = self.frontier(&dir, job.start);
+            self.drop_cut_short(&dir, frontier);
         }
         let video = self.info.video.as_ref().ok_or_else(|| anyhow!("no video"))?;
-        let dir = self.generation_dir(state.generation);
         std::fs::create_dir_all(&dir)?;
         let start = n as f64 * SEGMENT_SECS;
         let offset = format!("{start:.3}");
 
-        let mut cmd = tokio::process::Command::new(media::ffmpeg_binary());
+        let mut cmd = ffrun::ffmpeg();
         cmd.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"]);
         // Full speed; `maintain` keeps it from running far ahead.
         if n > 0 {
@@ -501,26 +540,17 @@ impl HlsSession {
             cmd.arg(self.subtitle_file(track.index, n));
         }
 
-        let log = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(self.dir.join("ffmpeg.log"))?;
-        cmd.stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::from(log))
-            .kill_on_drop(true);
-
-        let child = cmd
-            .spawn()
-            .with_context(|| format!("launching {} — is ffmpeg installed?", media::ffmpeg_binary()))?;
+        let child = cmd.log_to(&self.dir.join("ffmpeg.log")).spawn()?;
         state.job = Some(Job { child, start: n, parked: false });
         self.log(&format!("encoder start at seg {n} ({start:.0}s)"));
         Ok(())
     }
 
-    /// An encoder that stops early (the stream ended or broke mid-file)
-    /// still writes its last segment, cut short. Played as is, the picture
-    /// freezes for the missing part; delete it so it gets encoded again.
+    /// An encoder that stops early (the stream ended or broke mid-file, or
+    /// it was stopped: on iPad, where ffmpeg runs in the app, stopping it
+    /// lets it finish cleanly) still writes its last segment, cut short or
+    /// empty. Played as is, the picture freezes for the missing part; delete
+    /// it so it gets encoded again.
     fn drop_cut_short(&self, dir: &Path, frontier: usize) {
         let Some(last) = frontier.checked_sub(1) else { return };
         if frontier >= self.segment_count {
@@ -537,7 +567,10 @@ impl HlsSession {
                 length = pending;
             }
         }
-        if let Some(length) = length.filter(|l| *l < SEGMENT_SECS - 0.25) {
+        let empty = std::fs::metadata(dir.join(&name)).map(|m| m.len() == 0).unwrap_or(false);
+        // Not in the playlist: written as the encoder was stopped, never finished.
+        let length = length.unwrap_or(0.0);
+        if empty || length < SEGMENT_SECS - 0.25 {
             self.log(&format!("seg {last} cut short ({length:.2}s), dropped to re-encode"));
             let _ = std::fs::remove_file(dir.join(name));
         }
@@ -552,7 +585,7 @@ impl HlsSession {
 
     async fn stop(&self) {
         if let Some(mut job) = self.state.lock().await.job.take() {
-            let _ = job.child.kill().await;
+            job.child.kill().await;
         }
     }
 }
@@ -598,4 +631,29 @@ async fn serve_file(
         .headers_mut()
         .insert(header::ACCESS_CONTROL_ALLOW_ORIGIN, HeaderValue::from_static("*"));
     response
+}
+
+#[cfg(test)]
+mod restart_tests {
+    /// A server iOS closed (here: stopped) is noticed and started again on
+    /// the same port.
+    #[tokio::test]
+    async fn a_closed_server_comes_back_on_the_same_port() {
+        let root = std::env::temp_dir().join(format!("kotoba-hls-restart-{}", std::process::id()));
+        let server = super::HlsServer::start(root.clone()).await.unwrap();
+        let port = server.port();
+        assert!(crate::engine::local_port_answers(port).await);
+
+        // What sleep does to it: the listener is gone.
+        if let Some(task) = server.task.lock().unwrap().take() {
+            task.abort();
+            let _ = task.await;
+        }
+        assert!(!crate::engine::local_port_answers(port).await, "still answering after being closed");
+
+        server.ensure_listening().await.unwrap();
+        assert!(crate::engine::local_port_answers(server.port()).await);
+        assert_eq!(server.port(), port, "same port, so the player's playlist still works");
+        let _ = std::fs::remove_dir_all(root);
+    }
 }

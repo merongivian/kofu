@@ -1203,8 +1203,8 @@ export default function Player({
 
       {hover && (
         <div
-          className="dict-popup"
-          style={{ left: hover.left, top: hover.top }}
+          className={`dict-popup${hover.below ? " below" : ""}`}
+          style={{ left: hover.left, top: hover.top, maxHeight: hover.maxHeight }}
           onMouseEnter={keepOpen}
           onMouseLeave={scheduleHide}
           onClick={(event) => event.stopPropagation()}
@@ -1337,7 +1337,7 @@ export default function Player({
       {subsPanel && (
         <div className="subs-panel" onClick={(event) => event.stopPropagation()}>
           <header>
-            <strong>字幕 Subtitles</strong>
+            <strong>Subtitles</strong>
             <button className="player-btn" onClick={() => setSubsPanel(false)}>
               ✕
             </button>
@@ -1644,23 +1644,21 @@ export default function Player({
             onClick={() => setSubsPanel((open) => !open)}
             title="Find subtitles online"
           >
-            {subsBusy === "search" ? "字幕…" : "字幕"}
+            {subsBusy === "search" ? "Subtitles…" : "Subtitles"}
           </button>
           <button
             className={`player-btn${showSecondary ? " on" : ""}`}
             onClick={() => setSecondaryPanel((open) => !open)}
             title={secondary ? `Second subtitles: ${secondary.label} (S)` : "Second subtitles (S)"}
-            lang="ja"
           >
-            訳
+            Translation
           </button>
           <button
             className={`player-btn${furigana ? " on" : ""}`}
             onClick={toggleFurigana}
             title={`Furigana ${furigana ? "on" : "off"} (R)`}
-            lang="ja"
           >
-            ふ
+            Furigana
           </button>
           <button className="player-btn" onClick={toggleFullscreen} title="Fullscreen (F)">
             {fullscreen ? "⤡" : "⤢"}

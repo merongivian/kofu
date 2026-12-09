@@ -12,10 +12,10 @@ edition = "2024"
 # to make the lib name unique and wouldn't conflict with the bin name.
 # This seems to be only an issue on Windows, see https://github.com/rust-lang/cargo/issues/8519
 name = "desktop_lib"
-# Desktop only needs the rlib. iOS/Android (deferred) need "staticlib" and
-# "cdylib" back; note the debug staticlib bundles every dependency and can hit
-# the ~4 GB macOS archive limit, which surfaces as "No space left on device".
-crate-type = ["rlib"]
+# "staticlib" is what the iPad app links (desktop uses the rlib). It bundles
+# every dependency: dependencies are built without debug info (root
+# Cargo.toml) to keep it around 0.5 GB. Android would also need "cdylib".
+crate-type = ["staticlib", "rlib"]
 
 [build-dependencies]
 tauri-build = { version = "2", features = [] }

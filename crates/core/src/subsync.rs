@@ -9,7 +9,6 @@
 //! The result is the offset (and scale) that makes the lines appear while
 //! people are talking, plus a confidence score so a poor match isn't applied.
 
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +16,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use rustfft::{num_complex::Complex, FftPlanner};
 use serde::Serialize;
 
-use crate::media::ffmpeg_binary;
+use crate::ffrun;
 use crate::subtitles::Cue;
 
 const RATE: usize = 16_000;
@@ -49,58 +48,54 @@ pub async fn speech_frames(
     duration: f64,
     progress: impl Fn(f32) + Send,
 ) -> Result<Vec<bool>> {
-    use tokio::io::AsyncReadExt;
-
     let map = audio_index.map_or_else(|| "0:a:0".to_string(), |i| format!("0:{i}"));
-    let mut child = tokio::process::Command::new(ffmpeg_binary())
-        .args(["-hide_banner", "-loglevel", "error", "-nostdin"])
+    // Raw PCM into a temporary file (ffmpeg runs inside the app on iPad, with
+    // no stdout to read), watched for progress.
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let n = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let file = std::env::temp_dir().join(format!("kotoba-sync-{}-{n}.pcm", std::process::id()));
+    struct Cleanup(std::path::PathBuf);
+    impl Drop for Cleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+        }
+    }
+    let _cleanup = Cleanup(file.clone());
+    let mut child = ffrun::ffmpeg()
+        .args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y"])
         .args(["-ss", &format!("{:.3}", start.max(0.0))])
         .arg("-i")
         .arg(source)
         .args(["-t", &format!("{duration:.3}"), "-map", &map, "-vn", "-sn"])
-        .args(["-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le", "-"])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true)
-        .spawn()
-        .with_context(|| format!("launching {}", ffmpeg_binary()))?;
+        .args(["-ac", "1", "-ar", &RATE.to_string(), "-f", "s16le"])
+        .arg(&file)
+        .spawn()?;
 
-    // Read PCM as it is decoded so progress can be reported.
     let expected = (duration * RATE as f64 * 2.0) as usize;
-    let mut stdout = child.stdout.take().context("no ffmpeg stdout")?;
-    let mut stderr = child.stderr.take().context("no ffmpeg stderr")?;
-    let read_pcm = async {
-        let mut pcm = Vec::with_capacity(expected);
-        let mut buffer = vec![0u8; 64 * 1024];
+    let watch = async {
         let mut last = -1.0f32;
         loop {
-            let n = stdout.read(&mut buffer).await?;
-            if n == 0 {
-                break;
-            }
-            pcm.extend_from_slice(&buffer[..n]);
-            let fraction = (pcm.len() as f32 / expected.max(1) as f32).min(1.0);
+            let done = child.try_wait()?.is_some();
+            let size = std::fs::metadata(&file).map(|m| m.len() as usize).unwrap_or(0);
+            let fraction = (size as f32 / expected.max(1) as f32).min(1.0);
             if fraction - last >= 0.01 {
                 last = fraction;
                 progress(fraction);
             }
+            if done {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(100)).await;
         }
-        anyhow::Ok(pcm)
+        child.wait_with_output().await
     };
-    let read_err = async {
-        let mut text = String::new();
-        let _ = stderr.read_to_string(&mut text).await;
-        text
-    };
-    let (pcm, errors) = tokio::time::timeout(Duration::from_secs(180), async { tokio::join!(read_pcm, read_err) })
+    let output = tokio::time::timeout(Duration::from_secs(180), watch)
         .await
-        .map_err(|_| anyhow!("reading the audio took too long — is the torrent still downloading?"))?;
-    let pcm = pcm?;
-    let status = child.wait().await?;
-    if !status.success() {
-        bail!("ffmpeg: {}", errors.lines().last().unwrap_or("failed"));
+        .map_err(|_| anyhow!("reading the audio took too long — is the torrent still downloading?"))??;
+    if !output.success {
+        bail!("ffmpeg: {}", output.last_error());
     }
+    let pcm = std::fs::read(&file).context("reading the decoded audio")?;
     let samples: Vec<i16> = pcm
         .chunks_exact(2)
         .map(|b| i16::from_le_bytes([b[0], b[1]]))

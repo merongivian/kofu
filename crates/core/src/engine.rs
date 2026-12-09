@@ -60,7 +60,10 @@ pub struct TorrentView {
 /// whatever a crash left there is cleared at the next start.
 pub struct Engine {
     session: Arc<Session>,
-    port: u16,
+    /// Local stream port (may change if the server has to be rebound).
+    port: std::sync::atomic::AtomicU16,
+    /// The stream server's task, to replace it when it stops answering.
+    server: std::sync::Mutex<Option<tokio::task::JoinHandle<()>>>,
     torrents: RwLock<HashMap<usize, Arc<ManagedTorrent>>>,
     streaming_dir: PathBuf,
     /// The one file each torrent is downloading.
@@ -112,24 +115,12 @@ impl Engine {
         .await?;
 
         let (port, listener) = bind_stream_listener()?;
-
-        let api = Api::new(session.clone(), None, None);
-        let http = HttpApi::new(
-            api,
-            Some(HttpApiOptions {
-                allow_create: true,
-                ..Default::default()
-            }),
-        );
-        tokio::spawn(async move {
-            if let Err(err) = http.make_http_api_and_run(listener, None).await {
-                eprintln!("stream server stopped: {err:#}");
-            }
-        });
+        let server = serve_streams(&session, listener);
 
         Ok(Arc::new(Self {
             session,
-            port,
+            port: std::sync::atomic::AtomicU16::new(port),
+            server: std::sync::Mutex::new(Some(server)),
             torrents: RwLock::new(HashMap::new()),
             streaming_dir,
             focused: RwLock::new(HashMap::new()),
@@ -137,7 +128,7 @@ impl Engine {
     }
 
     pub fn port(&self) -> u16 {
-        self.port
+        self.port.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     /// Accepts a magnet link, an info hash, or a local .torrent path.
@@ -276,7 +267,7 @@ impl Engine {
         match valid {
             Some(name) => Ok(format!(
                 "http://127.0.0.1:{}/torrents/{}/stream/{}",
-                self.port, torrent_id, file_id
+                self.port(), torrent_id, file_id
             ))
             .map(|url| {
                 let _ = name;
@@ -321,7 +312,7 @@ impl Engine {
                             len: file.len,
                             stream_url: format!(
                                 "http://127.0.0.1:{}/torrents/{}/stream/{}",
-                                self.port, id, index
+                                self.port(), id, index
                             ),
                         }
                     })
@@ -353,6 +344,50 @@ impl Engine {
 
 /// Bind to loopback only: the stream endpoint should never be exposed on the LAN
 /// until we deliberately add a "share to my other devices" toggle.
+/// The local HTTP server players stream torrents from.
+fn serve_streams(session: &Arc<Session>, listener: TcpListener) -> tokio::task::JoinHandle<()> {
+    let api = Api::new(session.clone(), None, None);
+    let http = HttpApi::new(api, Some(HttpApiOptions { allow_create: true, ..Default::default() }));
+    tokio::spawn(async move {
+        if let Err(err) = http.make_http_api_and_run(listener, None).await {
+            eprintln!("stream server stopped: {err:#}");
+        }
+    })
+}
+
+/// Does something answer on this local port?
+pub async fn local_port_answers(port: u16) -> bool {
+    let connect = tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port));
+    matches!(tokio::time::timeout(std::time::Duration::from_secs(1), connect).await, Ok(Ok(_)))
+}
+
+impl Engine {
+    /// Make sure the stream server still answers, and start it again if
+    /// not: iOS closes an app's listening sockets while it's in the
+    /// background, and players then get "connection refused". Same port
+    /// when possible.
+    pub async fn ensure_listening(&self) -> Result<()> {
+        if local_port_answers(self.port()).await {
+            return Ok(());
+        }
+        if let Some(old) = self.server.lock().ok().and_then(|mut s| s.take()) {
+            old.abort();
+        }
+        let same: SocketAddr = (Ipv4Addr::LOCALHOST, self.port()).into();
+        let opts = BindOpts { request_dualstack: false, reuseport: false, device: None };
+        let (port, listener) = match TcpListener::bind_tcp(same, opts) {
+            Ok(listener) => (self.port(), listener),
+            Err(_) => bind_stream_listener()?,
+        };
+        self.port.store(port, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut server) = self.server.lock() {
+            *server = Some(serve_streams(&self.session, listener));
+        }
+        eprintln!("stream server restarted on port {port}");
+        Ok(())
+    }
+}
+
 fn bind_stream_listener() -> Result<(u16, TcpListener)> {
     let mut last_err = None;
     for port in 3030u16..3070 {

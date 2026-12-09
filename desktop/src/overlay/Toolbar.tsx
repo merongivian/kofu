@@ -87,17 +87,15 @@ export default function Toolbar(props: Props) {
           className={`kotoba-tool${secondLanguage ? " on" : ""}`}
           onClick={() => (secondLanguage ? onSecondLanguage(null) : onPanel(true))}
           title="Second subtitles (S)"
-          lang="ja"
         >
-          訳
+          Translation
         </button>
         <button
           className={`kotoba-tool${furigana ? " on" : ""}`}
           onClick={onFurigana}
           title={`Furigana ${furigana ? "on" : "off"} (R)`}
-          lang="ja"
         >
-          ふ
+          Furigana
         </button>
         <button
           className={`kotoba-tool${panelOpen ? " on" : ""}`}
@@ -123,7 +121,7 @@ export default function Toolbar(props: Props) {
           </label>
 
           <label className="kotoba-field">
-            <span lang="ja">訳 Second</span>
+            <span>Second</span>
             <select
               value={secondLanguage ?? ""}
               onChange={(event) => onSecondLanguage(event.target.value || null)}

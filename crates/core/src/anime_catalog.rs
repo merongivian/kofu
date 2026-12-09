@@ -37,7 +37,9 @@ const MAPPING_REFRESH: u64 = 7 * 24 * 3600;
 const ANIZIP: &str = "https://api.ani.zip/mappings";
 const TVMAZE: &str = "https://api.tvmaze.com";
 /// Items per page handed to the UI (and per AniList request).
-const PAGE: usize = 50;
+/// Titles per page: each one's seeders get checked as it's shown, so
+/// small pages keep that quick.
+const PAGE: usize = 20;
 /// Fetched lists are reused this long (rankings move slowly).
 const FEED_TTL: u64 = 3600;
 /// Opened shows are reused this long, so reopening one is instant while

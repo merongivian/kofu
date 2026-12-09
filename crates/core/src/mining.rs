@@ -10,7 +10,6 @@
 //! ```
 
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -191,12 +190,18 @@ fn now() -> Duration {
         .unwrap_or_default()
 }
 
-use crate::media::ffmpeg_binary;
+use crate::ffrun;
+
+/// Card audio: mp3 on desktop. The iPad's ffmpeg has no mp3 encoder, so
+/// there it's AAC in an .m4a (plays everywhere the cards are shown).
+pub const AUDIO_EXTENSION: &str = if cfg!(target_os = "ios") { "m4a" } else { "mp3" };
+const AUDIO_CODEC: [&str; 4] =
+    if cfg!(target_os = "ios") { ["-c:a", "aac", "-b:a", "128k"] } else { ["-c:a", "libmp3lame", "-q:a", "4"] };
 
 /// Unique, sortable card id; doubles as the media file stem.
 fn new_card_id(media_dir: &Path, elapsed: Duration) -> String {
     let mut id = elapsed.as_millis().to_string();
-    while media_dir.join(format!("{id}.jpg")).exists() || media_dir.join(format!("{id}.mp3")).exists() {
+    while media_dir.join(format!("{id}.jpg")).exists() || media_dir.join(format!("{id}.{AUDIO_EXTENSION}")).exists() {
         id.push('a');
     }
     id
@@ -256,7 +261,7 @@ pub async fn mine_line(
     let mut warnings = Vec::new();
 
     let image_name = format!("{id}.jpg");
-    let audio_name = format!("{id}.mp3");
+    let audio_name = format!("{id}.{AUDIO_EXTENSION}");
     let image_path = media_dir.join(&image_name);
     let audio_path = media_dir.join(&audio_name);
     let (image, audio) = tokio::join!(
@@ -352,7 +357,7 @@ pub async fn mine_captured(
         },
         async {
             match audio {
-                Some(file) => store_as(file, media_dir, &id, "mp3").await.map(Some),
+                Some(file) => store_as(file, media_dir, &id, AUDIO_EXTENSION).await.map(Some),
                 None => Ok(None),
             }
         },
@@ -384,18 +389,18 @@ async fn store_as(file: Captured, media_dir: &Path, id: &str, target: &str) -> R
     }
     let source = media_dir.join(format!("{id}.source.{extension}"));
     std::fs::write(&source, &file.bytes)?;
-    let mut command = tokio::process::Command::new(ffmpeg_binary());
+    let mut command = ffrun::ffmpeg();
     command.args(["-hide_banner", "-loglevel", "error", "-nostdin", "-y", "-i"]).arg(&source);
-    match target {
-        "mp3" => command.args(["-vn", "-ac", "2", "-codec:a", "libmp3lame", "-q:a", "4"]),
-        _ => command.args(["-frames:v", "1", "-q:v", "3"]),
-    };
+    if target == AUDIO_EXTENSION {
+        command.args(["-vn", "-ac", "2"]).args(AUDIO_CODEC);
+    } else {
+        command.args(["-frames:v", "1", "-q:v", "3"]);
+    }
     let output = command.arg(&path).output().await;
     let _ = std::fs::remove_file(&source);
     let output = output.context("running ffmpeg")?;
-    if !output.status.success() {
-        let error = String::from_utf8_lossy(&output.stderr);
-        bail!("ffmpeg: {}", error.lines().last().unwrap_or("conversion failed"));
+    if !output.success {
+        bail!("ffmpeg: {}", output.last_error());
     }
     Ok(name)
 }
@@ -424,7 +429,7 @@ pub async fn extract_audio(
         bail!("implausible line length {duration:.1}s");
     }
 
-    let mut command = tokio::process::Command::new(ffmpeg_binary());
+    let mut command = ffrun::ffmpeg();
     command
         .args(["-hide_banner", "-loglevel", "error", "-y"])
         .args(["-ss", &format!("{from:.3}")])
@@ -433,24 +438,16 @@ pub async fn extract_audio(
         .args(["-t", &format!("{duration:.3}")])
         .arg("-map")
         .arg(stream_index.map_or_else(|| "0:a:0".to_string(), |index| format!("0:{index}")))
-        .args(["-vn", "-sn", "-ac", "2", "-c:a", "libmp3lame", "-q:a", "4"])
-        .arg(output)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .kill_on_drop(true);
-
-    let child = command
-        .spawn()
-        .with_context(|| format!("launching {} — is ffmpeg installed?", ffmpeg_binary()))?;
-    let result = tokio::time::timeout(Duration::from_secs(30), child.wait_with_output())
+        .args(["-vn", "-sn", "-ac", "2"])
+        .args(AUDIO_CODEC)
+        .arg(output);
+    let result = tokio::time::timeout(Duration::from_secs(30), command.output())
         .await
         .map_err(|_| anyhow!("ffmpeg timed out"))??;
 
-    if !result.status.success() || !output.exists() {
+    if !result.success || !output.exists() {
         let _ = std::fs::remove_file(output);
-        let stderr = String::from_utf8_lossy(&result.stderr);
-        bail!("ffmpeg failed: {}", stderr.lines().last().unwrap_or("unknown error"));
+        bail!("ffmpeg failed: {}", result.last_error());
     }
     Ok(())
 }

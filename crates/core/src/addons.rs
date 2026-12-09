@@ -2,9 +2,9 @@
 //!
 //! Kotoba deliberately does not invent a plugin format: the Stremio add-on
 //! protocol is a manifest at `/manifest.json` plus a handful of JSON endpoints
-//! (`/catalog/...`, `/meta/...`, `/stream/...`). Speaking it means every
-//! add-on the user chooses to install
-//! — works without us scraping anything ourselves.
+//! (`/catalog/...`, `/meta/...`, `/stream/...`). Speaking it means any
+//! add-on the user chooses to install works, while Kotoba itself ships no
+//! sources and scrapes nothing.
 //!
 //! Add-ons only ever hand back an `infoHash` + `fileIdx` (or a plain `url`); the
 //! torrenting and HTTP streaming stay on our side in [`crate::engine`].
@@ -181,8 +181,8 @@ impl MetaDetail {
                 video.title = video.name.take();
             }
         }
-        // Some add-ons repeat each episode many times over (one add-on
-        // lists one per source: 18,000 entries for 660 episodes).
+        // Some add-ons repeat each episode many times over (one per
+        // source: 18,000 entries for 660 episodes).
         // Also one entry per season/episode number, whatever its id.
         let mut seen = std::collections::HashSet::new();
         let mut numbers = std::collections::HashSet::new();
@@ -266,6 +266,15 @@ pub struct StreamResult {
     pub audio: crate::release::Audio,
     /// Audio and subtitle languages named in the release.
     pub languages: crate::release::Languages,
+    /// Seeders, when the add-on shows them ("👤 128").
+    pub seeders: Option<u32>,
+}
+
+/// The seeder count an add-on writes into a stream's text ("👤 128").
+pub fn seeders_in(text: &str) -> Option<u32> {
+    let after = &text[text.find('👤')? + '👤'.len_utf8()..];
+    let digits: String = after.trim_start().chars().take_while(char::is_ascii_digit).collect();
+    digits.parse().ok()
 }
 
 // ---------------------------------------------------------------- manifest ---
@@ -299,11 +308,7 @@ pub fn normalize_base_url(input: &str) -> Result<String> {
 
 pub async fn fetch_manifest(base_url: &str) -> Result<AddonManifest> {
     let url = format!("{}/manifest.json", base_url.trim_end_matches('/'));
-    let response = client()
-        .get(&url)
-        .send()
-        .await
-        .with_context(|| format!("contacting {url}"))?;
+    let response = addon_get(&url).await.with_context(|| format!("contacting {url}"))?;
 
     let status = response.status();
     if !status.is_success() {
@@ -405,11 +410,7 @@ pub async fn fetch_meta(
         urlencoding::encode(id)
     );
 
-    let response = client()
-        .get(&url)
-        .send()
-        .await
-        .with_context(|| format!("{} meta request failed", addon.manifest.name))?;
+    let response = addon_get(&url).await.with_context(|| format!("{} meta request failed", addon.manifest.name))?;
     if !response.status().is_success() {
         bail!("{} answered {} for meta", addon.manifest.name, response.status());
     }
@@ -473,9 +474,9 @@ pub async fn fetch_catalog(base_url: &str, ty: &str, id: &str, query: &CatalogQu
         format!("{root}/catalog/{}/{}/{extra}.json", urlencoding::encode(ty), urlencoding::encode(id))
     };
 
-    let response = client().get(&url).send().await.with_context(|| {
-        format!("catalog request failed ({url}) — the add-on may be offline")
-    })?;
+    let response = addon_get(&url)
+        .await
+        .with_context(|| format!("catalog request failed ({url}) — the add-on may be offline"))?;
     if !response.status().is_success() {
         bail!("catalog {url} answered {}", response.status());
     }
@@ -591,7 +592,7 @@ struct StreamResponse {
 
 /// Add-ons answer "nothing found" or an error with a fake stream: a short
 /// clip saying so ("No streams found" in its title, or an error video on
-/// debrid error videos).
+/// the add-on's own server).
 fn is_placeholder(title: &str, url: Option<&str>, addon_base: &str) -> bool {
     let text = title.to_lowercase();
     let says_none = ["no streams found", "no playable streams", "no stream found", "no results found"]
@@ -611,6 +612,146 @@ fn is_placeholder(title: &str, url: Option<&str>, addon_base: &str) -> bool {
     says_none || error_clip
 }
 
+// --------------------------------------------------------- direct links ---
+
+/// Does a direct link still play? Add-ons pass on links from other sites,
+/// some already dead or locked to their own site (403). Asks for the first
+/// byte only. `Some(false)`: refused or gone; `None`: no clear answer in
+/// time (kept: slow isn't dead).
+pub async fn link_works(url: &str) -> Option<bool> {
+    let request = client().get(url).header(reqwest::header::RANGE, "bytes=0-0").timeout(Duration::from_secs(6));
+    let status = request.send().await.ok()?.status();
+    match status.as_u16() {
+        200..=399 => Some(true),
+        401 | 403 | 404 | 410 | 451 => Some(false),
+        _ => None,
+    }
+}
+
+/// Drop direct links that are refused or gone, checking them all at once.
+pub async fn drop_dead_links(streams: Vec<StreamResult>) -> Vec<StreamResult> {
+    let checks = streams.iter().map(|stream| async move {
+        match (&stream.kind, &stream.url) {
+            (StreamKind::Url, Some(url)) => link_works(url).await != Some(false),
+            _ => true,
+        }
+    });
+    let keep = futures_util::future::join_all(checks).await;
+    streams.into_iter().zip(keep).filter_map(|(stream, keep)| keep.then_some(stream)).collect()
+}
+
+// ------------------------------------------------------ add-on requests ---
+
+/// Requests to one add-on at once: a burst (several episodes, a Seeds check)
+/// is what gets a connection rate-limited.
+const PER_ADDON: usize = 3;
+/// Tries again after a "too many requests" (2 s, then 4 s) before pausing
+/// the add-on: most limits are on short bursts.
+const BURST_RETRIES: u32 = 2;
+
+/// An add-on, as far as limits go: its host (configured variants of one
+/// add-on share a server, and its limits).
+fn host_of(url: &str) -> String {
+    reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_lowercase)).unwrap_or_else(|| url.to_string())
+}
+
+/// Add-ons that answered "too many requests" (or "busy, retry later"), and
+/// until when Kotoba leaves them alone: asking again while limited can
+/// extend the block.
+fn paused() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>> {
+    static PAUSED: OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>> = OnceLock::new();
+    PAUSED.get_or_init(Default::default)
+}
+
+fn limits() -> &'static std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>> {
+    static LIMITS: OnceLock<std::sync::Mutex<std::collections::HashMap<String, std::sync::Arc<tokio::sync::Semaphore>>>> =
+        OnceLock::new();
+    LIMITS.get_or_init(Default::default)
+}
+
+/// How long to leave a rate-limited add-on alone: what it asks
+/// (`Retry-After` in seconds), else a minute, doubling for each refusal in
+/// a row (`strikes`, 1 for the first) up to 15 minutes. Short at first: one
+/// refusal shouldn't lock an add-on out long after its limit has lifted.
+fn pause_for(retry_after: Option<&reqwest::header::HeaderValue>, strikes: u32) -> Duration {
+    let asked = retry_after.and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+    let backoff = 60u64 << strikes.saturating_sub(1).min(4);
+    Duration::from_secs(asked.unwrap_or(backoff).clamp(15, 900))
+}
+
+/// Is this error an add-on limiting requests (Kotoba waiting it out)?
+pub fn is_limited(err: &anyhow::Error) -> bool {
+    err.to_string().starts_with("is limiting requests")
+}
+
+/// Refusals in a row per add-on (reset by a normal answer): each pause is
+/// longer than the last, and no quick retries while there are any.
+fn strikes() -> &'static std::sync::Mutex<std::collections::HashMap<String, u32>> {
+    static STRIKES: OnceLock<std::sync::Mutex<std::collections::HashMap<String, u32>>> = OnceLock::new();
+    STRIKES.get_or_init(Default::default)
+}
+
+fn minutes(left: Duration) -> u64 {
+    left.as_secs().div_ceil(60).max(1)
+}
+
+/// GET an add-on URL, every add-on request goes through here: a few at a
+/// time per add-on, and none while it has asked Kotoba to slow down.
+async fn addon_get(url: &str) -> Result<reqwest::Response> {
+    let host = host_of(url);
+    if let Some(until) = paused().lock().ok().and_then(|p| p.get(&host).copied()) {
+        if let Some(left) = until.checked_duration_since(std::time::Instant::now()) {
+            bail!("is limiting requests right now, paused for {} more min", minutes(left));
+        }
+    }
+    let limit = limits()
+        .lock()
+        .map(|mut l| l.entry(host.clone()).or_insert_with(|| std::sync::Arc::new(tokio::sync::Semaphore::new(PER_ADDON))).clone())
+        .map_err(|_| anyhow!("add-on limits unavailable"))?;
+    let _permit = limit.acquire_owned().await?;
+    // Retrying only helps with a passing burst: not for an add-on that has
+    // been refusing lately (it's blocking us; pause again straight away).
+    let refusing = strikes().lock().map(|s| s.get(&host).copied().unwrap_or(0) > 0).unwrap_or(false);
+    let mut attempt = if refusing { BURST_RETRIES } else { 0 };
+    let response = loop {
+        let response = client().get(url).send().await?;
+        let status = response.status();
+        let retry_after = response.headers().get(reqwest::header::RETRY_AFTER).cloned();
+        let busy = status == reqwest::StatusCode::SERVICE_UNAVAILABLE && retry_after.is_some();
+        let limited = status == reqwest::StatusCode::TOO_MANY_REQUESTS || busy;
+        // Burst limits are short: wait a moment (what it asks, if that's
+        // brief) and try again, holding this add-on's slot so the others
+        // queued for it slow down too. Only a lasting refusal pauses it.
+        if limited && attempt < BURST_RETRIES {
+            let asked = retry_after.as_ref().and_then(|v| v.to_str().ok()).and_then(|v| v.trim().parse::<u64>().ok());
+            let wait = asked.filter(|s| *s <= 10).map(Duration::from_secs).unwrap_or(Duration::from_secs(2 << attempt));
+            attempt += 1;
+            tokio::time::sleep(wait).await;
+            continue;
+        }
+        break response;
+    };
+    let status = response.status();
+    let retry_after = response.headers().get(reqwest::header::RETRY_AFTER);
+    let busy = status == reqwest::StatusCode::SERVICE_UNAVAILABLE && retry_after.is_some();
+    if status == reqwest::StatusCode::TOO_MANY_REQUESTS || busy {
+        let strike = strikes().lock().map(|mut s| {
+            let n = s.entry(host.clone()).or_default();
+            *n += 1;
+            *n
+        });
+        let pause = pause_for(retry_after, strike.unwrap_or(1));
+        if let Ok(mut paused) = paused().lock() {
+            paused.insert(host, std::time::Instant::now() + pause);
+        }
+        bail!("is limiting requests right now, paused for {} min", minutes(pause));
+    }
+    if let Ok(mut strikes) = strikes().lock() {
+        strikes.remove(&host);
+    }
+    Ok(response)
+}
+
 pub async fn fetch_streams(
     addon: &InstalledAddon,
     ty: &str,
@@ -627,11 +768,12 @@ pub async fn fetch_streams(
         urlencoding::encode(id)
     );
 
-    let response = client()
-        .get(&url)
-        .send()
-        .await
-        .with_context(|| format!("{} stream request failed", addon.manifest.name))?;
+    let response = match addon_get(&url).await {
+        Ok(response) => response,
+        // Already says what's going on ("is limiting requests…").
+        Err(err) if is_limited(&err) => return Err(err),
+        Err(err) => return Err(err.context(format!("{} stream request failed", addon.manifest.name))),
+    };
     if !response.status().is_success() {
         bail!("{} answered {} for streams", addon.manifest.name, response.status());
     }
@@ -680,6 +822,7 @@ pub async fn fetch_streams(
 
         let languages = crate::release::languages(&format!("{title}\n{}", hints.filename.as_deref().unwrap_or("")));
         let audio = languages.verdict();
+        let seeders = seeders_in(&title);
         out.push(StreamResult {
             addon_id: addon.manifest.id.clone(),
             addon_name: addon.manifest.name.clone(),
@@ -694,6 +837,7 @@ pub async fn fetch_streams(
             video_size: hints.video_size,
             audio,
             languages,
+            seeders,
         });
     }
 
@@ -914,7 +1058,54 @@ mod tests {
             video_size: None,
             audio: crate::release::Audio::Japanese,
             languages: Default::default(),
+            seeders: None,
         }
+    }
+
+    /// An add-on that keeps saying "too many requests" (after the short
+    /// retries) is left alone for a while, whatever is asked next.
+    #[tokio::test]
+    async fn backs_off_from_a_rate_limited_addon() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::sync::Arc;
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counter = hits.clone();
+        let app = axum::Router::new().fallback(move || {
+            let counter = counter.clone();
+            async move {
+                counter.fetch_add(1, Ordering::SeqCst);
+                (axum::http::StatusCode::TOO_MANY_REQUESTS, [("retry-after", "1")], "slow down")
+            }
+        });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let first = super::addon_get(&format!("{base}/stream/series/tt1:1:1.json")).await.unwrap_err();
+        assert!(format!("{first:#}").contains("paused for 1 min"), "{first:#}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1 + super::BURST_RETRIES as usize, "short retries first");
+        let next = super::addon_get(&format!("{base}/catalog/series/top.json")).await.unwrap_err();
+        assert!(next.to_string().contains("paused"), "{next}");
+        assert_eq!(hits.load(Ordering::SeqCst), 1 + super::BURST_RETRIES as usize, "asked again while paused");
+    }
+
+    #[test]
+    fn rate_limit_pause() {
+        use reqwest::header::HeaderValue;
+        assert_eq!(super::pause_for(None, 1).as_secs(), 60);
+        assert_eq!(super::pause_for(None, 2).as_secs(), 120);
+        assert_eq!(super::pause_for(None, 9).as_secs(), 900);
+        assert_eq!(super::pause_for(Some(&HeaderValue::from_static("120")), 1).as_secs(), 120);
+        assert_eq!(super::pause_for(Some(&HeaderValue::from_static("5")), 1).as_secs(), 15);
+        assert_eq!(super::pause_for(Some(&HeaderValue::from_static("soon")), 1).as_secs(), 60);
+        assert_eq!(super::minutes(std::time::Duration::from_secs(61)), 2);
+    }
+
+    #[test]
+    fn reads_seeders() {
+        assert_eq!(super::seeders_in("Show - 01 (1080p).mkv\n👤 128 💾 1.2 GB ⚙️ Some source"), Some(128));
+        assert_eq!(super::seeders_in("Show\n👤 0"), Some(0));
+        assert_eq!(super::seeders_in("Show - 01 (1080p).mkv"), None);
     }
 
     #[test]

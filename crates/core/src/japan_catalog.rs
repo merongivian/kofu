@@ -38,11 +38,14 @@ use crate::addons::{SeenTitles,
 /// Pseudo base URL that marks the built-in add-on in the add-on store.
 pub const BASE_URL: &str = "kotoba://japan";
 const REFRESH_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
-const PAGE: usize = 100;
+/// Titles per page: each one's seeders get checked as it's shown, so
+/// small pages keep that quick.
+const PAGE: usize = 20;
 /// The built-in catalogs' era filter.
 pub const FILTERS: &[&str] = &["2020s", "2010s", "2000s", "1990s", "Older"];
 /// The built-in catalogs' orders (first = default).
-pub const SORTS: &[&str] = &["Popular", "Newest", "Oldest", "A–Z"];
+/// "Seeds" is done by the app (it needs the stream add-ons): see `seeds`.
+pub const SORTS: &[&str] = &["Popular", "Newest", "Oldest", "A–Z", "Seeds"];
 /// Bump when cached items need re-fetching (e.g. new poster sources).
 const DATA_VERSION: u32 = 3;
 

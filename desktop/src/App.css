@@ -276,12 +276,22 @@ nav {
   color: #ff9cab;
 }
 
-.app-alert {
+/* Floating alerts, stacked at the top: errors and notices. */
+.app-alerts {
   position: fixed;
   top: 16px;
   left: 50%;
   transform: translateX(-50%);
   z-index: 60;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  pointer-events: none;
+}
+
+.app-alert {
+  pointer-events: auto;
   display: flex;
   align-items: flex-start;
   gap: 12px;
@@ -307,6 +317,11 @@ nav {
   background: rgba(53, 208, 186, 0.08);
   border-color: rgba(53, 208, 186, 0.25);
   color: #7ee3d5;
+}
+
+/* Floating, so opaque like the error one. */
+.app-alert.banner.notice {
+  background: #0f2622;
 }
 
 /* ---------- hero ---------- */
@@ -617,11 +632,62 @@ nav {
 }
 
 .poster {
+  position: relative;
   text-align: left;
   display: flex;
   flex-direction: column;
   gap: 9px;
   padding: 0;
+}
+
+/* How well seeded a title is (top right of its poster): dot + count. */
+.seed-badge {
+  position: absolute;
+  top: 7px;
+  right: 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: calc(100% - 14px);
+  padding: 3px 8px 3px 6px;
+  border-radius: 999px;
+  background: rgba(8, 10, 15, 0.78);
+  backdrop-filter: blur(6px);
+  -webkit-backdrop-filter: blur(6px);
+  font-size: 10.5px;
+  font-weight: 600;
+  line-height: 1.2;
+  color: #e9edf5;
+  white-space: nowrap;
+  box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
+}
+
+.seed-dot {
+  flex-shrink: 0;
+  width: 8px;
+  height: 8px;
+  border-radius: 50%;
+  background: #8a93a6;
+}
+
+.seed-badge.direct .seed-dot {
+  background: #5aa8ff;
+}
+
+.seed-badge.high .seed-dot {
+  background: #35d07f;
+}
+
+.seed-badge.mid .seed-dot {
+  background: #f2c84b;
+}
+
+.seed-badge.low .seed-dot {
+  background: #f08a3c;
+}
+
+.seed-badge.none {
+  color: #aab2c3;
 }
 
 .poster-art {
@@ -2431,6 +2497,16 @@ kbd {
   transition: width 0.2s ease;
 }
 
+/* Japanese catalogs' first run: the list is still filling in. */
+.catalog-building {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
 .spinner {
   width: 13px;
   height: 13px;
@@ -3117,4 +3193,21 @@ kbd {
 
 .mined-episode > .mined-card {
   margin: 0 0 10px;
+}
+
+/* A show without sources: what to do about it. */
+.no-sources {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 14px 16px;
+  border: 1px dashed var(--border);
+  border-radius: 10px;
+}
+
+.no-sources p {
+  margin: 0 0 4px;
+  font-size: 13px;
+  color: var(--muted);
 }
