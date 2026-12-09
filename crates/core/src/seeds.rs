@@ -32,6 +32,16 @@ const TIMEOUT: Duration = Duration::from_secs(25);
 /// title shows as soon as any add-on reports seeders anyway.
 const ADDON_TIMEOUT: Duration = Duration::from_secs(20);
 
+/// A title to check: its type and id, and its names in any language (to
+/// ignore releases of other shows an add-on filed under it; empty: no
+/// filtering).
+#[derive(Debug, Clone, Default)]
+pub struct Title {
+    pub ty: String,
+    pub id: String,
+    pub names: Vec<String>,
+}
+
 /// What a title is ranked by in the Seeds sort (and its dot shows).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
 pub struct Rank {
@@ -79,7 +89,7 @@ impl Seeds {
     /// adds the titles not asked about yet (the next page of the list), and
     /// changes nothing for the rest (the page refreshing). True when this
     /// started a new run.
-    pub async fn check(self: &Arc<Self>, run: u64, titles: Vec<(String, String)>, installed: Vec<InstalledAddon>) -> bool {
+    pub async fn check(self: &Arc<Self>, run: u64, titles: Vec<Title>, installed: Vec<InstalledAddon>) -> bool {
         let addons = stream_addons(&installed);
         let (fresh, new) = {
             let mut current = self.run.write().await;
@@ -90,7 +100,7 @@ impl Seeds {
             if addons.is_empty() {
                 return fresh;
             }
-            let new: Vec<(String, String)> = titles.into_iter().filter(|(_, id)| current.queued.insert(id.clone())).collect();
+            let new: Vec<Title> = titles.into_iter().filter(|t| current.queued.insert(t.id.clone())).collect();
             if new.is_empty() {
                 return fresh;
             }
@@ -120,17 +130,17 @@ impl Seeds {
     /// Check every title at once: each add-on's own limit (a few requests at
     /// a time, see `addons`) keeps this gentle, and a slow add-on only holds
     /// up its own requests, not other add-ons'.
-    async fn drain(self: Arc<Self>, run: u64, titles: Vec<(String, String)>, addons: Vec<InstalledAddon>) {
+    async fn drain(self: Arc<Self>, run: u64, titles: Vec<Title>, addons: Vec<InstalledAddon>) {
         let addons = Arc::new(addons);
         let mut tasks = tokio::task::JoinSet::new();
-        for (ty, id) in titles {
+        for Title { ty, id, names } in titles {
             let (this, addons) = (self.clone(), addons.clone());
             tasks.spawn(async move {
                 if this.run.read().await.id != run {
                     return; // a newer run started: stop asking for this one
                 }
                 let asked = this.asked(run, &addons).await;
-                let rank = tokio::time::timeout(TIMEOUT, this.rank(run, &asked, &ty, &id)).await;
+                let rank = tokio::time::timeout(TIMEOUT, this.rank(run, &asked, &ty, &id, &names)).await;
                 let mut current = this.run.write().await;
                 if current.id != run {
                     return;
@@ -154,6 +164,12 @@ impl Seeds {
             });
         }
         while tasks.join_next().await.is_some() {}
+    }
+
+    /// Which of `ids` `run` hasn't been asked about yet (all, for a new run).
+    pub async fn not_asked(&self, run: u64, ids: &[String]) -> Vec<String> {
+        let current = self.run.read().await;
+        ids.iter().filter(|id| current.id != run || !current.queued.contains(*id)).cloned().collect()
     }
 
     /// Ranks found so far by `run` (empty for any other run).
@@ -185,7 +201,7 @@ impl Seeds {
     /// The best-seeded Japanese-audio torrent any add-on has for the title
     /// (its first episode for a series), and whether one has a working
     /// direct link. `None` when no add-on answered at all.
-    async fn rank(&self, run: u64, addons: &[InstalledAddon], ty: &str, id: &str) -> Option<Rank> {
+    async fn rank(&self, run: u64, addons: &[InstalledAddon], ty: &str, id: &str, names: &[String]) -> Option<Rank> {
         use futures_util::StreamExt;
         // Episode ids: `tt…:season:episode`; anime (Kitsu) `kitsu:…:episode`,
         // or the bare id for an anime film.
@@ -207,7 +223,11 @@ impl Seeds {
                     }
                 }
                 let answer = match last {
-                    Some(Ok(streams)) => Answer::Got(what_it_has(&streams).await),
+                    Some(Ok(streams)) => {
+                        // Releases of other shows the add-on filed under this one.
+                        let streams: Vec<_> = streams.into_iter().filter(|s| release_names_show(s, names)).collect();
+                        Answer::Got(what_it_has(&streams).await)
+                    }
                     Some(Err(_)) => Answer::Failed,
                     None => Answer::TooSlow,
                 };
@@ -258,6 +278,40 @@ impl Seeds {
         }
     }
 
+}
+
+/// Does this stream's release name (its file name, else its title lines)
+/// name the show? See [`crate::episodes::names_the_show`].
+/// A stream without any release name (only the add-on's name, a quality
+/// and stats) can't be judged: it's kept.
+pub fn release_names_show(stream: &crate::addons::StreamResult, names: &[String]) -> bool {
+    // The text that can name a release: the file name, and the stream's
+    // lines after the add-on's own `name` (its first lines, when it has
+    // one), without stat lines ("👤 4 💾 2 GB …", flags) or a bare quality
+    // ("1080p", "4k").
+    let name_lines = stream.name.as_deref().map_or(0, |name| name.lines().count());
+    let named_lines: Vec<&str> = stream
+        .title
+        .lines()
+        .skip(name_lines)
+        .map(str::trim)
+        .filter(|line| line.chars().next().is_some_and(char::is_alphanumeric) || line.starts_with('['))
+        .filter(|line| !is_quality(line))
+        .collect();
+    if stream.filename.is_none() && named_lines.is_empty() {
+        return true;
+    }
+    let release = format!("{}\n{}", stream.filename.as_deref().unwrap_or(""), named_lines.join("\n"));
+    crate::episodes::names_the_show(&release, names)
+}
+
+/// "1080p", "4k", "720p HDR": a quality, not a name.
+fn is_quality(line: &str) -> bool {
+    line.split_whitespace().all(|word| {
+        let w = word.to_lowercase();
+        w.ends_with('p') && w[..w.len() - 1].chars().all(|c| c.is_ascii_digit())
+            || matches!(w.as_str(), "4k" | "8k" | "hdr" | "sdr" | "dv" | "uhd" | "hd" | "sd" | "cam" | "scr" | "unknown")
+    })
 }
 
 /// One add-on's answer about a title.
@@ -366,7 +420,7 @@ mod tests {
         let refusing = fake_addon(None).await;
         let seeds = Seeds::new();
         let started = std::time::Instant::now();
-        seeds.check(1, vec![("movie".into(), "tt1".into())], vec![fast, refusing]).await;
+        seeds.check(1, vec![Title { ty: "movie".into(), id: "tt1".into(), names: Vec::new() }], vec![fast, refusing]).await;
         loop {
             if seeds.ranks(1).await.contains_key("tt1") || started.elapsed() > Duration::from_secs(10) {
                 break;
@@ -384,9 +438,50 @@ mod tests {
         let empty = fake_addon_after(None, Duration::ZERO, true).await;
         let slow = fake_addon_after(Some(422), Duration::from_millis(800), false).await;
         let seeds = Seeds::new();
-        seeds.check(1, vec![("anime".into(), "kitsu:1".into())], vec![empty, slow]).await;
+        seeds.check(1, vec![Title { ty: "anime".into(), id: "kitsu:1".into(), names: Vec::new() }], vec![empty, slow]).await;
         seeds.wait(1, Duration::from_secs(10)).await;
         assert_eq!(seeds.ranks(1).await.get("kitsu:1"), Some(&Rank { direct: false, seeds: 422 }));
+    }
+
+    /// Another show's releases filed under this one don't count.
+    #[tokio::test]
+    async fn other_shows_releases_do_not_count() {
+        let addon = fake_addon(Some(18)).await; // its release is "Show 1080p"
+        let seeds = Seeds::new();
+        let names = vec!["水曜日のダウンタウン".to_string(), "Wednesday's Downtown".to_string()];
+        seeds.check(1, vec![Title { ty: "series".into(), id: "tt3".into(), names }], vec![addon.clone()]).await;
+        seeds.wait(1, Duration::from_secs(10)).await;
+        assert_eq!(seeds.ranks(1).await.get("tt3"), Some(&Rank { direct: false, seeds: 0 }));
+        // The same answer for a show it does name: counted.
+        seeds.check(2, vec![Title { ty: "series".into(), id: "tt4".into(), names: vec!["Show".into()] }], vec![addon]).await;
+        seeds.wait(2, Duration::from_secs(10)).await;
+        assert_eq!(seeds.ranks(2).await.get("tt4"), Some(&Rank { direct: false, seeds: 18 }));
+    }
+
+    /// A stream with no release name at all can't be judged: kept.
+    #[test]
+    fn nameless_streams_are_kept() {
+        let stream = |title: &str, filename: Option<&str>| crate::addons::StreamResult {
+            addon_id: String::new(),
+            addon_name: String::new(),
+            kind: StreamKind::Torrent,
+            title: title.into(),
+            name: Some("Some add-on\n1080p".into()),
+            info_hash: None,
+            file_idx: None,
+            url: None,
+            magnet: None,
+            filename: filename.map(str::to_string),
+            video_size: None,
+            audio: Audio::Japanese,
+            languages: Default::default(),
+            seeders: Some(4),
+        };
+        let names = vec!["Spirited Away".to_string()];
+        assert!(release_names_show(&stream("Some add-on\n1080p\n👤 4 💾 2.27 GB ⚙️ Some source", None), &names));
+        assert!(!release_names_show(&stream("Some add-on\n1080p\nWednesday S01E01 1080p\n👤 18", None), &names));
+        assert!(release_names_show(&stream("Some add-on\n1080p\nSpirited.Away.2001.2160p\n👤 9", None), &names));
+        assert!(!release_names_show(&stream("Some add-on\n1080p\n👤 4", Some("Mononoke - Episode 1.mp4")), &names));
     }
 
     /// No add-on could answer: no label at all (not "No sources").
@@ -394,7 +489,7 @@ mod tests {
     async fn no_answer_is_not_nothing_found() {
         let refusing = fake_addon(None).await;
         let seeds = Seeds::new();
-        seeds.check(1, vec![("movie".into(), "tt9".into())], vec![refusing]).await;
+        seeds.check(1, vec![Title { ty: "movie".into(), id: "tt9".into(), names: Vec::new() }], vec![refusing]).await;
         seeds.wait(1, Duration::from_secs(15)).await;
         assert_eq!(seeds.ranks(1).await.get("tt9"), None);
     }
@@ -405,7 +500,7 @@ mod tests {
         let seeds = Seeds::new();
         seeds.run.write().await.ranks.insert("tt1".into(), Rank { direct: false, seeds: 9 });
         assert_eq!(seeds.ranks(0).await.len(), 1);
-        seeds.check(1, vec![("series".into(), "tt2".into())], Vec::new()).await;
+        seeds.check(1, vec![Title { ty: "series".into(), id: "tt2".into(), names: Vec::new() }], Vec::new()).await;
         assert!(seeds.ranks(0).await.is_empty(), "old run's results dropped");
         assert!(seeds.ranks(1).await.is_empty());
         assert!(!seeds.progress().await.running, "no stream add-ons: nothing to check");

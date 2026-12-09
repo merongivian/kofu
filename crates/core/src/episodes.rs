@@ -1,5 +1,6 @@
-//! Season and episode numbers in file names: which file of a season pack
-//! is the episode asked for ("第3話", "S01E03", "Show - 03", "#03"…).
+//! Release and file names: which file of a season pack is the episode
+//! asked for ("第3話", "S01E03", "Show - 03", "#03"…), and whether a
+//! release names the show at all.
 
 /// What a stream request is for.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -15,6 +16,73 @@ pub struct Numbers {
     pub season: Option<u32>,
     pub episode: Option<u32>,
     pub batch: bool,
+}
+
+/// Letters and digits only, lowercased, full-width folded: what titles are
+/// compared by ("孤独のグルメ" in "[Group] 孤独のグルメ / …", "Ai no Sato"
+/// in "Ai.no.Sato.E03").
+pub fn key(text: &str) -> String {
+    text.chars().map(fold_width).filter(|c| c.is_alphanumeric()).flat_map(char::to_lowercase).map(plain_letter).collect()
+}
+
+/// Accented Latin letters as plain ones ("città" in "citta", "Chihiro" the
+/// same in any spelling of a translated title).
+fn plain_letter(c: char) -> char {
+    match c {
+        'à' | 'á' | 'â' | 'ã' | 'ä' | 'å' | 'ā' => 'a',
+        'è' | 'é' | 'ê' | 'ë' | 'ē' => 'e',
+        'ì' | 'í' | 'î' | 'ï' | 'ī' => 'i',
+        'ò' | 'ó' | 'ô' | 'õ' | 'ö' | 'ø' | 'ō' => 'o',
+        'ù' | 'ú' | 'û' | 'ü' | 'ū' => 'u',
+        'ý' | 'ÿ' => 'y',
+        'ñ' => 'n',
+        'ç' => 'c',
+        _ => c,
+    }
+}
+
+/// Does a release name name the show (any of its `titles`, in any
+/// language)? Add-ons match releases to shows by id, and sometimes match the
+/// wrong one: "Wednesday S01E01" filed under "Wednesday's Downtown". Loose:
+/// spacing, punctuation and case don't matter, and a name that has nearly
+/// all of a title's words passes too. With no titles known, everything
+/// passes.
+pub fn names_the_show(release: &str, titles: &[String]) -> bool {
+    let usable: Vec<&String> = titles.iter().filter(|t| key(t).chars().count() >= 2).collect();
+    if usable.is_empty() {
+        return true;
+    }
+    let release_key = key(release);
+    let release_words: Vec<String> = words(release);
+    usable.iter().any(|title| {
+        if release_key.contains(&key(title)) {
+            return true;
+        }
+        // Most of the title's words ("Terrace House Tokyo 2019-2020" in
+        // "Terrace.House.Tokyo.S01E05", "Moving Castle" for "Howl's Moving
+        // Castle"), for titles of a few words.
+        let title_words = words(title);
+        if title_words.len() < 2 {
+            return false;
+        }
+        // Two thirds of them: a two-word title needs both.
+        let present = title_words.iter().filter(|w| release_words.contains(w)).count();
+        present * 3 >= title_words.len() * 2
+    })
+}
+
+/// Lowercased words of 3+ letters or digits (ASCII; Japanese is compared
+/// whole by `key`), without "the"/"and" and possessive "'s".
+fn words(text: &str) -> Vec<String> {
+    text.to_lowercase()
+        .chars()
+        .map(plain_letter)
+        .collect::<String>()
+        .replace("'s", "")
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 3 && !matches!(*w, "the" | "and"))
+        .map(str::to_string)
+        .collect()
 }
 
 /// Does a file name inside a torrent hold this episode? For picking the
@@ -210,6 +278,38 @@ mod tests {
         assert!(!n("Love Village S03E19 1080p WEB H264-Group").2);
         assert!(!n("Show 1080p x265-10bit").2);
         assert!(n("Show ep01-12 [1080p]").2);
+    }
+
+    #[test]
+    fn titles_compare_loosely() {
+        assert!(key("[TV] あいの里 第3話").contains(&key("あいの里")));
+        assert!(key("Ai.no.Sato.E03.1080p").contains(&key("Ai no Sato")));
+        assert!(!key("Songs For Swingin Lovers Village").contains(&key("Love Village")));
+        assert_eq!(key("ＡＢＣ１２"), "abc12");
+    }
+
+    #[test]
+    fn keeps_releases_of_the_show_only() {
+        let downtown = ["水曜日のダウンタウン".to_string(), "Suiyoubi no Downtown".into(), "Wednesday's Downtown".into()];
+        assert!(!names_the_show("Wednesday S01E01 Wednesdays Child is Full of Woe 1080p", &downtown));
+        assert!(names_the_show("水曜日のダウンタウン [TVer][1080p][WEB-DL]", &downtown));
+        assert!(names_the_show("Wednesdays.Downtown.2019.05.29.1080p", &downtown));
+        let gourmet = ["孤独のグルメ".to_string(), "Kodoku no Gurume".into(), "Solitary Gourmet".into()];
+        assert!(names_the_show("[Group] Kodoku.no.Gurume.S01E03.1080p.mkv", &gourmet));
+        assert!(names_the_show("Solitary Gourmet S01E03", &gourmet));
+        assert!(!names_the_show("Gourmet Detective S01E03", &gourmet));
+        let terrace = ["Terrace House: Tokyo 2019–2020".to_string()];
+        assert!(names_the_show("Terrace.House.Tokyo.2019.S01E05.1080p.NF.WEB-DL", &terrace));
+        let howl = ["Howl's Moving Castle".to_string()];
+        assert!(names_the_show("MOVING CASTLE.ISO", &howl));
+        assert!(!names_the_show("Moving Day 2019 1080p", &howl));
+        // Accents don't matter.
+
+        let chihiro = ["千と千尋の神隠し".to_string(), "La città incantata".into(), "El viaje de Chihiro".into()];
+        assert!(names_the_show("La citta incantata (2001) HD 720p ITA-JAP AC3 5.1 SUBS MKV.mkv", &chihiro));
+        assert!(names_the_show("El.Viaje.De.Chihiro.2001.1080p", &chihiro));
+        // Nothing known about the show: nothing is filtered.
+        assert!(names_the_show("Anything 1080p", &[]));
     }
 
     #[test]

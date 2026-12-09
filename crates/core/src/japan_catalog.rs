@@ -754,6 +754,16 @@ impl JapanCatalog {
 impl JapanCatalog {
     /// The names a title goes by (Japanese, romaji, English), for searching
     /// torrents by name. From TMDB; empty without a key or a match.
+    /// Every name the title goes by, in any language (see [`tmdb::Tmdb::names`]):
+    /// for telling its releases from other shows'.
+    pub async fn names(&self, ty: &str, id: &str) -> Vec<String> {
+        let Some(tmdb) = self.tmdb() else { return Vec::new() };
+        match tmdb_entry(&tmdb, ty, id).await {
+            Some((kind, tmdb_id)) => tmdb.names(kind, tmdb_id).await.unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
     pub async fn titles(&self, ty: &str, id: &str) -> Vec<String> {
         let Some(tmdb) = self.tmdb() else { return Vec::new() };
         match tmdb_entry(&tmdb, ty, id).await {

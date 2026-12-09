@@ -285,6 +285,33 @@ impl Tmdb {
     /// Streaming services (TMDB provider ids) that include a title in a
     /// subscription in `country` (two-letter code), from TMDB's "where to
     /// watch" data (JustWatch).
+    /// Every name a show or film goes by: original, English, alternative
+    /// titles and translations in every language ("El viaje de Chihiro",
+    /// "La città incantata"…). To recognise its releases, which are often
+    /// named in the uploader's language (and many keep the Japanese audio).
+    pub async fn names(&self, kind: Kind, tmdb: u64) -> Result<Vec<String>> {
+        let body = self
+            .get(
+                &format!("/{}/{tmdb}", kind.path()),
+                &[("language", "en-US"), ("append_to_response", "alternative_titles,translations")],
+            )
+            .await?;
+        let (name, original, list, field) = match kind {
+            Kind::Tv => ("name", "original_name", "results", "name"),
+            Kind::Movie => ("title", "original_title", "titles", "title"),
+        };
+        let alternatives = body["alternative_titles"][list].as_array().into_iter().flatten().filter_map(|t| text(&t["title"]));
+        let translations =
+            body["translations"]["translations"].as_array().into_iter().flatten().filter_map(|t| text(&t["data"][field]));
+        let mut names: Vec<String> = Vec::new();
+        for title in title(&body, original).into_iter().chain(title(&body, name)).chain(alternatives).chain(translations) {
+            if !names.iter().any(|n| n.eq_ignore_ascii_case(&title)) {
+                names.push(title);
+            }
+        }
+        Ok(names)
+    }
+
     pub async fn providers(&self, kind: Kind, tmdb: u64, country: &str) -> Result<Vec<u64>> {
         let body = self.get(&format!("/{}/{tmdb}/watch/providers", kind.path()), &[]).await?;
         let country = country.to_ascii_uppercase();

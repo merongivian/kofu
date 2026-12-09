@@ -388,6 +388,7 @@ async fn sort_page_by_seeds(state: &AppState, mut page: Vec<MetaPreview>, run: u
         .filter(|m| m.id.starts_with("tt") || m.id.starts_with("kitsu:"))
         .map(|m| (m.ty.clone(), m.id.clone()))
         .collect();
+    let titles = seed_titles(state, run, titles).await;
     // A new pick: answer once the checks are done (they take a second or two),
     // so the first list shown is already sorted; the page re-sorts after.
     if state.seeds.check(run, titles, installed).await {
@@ -396,6 +397,32 @@ async fn sort_page_by_seeds(state: &AppState, mut page: Vec<MetaPreview>, run: u
     let ranks = state.seeds.ranks(run).await;
     jp_tv_core::seeds::sort_by_seeds(&mut page, &ranks, |m| m.id.as_str());
     page
+}
+
+/// A show's names in every language (original, English, translations…), to
+/// tell its releases from other shows' an add-on filed under it. The show
+/// id: an episode's `tt…:season:episode` is cut to `tt…`. Anime (Kitsu ids)
+/// isn't filtered: its id matching is reliable and its releases go by many
+/// nicknames. Empty when unknown (nothing gets filtered).
+async fn show_names(state: &AppState, ty: &str, id: &str) -> Vec<String> {
+    if !id.starts_with("tt") {
+        return Vec::new();
+    }
+    let show = id.split(':').next().unwrap_or(id);
+    let ty = if id.contains(':') { "series" } else { ty };
+    state.japan.names(ty, show).await
+}
+
+/// Titles for a seeders check, with their names (looked up only for those
+/// `run` hasn't asked about yet: the page asks again every few seconds).
+async fn seed_titles(state: &AppState, run: u64, titles: Vec<(String, String)>) -> Vec<jp_tv_core::seeds::Title> {
+    let ids: Vec<String> = titles.iter().map(|(_, id)| id.clone()).collect();
+    let new = state.seeds.not_asked(run, &ids).await;
+    let lookups = titles.into_iter().filter(|(_, id)| new.contains(id)).map(|(ty, id)| async move {
+        let names = show_names(state, &ty, &id).await;
+        jp_tv_core::seeds::Title { ty, id, names }
+    });
+    futures_util::future::join_all(lookups).await
 }
 
 /// The seeders found so far for titles a list shows (the dot on each
@@ -418,6 +445,7 @@ async fn seed_ranks(
         titles.into_iter().filter(|(_, id)| id.starts_with("tt") || id.starts_with("kitsu:")).collect();
     let wanted: Vec<String> = titles.iter().map(|(_, id)| id.clone()).collect();
     let installed = state.addons.read().await.addons.clone();
+    let titles = seed_titles(&state, run, titles).await;
     state.seeds.check(run, titles, installed).await;
     let mut ranks = state.seeds.ranks(run).await;
     ranks.retain(|id, _| wanted.contains(id));
@@ -709,12 +737,40 @@ async fn addon_streams(
 ) -> Result<StreamResults, String> {
     let installed = state.addons.read().await.addons.clone();
     let mut tasks = tokio::task::JoinSet::new();
+    // The show's names, looked up alongside the add-ons: releases of other
+    // shows an add-on filed under this one are dropped.
+    let names = std::sync::Arc::new(tokio::sync::OnceCell::<Vec<String>>::new());
+    let names_for = |state: &AppState| {
+        let names = names.clone();
+        let (japan, ty, id) = (state.japan.clone(), ty.clone(), id.clone());
+        async move {
+            names
+                .get_or_init(|| async move {
+                    if !id.starts_with("tt") {
+                        return Vec::new();
+                    }
+                    let show = id.split(':').next().unwrap_or(&id).to_string();
+                    let ty = if id.contains(':') { "series".to_string() } else { ty };
+                    japan.names(&ty, &show).await
+                })
+                .await
+                .clone()
+        }
+    };
 
     for addon in installed {
         let ty = ty.clone();
         let id = id.clone();
+        let names = names_for(&state);
         tasks.spawn(async move {
             let result = addons::fetch_streams(&addon, &ty, &id).await;
+            let result = match result {
+                Ok(found) => {
+                    let names = names.await;
+                    Ok(found.into_iter().filter(|s| jp_tv_core::seeds::release_names_show(s, &names)).collect())
+                }
+                Err(err) => Err(err),
+            };
             // Direct links some site already refuses: not worth listing.
             let result = match result {
                 Ok(found) => Ok(addons::drop_dead_links(found).await),

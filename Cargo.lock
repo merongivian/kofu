@@ -1295,6 +1295,7 @@ dependencies = [
  "anyhow",
  "base64 0.21.7",
  "flexaudio",
+ "futures-util",
  "jp_tv_core",
  "serde",
  "serde_json",
