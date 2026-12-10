@@ -9,6 +9,8 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import MiningPage from "./MiningPage";
+import MangaPage from "./MangaPage";
+import MangaSources from "./MangaSources";
 import AnimeFilters, { ANIME_CATALOG, DEFAULT_ANIME_CHOICE, animeQuery, type AnimeChoice } from "./AnimeFilters";
 import SettingsPage from "./SettingsPage";
 import Player, { type OpenedPlayer } from "./Player";
@@ -162,6 +164,7 @@ function userCountry(): string {
 const NAV = [
   { key: "discover", label: "Discover", icon: "⌕" },
   { key: "sources", label: "Sources", icon: "◈" },
+  { key: "manga", label: "Manga", icon: "本" },
   { key: "mining", label: "Mining", icon: "✎" },
   { key: "settings", label: "Settings", icon: "⚙" },
 ];
@@ -1583,9 +1586,12 @@ export default function App() {
                 </article>
               ))}
             </section>
+
+            <MangaSources onError={setError} onNotice={setNotice} />
           </>
         )}
 
+        {section === "manga" && <MangaPage onError={setError} onNotice={setNotice} onOpenSettings={() => setSection("settings")} />}
         {section === "mining" && <MiningPage onError={setError} onNotice={setNotice} />}
 
         {section === "settings" && <SettingsPage onError={setError} onNotice={setNotice} />}

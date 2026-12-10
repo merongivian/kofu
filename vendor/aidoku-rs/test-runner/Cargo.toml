@@ -1,0 +1,27 @@
+[package]
+name = "aidoku-test-runner"
+version = "0.1.0"
+description = "Test runner for Aidoku sources"
+repository = "https://github.com/Aidoku/aidoku-rs"
+authors = ["skitty"]
+edition = "2024"
+publish = false
+
+[dependencies]
+aidoku = { path = "../lib", default-features = false }
+anyhow = "1"
+boa_engine = "0.21"
+chrono = "0.4"
+chrono-tz = "0.10"
+ego-tree = "0.10"
+euclid = "0.22.11"
+font-kit = "0.14.3"
+image = "0.25"
+postcard = { version = "1.1", features = ["alloc"] }
+raqote = "0.8.5"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "brotli", "deflate"] }
+scraper = { version = "0.25", features = ["atomic"] }
+serde = { version = "1.0", features = ["derive"] }
+url = "2.5"
+# The wasmi interpreter: iOS doesn't let apps compile code at run time.
+wasmer = { version = "6.1", default-features = false, features = ["wasmi-default"] }

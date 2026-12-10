@@ -31,6 +31,16 @@ struct AppState {
     /// In-app playback (HLS transcode server), started on first use.
     hls: OnceCell<Arc<HlsServer>>,
     dictionaries: Arc<DictionaryStore>,
+    /// Manga volumes (see `jp_tv_core::manga`).
+    manga: Arc<jp_tv_core::manga::MangaLibrary>,
+    /// Manga source lists and installed sources (see `jp_tv_core::manga_sources`).
+    manga_sources: Arc<jp_tv_core::manga_sources::MangaSources>,
+    /// The manga text reader (OCR), loaded while it's working.
+    manga_ocr: Arc<std::sync::Mutex<Option<manga_ocr::MangaOcr>>>,
+    /// The OCR models being downloaded (one download at a time).
+    ocr_installing: Arc<std::sync::atomic::AtomicBool>,
+    /// Manga sources loaded so far (their programs, running), by id.
+    manga_engines: std::sync::Mutex<std::collections::HashMap<String, Arc<std::sync::Mutex<manga_runtime::Source>>>>,
     /// Built-in Japanese dramas / reality / films catalogs (no API key).
     japan: Arc<JapanCatalog>,
     anime: Arc<AnimeCatalog>,
@@ -1210,6 +1220,432 @@ async fn wake(state: &AppState) -> Result<(), String> {
 #[tauri::command]
 async fn player_view(state: tauri::State<'_, AppState>, id: String) -> Result<SessionView, String> {
     Ok(session(&state, &id).await?.view().await)
+}
+
+// ------------------------------------------------------------------ manga --
+
+#[tauri::command]
+async fn manga_list(state: tauri::State<'_, AppState>) -> Result<Vec<jp_tv_core::manga::VolumeSummary>, String> {
+    let manga = state.manga.clone();
+    tokio::task::spawn_blocking(move || manga.list()).await.map_err(|err| err.to_string())
+}
+
+/// Import picked files (see `MangaLibrary::import`). Paths may come as
+/// `file://` URLs (iPad's file picker).
+#[tauri::command]
+async fn manga_import(
+    state: tauri::State<'_, AppState>,
+    paths: Vec<String>,
+) -> Result<Vec<jp_tv_core::manga::VolumeSummary>, String> {
+    let paths: Vec<PathBuf> = paths
+        .iter()
+        .map(|p| match p.strip_prefix("file://") {
+            Some(rest) => PathBuf::from(urlencoding::decode(rest).map(|s| s.into_owned()).unwrap_or_else(|_| rest.to_string())),
+            None => PathBuf::from(p),
+        })
+        .collect();
+    let manga = state.manga.clone();
+    tokio::task::spawn_blocking(move || manga.import(&paths))
+        .await
+        .map_err(|err| err.to_string())?
+        .map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn manga_open(state: tauri::State<'_, AppState>, id: String) -> Result<jp_tv_core::manga::OpenVolume, String> {
+    state.manga.open(&id).map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn manga_set_page(state: tauri::State<'_, AppState>, id: String, page: usize) -> Result<(), String> {
+    state.manga.set_page(&id, page).map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn manga_delete(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
+    state.manga.delete(&id).map_err(|err| format!("{err:#}"))
+}
+
+// ----------------------------------------------------------- manga sources --
+
+#[tauri::command]
+async fn manga_source_lists(state: tauri::State<'_, AppState>) -> Result<Vec<jp_tv_core::manga_sources::SourceList>, String> {
+    Ok(state.manga_sources.lists().await)
+}
+
+#[tauri::command]
+async fn manga_source_list_add(
+    state: tauri::State<'_, AppState>,
+    url: String,
+) -> Result<jp_tv_core::manga_sources::SourceList, String> {
+    state.manga_sources.add_list(&url).await.map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn manga_source_list_remove(state: tauri::State<'_, AppState>, url: String) -> Result<(), String> {
+    state.manga_sources.remove_list(&url).map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn manga_sources_installed(
+    state: tauri::State<'_, AppState>,
+) -> Result<Vec<jp_tv_core::manga_sources::InstalledSource>, String> {
+    Ok(state.manga_sources.installed())
+}
+
+#[tauri::command]
+async fn manga_source_install(
+    state: tauri::State<'_, AppState>,
+    source: jp_tv_core::manga_sources::ListedSource,
+) -> Result<jp_tv_core::manga_sources::InstalledSource, String> {
+    // A loaded older version goes: the next use loads the new one.
+    state.manga_engines.lock().unwrap().remove(&source.id);
+    state.manga_sources.install(&source).await.map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn manga_source_uninstall(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
+    state.manga_engines.lock().unwrap().remove(&id);
+    state.manga_sources.uninstall(&id).map_err(|err| format!("{err:#}"))
+}
+
+/// An installed source, running (loaded on first use).
+fn manga_engine(state: &AppState, id: &str) -> Result<Arc<std::sync::Mutex<manga_runtime::Source>>, String> {
+    if let Some(engine) = state.manga_engines.lock().unwrap().get(id) {
+        return Ok(engine.clone());
+    }
+    let dir = state.manga_sources.source_dir(id).map_err(|err| format!("{err:#}"))?;
+    if !dir.join("main.wasm").exists() {
+        return Err("this source isn't installed (see Sources)".into());
+    }
+    let source = manga_runtime::Source::load(&dir).map_err(|err| format!("{err:#}"))?;
+    let engine = Arc::new(std::sync::Mutex::new(source));
+    state.manga_engines.lock().unwrap().insert(id.to_string(), engine.clone());
+    Ok(engine)
+}
+
+/// Run something with a source on a blocking thread (its requests block).
+async fn with_manga_source<T: Send + 'static>(
+    state: &AppState,
+    id: &str,
+    job: impl FnOnce(&mut manga_runtime::Source) -> anyhow::Result<T> + Send + 'static,
+) -> Result<T, String> {
+    let engine = manga_engine(state, id)?;
+    tokio::task::spawn_blocking(move || {
+        let mut source = engine.lock().map_err(|_| "the source stopped".to_string())?;
+        job(&mut source).map_err(|err| format!("{err:#}"))
+    })
+    .await
+    .map_err(|err| err.to_string())?
+}
+
+/// What a source can list besides search ("popular", "latest"…).
+#[tauri::command]
+async fn manga_source_listings(
+    state: tauri::State<'_, AppState>,
+    id: String,
+) -> Result<Vec<manga_runtime::ListingInfo>, String> {
+    with_manga_source(&state, &id, |source| {
+        Ok(if source.provides("get_manga_list") { source.info.listings.clone() } else { Vec::new() })
+    })
+    .await
+}
+
+/// A page of a source's manga: a search, a listing, or (neither) what it
+/// shows for an empty search.
+#[tauri::command]
+async fn manga_browse(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    query: Option<String>,
+    listing: Option<manga_runtime::ListingInfo>,
+    page: i32,
+) -> Result<manga_runtime::MangaPageResult, String> {
+    with_manga_source(&state, &id, move |source| {
+        let query = query.filter(|q| !q.trim().is_empty());
+        match (query, listing) {
+            (Some(q), _) => source.search(Some(q.trim()), page),
+            (None, Some(l)) => source.listing(&l.id, &l.name, l.kind, page),
+            (None, None) => source.search(None, page),
+        }
+    })
+    .await
+}
+
+/// A manga's details and chapters.
+#[tauri::command]
+async fn manga_details(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    manga: manga_runtime::Manga,
+) -> Result<manga_runtime::Manga, String> {
+    with_manga_source(&state, &id, move |source| source.update(&manga, true, true)).await
+}
+
+/// Download chapters into the library, one after another, in the
+/// background: `manga-download` events report each chapter's progress.
+#[tauri::command]
+async fn manga_download(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    id: String,
+    manga: manga_runtime::Manga,
+    chapters: Vec<manga_runtime::Chapter>,
+) -> Result<(), String> {
+    let engine = manga_engine(&state, &id)?;
+    let library = state.manga.clone();
+    let (ocr, ocr_dir) = (state.manga_ocr.clone(), ocr_dir(&state));
+    tokio::task::spawn_blocking(move || {
+        for chapter in chapters {
+            let report = |done: usize, total: usize, error: Option<String>, finished: bool| {
+                let _ = app.emit(
+                    "manga-download",
+                    serde_json::json!({
+                        "source": id, "manga": manga.key, "chapter": chapter.key,
+                        "done": done, "total": total, "error": error, "finished": finished,
+                    }),
+                );
+            };
+            // Starting: the page count isn't known yet (a spinner, then a ring).
+            report(0, 0, None, false);
+            let outcome = (|| -> Result<(), String> {
+                let pages = {
+                    let mut source = engine.lock().map_err(|_| "the source stopped".to_string())?;
+                    source.pages(&manga, &chapter).map_err(|err| format!("{err:#}"))?
+                };
+                let total = pages.len();
+                report(0, total, None, false);
+                let mut images = Vec::new();
+                for (n, page) in pages.iter().enumerate() {
+                    let image = match &page.content {
+                        manga_runtime::PageContent::Url(url, context) => {
+                            let mut source = engine.lock().map_err(|_| "the source stopped".to_string())?;
+                            source.page_image(url, context.as_ref()).map_err(|err| format!("page {}: {err:#}", n + 1))?
+                        }
+                        // Text pages, drawn or zipped images: not yet.
+                        _ => continue,
+                    };
+                    images.push((image.0, image.1.to_string()));
+                    report(n + 1, total, None, false);
+                }
+                let title = chapter_title(&chapter);
+                let origin = jp_tv_core::manga::Origin { source: id.clone(), manga: manga.key.clone(), chapter: chapter.key.clone() };
+                let volume = library.add_downloaded(&manga.title, &title, images, origin).map_err(|err| format!("{err:#}"))?;
+                // Text reading installed: read the chapter's text now (it
+                // reads fine without; a failure here doesn't undo the pages).
+                if manga_ocr::installed(&ocr_dir) {
+                    let read = read_volume_text(&ocr, &ocr_dir, &library, &volume.id, |done, total| {
+                        let _ = app.emit(
+                            "manga-download",
+                            serde_json::json!({
+                                "source": id, "manga": manga.key, "chapter": chapter.key, "stage": "text",
+                                "done": done, "total": total, "error": null, "finished": false,
+                            }),
+                        );
+                    });
+                    if let Err(err) = read {
+                        eprintln!("reading text of {}: {err}", volume.id);
+                    }
+                }
+                report(total, total, None, true);
+                Ok(())
+            })();
+            if let Err(error) = outcome {
+                report(0, 0, Some(error), true);
+            }
+        }
+    });
+    Ok(())
+}
+
+// ------------------------------------------------------- manga text (OCR) --
+
+/// Where the text reading models are kept (downloaded from Settings).
+fn ocr_dir(state: &AppState) -> PathBuf {
+    state.data_dir.join("ocr")
+}
+
+/// Read a volume's text on the device (see `manga_ocr`), page by page,
+/// and save it with the volume. The models are loaded for this, and let go
+/// after (they take a lot of memory).
+fn read_volume_text(
+    slot: &std::sync::Mutex<Option<manga_ocr::MangaOcr>>,
+    dir: &std::path::Path,
+    library: &jp_tv_core::manga::MangaLibrary,
+    id: &str,
+    mut progress: impl FnMut(usize, usize),
+) -> Result<(), String> {
+    let files = library.page_files(id).map_err(|err| format!("{err:#}"))?;
+    let mut guard = slot.lock().map_err(|_| "text reading stopped".to_string())?;
+    if guard.is_none() {
+        *guard = Some(manga_ocr::MangaOcr::load(dir).map_err(|err| format!("{err:#}"))?);
+    }
+    let reader = guard.as_mut().expect("loaded above");
+    let total = files.len();
+    progress(0, total);
+    let mut pages = Vec::with_capacity(total);
+    for (n, file) in files.iter().enumerate() {
+        let page = match reader.read_file(file) {
+            Ok((width, height, boxes)) => Some((
+                width as f64,
+                height as f64,
+                boxes
+                    .into_iter()
+                    .map(|b| jp_tv_core::manga::Block {
+                        bbox: b.bbox.map(f64::from),
+                        vertical: b.vertical,
+                        font_size: b.font_size as f64,
+                        lines: vec![b.text],
+                    })
+                    .collect(),
+            )),
+            Err(err) => {
+                eprintln!("reading page {}: {err:#}", n + 1);
+                None
+            }
+        };
+        pages.push(page);
+        progress(n + 1, total);
+    }
+    *guard = None;
+    library.set_text(id, pages).map_err(|err| format!("{err:#}"))
+}
+
+#[derive(Serialize)]
+struct OcrStatus {
+    installed: bool,
+    /// Space it takes, in bytes (installed).
+    size: u64,
+    /// About how much it downloads, in bytes.
+    download_size: u64,
+    downloading: bool,
+}
+
+#[tauri::command]
+async fn ocr_status(state: tauri::State<'_, AppState>) -> Result<OcrStatus, String> {
+    let dir = ocr_dir(&state);
+    let size = manga_ocr::MODEL_FILES.iter().filter_map(|f| std::fs::metadata(dir.join(f)).ok()).map(|m| m.len()).sum();
+    Ok(OcrStatus {
+        installed: manga_ocr::installed(&dir),
+        size,
+        download_size: manga_ocr::MODEL_DOWNLOADS.iter().map(|d| d.2).sum(),
+        downloading: state.ocr_installing.load(std::sync::atomic::Ordering::SeqCst),
+    })
+}
+
+/// Download the text reading models (the user asked, from Settings):
+/// `ocr-install` events report bytes so far.
+#[tauri::command]
+async fn ocr_install(app: AppHandle, state: tauri::State<'_, AppState>) -> Result<(), String> {
+    use futures_util::StreamExt;
+    use std::sync::atomic::Ordering;
+    if state.ocr_installing.swap(true, Ordering::SeqCst) {
+        return Err("already downloading".into());
+    }
+    let flag = state.ocr_installing.clone();
+    let dir = ocr_dir(&state);
+    let result = async {
+        std::fs::create_dir_all(&dir).map_err(|err| err.to_string())?;
+        let client = reqwest::Client::builder()
+            .user_agent("Kotoba/0.1 (Japanese reader)")
+            .build()
+            .map_err(|err| err.to_string())?;
+        let total: u64 = manga_ocr::MODEL_DOWNLOADS.iter().map(|d| d.2).sum();
+        let mut done_before = 0u64;
+        for (file, url, size) in manga_ocr::MODEL_DOWNLOADS {
+            let target = dir.join(file);
+            if target.exists() {
+                done_before += size;
+                continue;
+            }
+            let response = client.get(*url).send().await.map_err(|err| format!("{file}: {err}"))?;
+            let response = response.error_for_status().map_err(|err| format!("{file}: {err}"))?;
+            let part = dir.join(format!("{file}.part"));
+            let mut out = tokio::fs::File::create(&part).await.map_err(|err| err.to_string())?;
+            let mut got = 0u64;
+            let mut last = std::time::Instant::now();
+            let mut body = response.bytes_stream();
+            while let Some(chunk) = body.next().await {
+                let chunk = chunk.map_err(|err| format!("{file}: {err}"))?;
+                tokio::io::AsyncWriteExt::write_all(&mut out, &chunk).await.map_err(|err| err.to_string())?;
+                got += chunk.len() as u64;
+                if last.elapsed() > std::time::Duration::from_millis(250) {
+                    last = std::time::Instant::now();
+                    let _ = app.emit("ocr-install", serde_json::json!({ "done": done_before + got, "total": total }));
+                }
+            }
+            tokio::io::AsyncWriteExt::flush(&mut out).await.map_err(|err| err.to_string())?;
+            drop(out);
+            std::fs::rename(&part, &target).map_err(|err| err.to_string())?;
+            done_before += size;
+        }
+        let _ = app.emit("ocr-install", serde_json::json!({ "done": total, "total": total }));
+        Ok::<(), String>(())
+    }
+    .await;
+    flag.store(false, Ordering::SeqCst);
+    result
+}
+
+#[tauri::command]
+async fn ocr_remove(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    *state.manga_ocr.lock().map_err(|_| "text reading is busy".to_string())? = None;
+    let dir = ocr_dir(&state);
+    if dir.exists() {
+        std::fs::remove_dir_all(&dir).map_err(|err| err.to_string())?;
+    }
+    Ok(())
+}
+
+/// Read a library volume's text (one downloaded or imported before text
+/// reading was installed): `manga-text` events report pages done.
+#[tauri::command]
+async fn manga_read_text(app: AppHandle, state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
+    let dir = ocr_dir(&state);
+    if !manga_ocr::installed(&dir) {
+        return Err("install text reading in Settings first".into());
+    }
+    let (ocr, library) = (state.manga_ocr.clone(), state.manga.clone());
+    tokio::task::spawn_blocking(move || {
+        let report = |done: usize, total: usize, error: Option<String>, finished: bool| {
+            let _ = app.emit(
+                "manga-text",
+                serde_json::json!({ "volume": id, "done": done, "total": total, "error": error, "finished": finished }),
+            );
+        };
+        match read_volume_text(&ocr, &dir, &library, &id, |done, total| report(done, total, None, false)) {
+            Ok(()) => report(0, 0, None, true),
+            Err(err) => report(0, 0, Some(err), true),
+        }
+    });
+    Ok(())
+}
+
+/// A series' information from AniList, by its title (none when AniList
+/// doesn't have it for sure, or can't be reached: it's extra).
+#[tauri::command]
+async fn manga_series_info(title: String) -> Result<Option<jp_tv_core::manga_info::SeriesInfo>, String> {
+    Ok(jp_tv_core::manga_info::find(&title).await.ok().flatten())
+}
+
+/// A chapter's name for the library: "Vol. 2 · Ch. 10 · title", or its key.
+fn chapter_title(chapter: &manga_runtime::Chapter) -> String {
+    let number = |n: f32| if n.fract() == 0.0 { format!("{}", n as i64) } else { format!("{n}") };
+    let mut parts = Vec::new();
+    if let Some(v) = chapter.volume_number {
+        parts.push(format!("Vol. {}", number(v)));
+    }
+    if let Some(c) = chapter.chapter_number {
+        parts.push(format!("Ch. {}", number(c)));
+    }
+    if let Some(t) = chapter.title.as_ref().filter(|t| !t.trim().is_empty()) {
+        parts.push(t.trim().to_string());
+    }
+    if parts.is_empty() {
+        chapter.key.clone()
+    } else {
+        parts.join(" · ")
+    }
 }
 
 /// How an API key check went: `valid` false when the service rejected the
@@ -2410,6 +2846,8 @@ pub fn run() {
             }
             let mining = MiningStore::load(&data_dir.join("mining").join("cards.json"));
             let dictionaries = Arc::new(DictionaryStore::open(&data_dir.join("dictionaries.db"))?);
+            let manga = Arc::new(jp_tv_core::manga::MangaLibrary::new(data_dir.join("manga"))?);
+            let manga_sources = Arc::new(jp_tv_core::manga_sources::MangaSources::new(data_dir.join("manga-sources"))?);
             let settings = AppSettings::load(&data_dir.join("settings.json"));
             let japan = JapanCatalog::open(japan_catalog::cache_path(&data_dir));
             japan.set_tmdb_key(settings.tmdb_api_key.clone());
@@ -2428,6 +2866,11 @@ pub fn run() {
                 mining: Mutex::new(mining),
                         hls: OnceCell::new(),
                 dictionaries,
+                manga,
+                manga_sources,
+                manga_engines: Default::default(),
+                manga_ocr: Default::default(),
+                ocr_installing: Default::default(),
                 japan,
                 anime,
                 seeds,
@@ -2470,6 +2913,26 @@ pub fn run() {
             tmdb_builtin,
             check_api_key,
             wake_servers,
+            manga_list,
+            manga_import,
+            manga_open,
+            manga_set_page,
+            manga_delete,
+            manga_source_lists,
+            manga_source_list_add,
+            manga_source_list_remove,
+            manga_sources_installed,
+            manga_source_install,
+            manga_source_uninstall,
+            manga_source_listings,
+            manga_browse,
+            manga_details,
+            manga_download,
+            manga_series_info,
+            ocr_status,
+            ocr_install,
+            ocr_remove,
+            manga_read_text,
             player_view,
             player_load_subtitles,
             player_mine,

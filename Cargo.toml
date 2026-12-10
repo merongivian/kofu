@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["crates/core", "desktop/src-tauri"]
+members = ["crates/core", "crates/manga-runtime", "crates/manga-ocr", "desktop/src-tauri"]
 
 [profile.release]
 codegen-units = 1

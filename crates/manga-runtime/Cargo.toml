@@ -1,0 +1,17 @@
+[package]
+name = "manga_runtime"
+version = "0.1.0"
+edition = "2021"
+description = "Runs Aidoku-compatible manga sources (WebAssembly) for Kotoba"
+
+[dependencies]
+aidoku = { path = "../../vendor/aidoku-rs/lib", default-features = false }
+aidoku-test-runner = { path = "../../vendor/aidoku-rs/test-runner" }
+anyhow = "1"
+postcard = { version = "1.1", features = ["alloc"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# Same as the runner's: the wasmi interpreter (iOS doesn't allow run-time compiling).
+wasmer = { version = "6.1", default-features = false, features = ["wasmi-default"] }
+image = "0.25"
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls", "gzip", "brotli", "deflate"] }

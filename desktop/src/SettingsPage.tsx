@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import ApiKeyField from "./ApiKeyField";
+import OcrSettings from "./OcrSettings";
 import type { DictionaryInfo } from "./dictionary";
 import { CATEGORY_USE, NEEDED_KINDS, kindOf } from "./dictionaryTypes";
 
@@ -341,6 +342,11 @@ export default function SettingsPage({ onError, onNotice }: Props) {
           site={{ url: "https://www.deepl.com/pro-api", label: "Open DeepL API sign-up" }}
           onSave={saveDeeplKey}
         />
+      </section>
+
+      <section className="settings-block">
+        <h2>Manga</h2>
+        <OcrSettings onError={onError} onNotice={onNotice} />
       </section>
 
       <section className="settings-block">

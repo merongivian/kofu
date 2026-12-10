@@ -1,0 +1,14 @@
+[package]
+name = "manga_ocr"
+version = "0.1.0"
+edition = "2021"
+description = "Reads the text in manga pages on the device (mokuro's models, in ONNX)"
+
+[dependencies]
+anyhow = "1"
+image = "0.25"
+ort = { version = "=2.0.0-rc.15" }
+
+# On the iPad: ONNX Runtime's iOS build (prebuilt, with CoreML: the Neural Engine).
+[target.'cfg(target_os = "ios")'.dependencies]
+ort = { version = "=2.0.0-rc.15", features = ["coreml"] }

@@ -304,7 +304,8 @@ export function DictionaryPopup({
   coverage: Coverage | null;
   mined: Set<string>;
   miningWord: string | null;
-  onMine: (group: TermGroup) => void;
+  /** Absent: no mining here (no Mine buttons). */
+  onMine?: (group: TermGroup) => void;
 }) {
   const noWords = coverage !== null && !coverage.words;
   const noKanji = coverage !== null && !coverage.kanji;
@@ -328,14 +329,16 @@ export function DictionaryPopup({
           <section key={key} className="term">
             <header className="term-head">
               <Furigana expression={group.expression} reading={group.reading} />
-              <button
-                className={`term-mine${isMined ? " mined" : ""}`}
-                disabled={miningWord === key}
-                onClick={() => onMine(group)}
-                title={isMined ? "Already mined — mine again" : "Mine this word with the sentence"}
-              >
-                {miningWord === key ? "…" : isMined ? "✓ Mined" : "＋ Mine"}
-              </button>
+              {onMine && (
+                <button
+                  className={`term-mine${isMined ? " mined" : ""}`}
+                  disabled={miningWord === key}
+                  onClick={() => onMine(group)}
+                  title={isMined ? "Already mined — mine again" : "Mine this word with the sentence"}
+                >
+                  {miningWord === key ? "…" : isMined ? "✓ Mined" : "＋ Mine"}
+                </button>
+              )}
             </header>
 
             <div className="term-meta">

@@ -783,7 +783,7 @@ fn civil(days: u64) -> (i64, i64, i64) {
     (year, month, day)
 }
 
-async fn anilist(query: &str, variables: Value) -> Result<Value> {
+pub(crate) async fn anilist(query: &str, variables: Value) -> Result<Value> {
     let response = client()?
         .post(ANILIST)
         .json(&json!({ "query": query, "variables": variables }))

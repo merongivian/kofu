@@ -3598,3 +3598,670 @@ kbd {
   font-size: 15px;
   line-height: 1.35;
 }
+
+/* ---------------------------------------------------------------- manga -- */
+
+.manga-hero {
+  display: flex;
+  align-items: flex-end;
+  justify-content: space-between;
+  gap: 16px;
+}
+
+.manga-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  position: relative;
+}
+
+.manga-remove {
+  align-self: flex-start;
+}
+
+.manga-grid .poster-art img {
+  object-fit: cover;
+}
+
+/* The reader: full screen over the app, pages fitted, right to left. */
+.manga-reader {
+  position: fixed;
+  inset: 0;
+  z-index: 50;
+  background: #000;
+  overflow: hidden;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  display: flex;
+  flex-direction: column;
+}
+
+/* The pages' area: everything above the bar. */
+.manga-stage {
+  position: relative;
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+/* Floating over the pages: grey, see-through pills (readable on any
+   page), and the slider flush along the bottom edge. */
+.manga-float {
+  position: absolute;
+  top: max(12px, env(safe-area-inset-top));
+  z-index: 3;
+  padding: 7px 13px;
+  border-radius: 999px;
+  background: rgba(48, 52, 62, 0.62);
+  backdrop-filter: blur(8px);
+  -webkit-backdrop-filter: blur(8px);
+  color: #fff;
+  font-size: 13.5px;
+  font-weight: 600;
+  text-shadow: 0 1px 2px rgba(0, 0, 0, 0.4);
+}
+
+.manga-float.library {
+  left: 12px;
+}
+
+.manga-float.page-number {
+  right: 12px;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+/* How far through the chapter: a thin line along the bottom edge (an
+   indication only), filling from the right. */
+.manga-progress-line {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  height: 3px;
+  background: var(--accent);
+  opacity: 0.9;
+  z-index: 3;
+  transition: width 0.2s ease;
+  pointer-events: none;
+}
+
+.manga-spread {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.manga-page {
+  position: relative;
+  flex: 0 0 auto;
+}
+
+.manga-page img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  pointer-events: none;
+}
+
+/* A text box over a bubble: a faint outline (so you can see what's
+   tappable), stronger when hovered or tapped (its text then shows in the
+   panel). */
+.manga-block {
+  position: absolute;
+  padding: 0;
+  border-radius: 6px;
+  border: 1.5px solid rgba(124, 108, 255, 0.35);
+  background: rgba(124, 108, 255, 0.04);
+  z-index: 1;
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+
+.manga-block:hover {
+  border-color: rgba(124, 108, 255, 0.7);
+}
+
+.manga-block.active {
+  border-color: var(--accent);
+  background: rgba(124, 108, 255, 0.16);
+  box-shadow: 0 0 0 3px rgba(124, 108, 255, 0.25);
+}
+
+/* The tapped box's text, at the bottom (above the bar when it shows). */
+.manga-text-panel {
+  position: absolute;
+  left: 50%;
+  bottom: max(16px, env(safe-area-inset-bottom));
+  transform: translateX(-50%);
+  width: min(860px, calc(100% - 32px));
+  display: flex;
+  align-items: flex-start;
+  gap: 12px;
+  padding: 14px 16px;
+  border-radius: 14px;
+  background: rgba(12, 16, 23, 0.94);
+  border: 1px solid #262f42;
+  box-shadow: 0 12px 40px rgba(0, 0, 0, 0.55);
+  z-index: 4;
+}
+
+
+
+.manga-text-lines {
+  flex: 1;
+  min-width: 0;
+}
+
+.manga-text-panel .subtitle-line {
+  font-size: clamp(20px, 2.6vw, 30px);
+  font-weight: 500;
+  line-height: 1.5;
+  color: #f2f4fa;
+  -webkit-text-stroke: 0;
+  text-shadow: none;
+  text-align: left;
+  white-space: normal;
+}
+
+.manga-text-close {
+  flex: 0 0 auto;
+  color: var(--muted);
+  font-size: 15px;
+  padding: 4px 6px;
+}
+
+.manga-bar {
+  position: absolute;
+  left: 0;
+  right: 0;
+  z-index: 3;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  color: #fff;
+}
+
+.manga-bar.top {
+  top: 0;
+  padding-top: max(10px, env(safe-area-inset-top));
+  background: linear-gradient(rgba(0, 0, 0, 0.8), transparent);
+}
+
+.manga-bar.bottom {
+  bottom: 0;
+  padding-bottom: max(14px, env(safe-area-inset-bottom));
+  background: linear-gradient(transparent, rgba(0, 0, 0, 0.8));
+}
+
+.manga-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.manga-count {
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.8);
+}
+
+/* The bottom bar: total · slider · 1, right to left like the pages (the
+   start on the right). */
+.manga-bar.bottom {
+  justify-content: center;
+}
+
+.manga-end {
+  flex: 0 0 auto;
+  min-width: 2ch;
+  text-align: center;
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  color: rgba(255, 255, 255, 0.75);
+}
+
+.manga-slider-wrap {
+  position: relative;
+  flex: 1;
+  max-width: 760px;
+  display: flex;
+  align-items: center;
+}
+
+.manga-slider {
+  width: 100%;
+  direction: rtl;
+  accent-color: var(--accent);
+  height: 40px;
+  touch-action: none;
+}
+
+.manga-slider-bubble {
+  position: absolute;
+  bottom: calc(100% + 4px);
+  transform: translateX(-50%);
+  padding: 5px 11px;
+  border-radius: 8px;
+  background: rgba(20, 20, 24, 0.94);
+  color: #fff;
+  font-size: 15px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+  pointer-events: none;
+}
+
+.manga-spread {
+  will-change: transform;
+}
+
+.manga-reader .dict-popup {
+  z-index: 4;
+}
+
+/* Sources page: manga source lists and sources. */
+.manga-sources {
+  margin-top: 36px;
+}
+
+.source-lists {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-bottom: 14px;
+}
+
+.source-list-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: var(--panel);
+}
+
+.source-list-row .addon-url {
+  margin: 4px 0 0;
+}
+
+.manga-source-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
+  gap: 10px;
+}
+
+.manga-source {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  background: var(--card);
+}
+
+.manga-source.installed {
+  border-color: rgba(53, 208, 186, 0.45);
+}
+
+.manga-source-icon {
+  width: 36px;
+  height: 36px;
+  flex: 0 0 36px;
+  border-radius: 9px;
+  background: var(--card-hover);
+  object-fit: cover;
+}
+
+.manga-source-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 13px;
+}
+
+.manga-source-text strong {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.manga-source-text .muted {
+  font-size: 11.5px;
+}
+
+.manga-source-actions {
+  display: flex;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.play.small {
+  padding: 6px 12px;
+  font-size: 12px;
+}
+
+/* Manga: tabs, browsing sources, a series' sheet. */
+.manga-tabs {
+  margin-top: 10px;
+}
+
+.manga-browse {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.manga-search {
+  margin-bottom: 0;
+}
+
+.manga-more {
+  display: flex;
+  justify-content: center;
+  padding: 6px 0 20px;
+}
+
+.manga-sheet {
+  position: relative;
+  width: min(760px, 100%);
+}
+
+.sheet-close {
+  position: absolute;
+  top: 14px;
+  right: 16px;
+  color: var(--muted);
+  font-size: 16px;
+  padding: 4px 8px;
+}
+
+.manga-sheet-head {
+  display: flex;
+  gap: 18px;
+  margin-bottom: 16px;
+  padding-right: 28px;
+}
+
+.manga-sheet-cover {
+  width: 120px;
+  flex: 0 0 120px;
+  aspect-ratio: 2 / 3;
+  object-fit: cover;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+}
+
+.manga-sheet-head h2 {
+  margin: 0 0 6px;
+  font-size: 20px;
+}
+
+.manga-sheet-head .muted {
+  margin: 0 0 4px;
+  font-size: 12.5px;
+}
+
+.manga-description {
+  font-size: 13px;
+  line-height: 1.55;
+  color: #c3cad8;
+  max-height: 9em;
+  overflow-y: auto;
+}
+
+.manga-chapters-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  margin: 6px 0 8px;
+}
+
+.manga-chapters-head h3 {
+  margin: 0;
+  font-size: 14px;
+}
+
+.manga-chapters {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.manga-chapters li {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: 9px;
+  background: var(--card);
+  font-size: 13px;
+}
+
+.manga-chapters li.locked {
+  opacity: 0.55;
+}
+
+.manga-chapter-name {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* Chapter rows: a thumbnail and a details line only when the source has them. */
+.manga-chapter-thumb {
+  width: 44px;
+  height: 62px;
+  flex: 0 0 44px;
+  object-fit: cover;
+  border-radius: 6px;
+  background: var(--card-hover);
+}
+
+.manga-chapter-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.manga-chapter-meta {
+  font-size: 11.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.manga-series-info {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 2px 0 4px;
+  font-size: 12.5px;
+  color: #d8dcea;
+}
+
+.manga-series-info .link {
+  font-size: 12px;
+}
+
+/* The series sheet keeps one size and doesn't scroll: the chapters come a
+   page at a time (rows fitted to the space, see CHAPTER_ROW in
+   MangaBrowse.tsx). */
+.sheet.manga-sheet {
+  height: min(82vh, 860px);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.manga-sheet .manga-description {
+  max-height: none;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-line-clamp: 4;
+  -webkit-box-orient: vertical;
+}
+
+.manga-sheet .manga-tags {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.manga-sheet-head,
+.manga-chapters-head {
+  flex: 0 0 auto;
+}
+
+.manga-chapters-area {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.manga-chapters li {
+  height: 44px;
+  box-sizing: border-box;
+  padding-top: 0;
+  padding-bottom: 0;
+}
+
+.manga-chapters.with-thumbs li {
+  height: 72px;
+}
+
+.manga-pager {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 14px;
+  padding-top: 10px;
+}
+
+.manga-pager .ghost {
+  font-size: 16px;
+  padding: 6px 16px;
+}
+
+/* Download progress: a ring that fills (a spinner until the page count is
+   known), on chapter rows and over a dimmed cover in the library. */
+.progress-ring-track {
+  stroke: rgba(255, 255, 255, 0.18);
+}
+
+.progress-ring-fill {
+  stroke: var(--accent);
+  transition: stroke-dashoffset 0.3s ease;
+}
+
+.progress-ring.spinning {
+  animation: spin 0.9s linear infinite;
+}
+
+.manga-chapter-progress {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.danger-text {
+  color: var(--err);
+}
+
+.manga-card.downloading .poster-art {
+  position: relative;
+}
+
+.manga-card.downloading .poster-art img {
+  filter: brightness(0.35) saturate(0.6);
+}
+
+.download-overlay {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+}
+
+.download-label {
+  font-size: 13px;
+  font-weight: 600;
+  color: #fff;
+  font-variant-numeric: tabular-nums;
+  text-shadow: 0 1px 4px rgba(0, 0, 0, 0.6);
+}
+
+.download-failed {
+  width: 44px;
+  height: 44px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: rgba(255, 107, 129, 0.2);
+  border: 2px solid var(--err);
+  color: var(--err);
+  font-size: 22px;
+  font-weight: 700;
+}
+
+.download-overlay.failed .ghost {
+  color: #fff;
+  border-color: rgba(255, 255, 255, 0.4);
+}
+
+.manga-card-actions {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+
+.manga-ocr-hint {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 16px;
+  padding: 12px 14px;
+  border: 1px solid rgba(124, 108, 255, 0.35);
+  border-radius: var(--radius);
+  background: var(--accent-soft);
+  font-size: 13px;
+}
+
+.ocr-progress {
+  height: 6px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.08);
+  overflow: hidden;
+}
+
+.ocr-progress-fill {
+  height: 100%;
+  background: var(--accent);
+  transition: width 0.3s ease;
+}

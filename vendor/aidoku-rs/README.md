@@ -1,0 +1,1 @@
+Vendored from https://github.com/Aidoku/aidoku-rs at ae6485e3c14ecd1fd5497d170eae884c68d04a87 (MIT, see LICENSE): crates/lib and crates/test-runner. Changes: test-runner runs on wasmer's wasmi interpreter backend (no JIT, for iOS), no test binary.
