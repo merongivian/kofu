@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
-import { openUrl } from "@tauri-apps/plugin-opener";
+import ApiKeyField from "./ApiKeyField";
 import type { DictionaryInfo } from "./dictionary";
 import { CATEGORY_USE, NEEDED_KINDS, kindOf } from "./dictionaryTypes";
 
@@ -86,11 +86,8 @@ export default function SettingsPage({ onError, onNotice }: Props) {
   /** Catalog URLs downloading from an earlier visit (installs keep going
    * when Settings is closed). */
   const [inFlight, setInFlight] = useState<string[]>([]);
-  const [jimakuKey, setJimakuKey] = useState("");
   const [savedKey, setSavedKey] = useState("");
-  const [deeplKey, setDeeplKey] = useState("");
   const [savedDeeplKey, setSavedDeeplKey] = useState("");
-  const [tmdbKey, setTmdbKey] = useState("");
   const [savedTmdbKey, setSavedTmdbKey] = useState("");
   /** This copy of the app has a TMDB key built in. */
   const [tmdbBuiltin, setTmdbBuiltin] = useState(false);
@@ -101,11 +98,8 @@ export default function SettingsPage({ onError, onNotice }: Props) {
     invoke<AppSettings>("get_settings")
       .then((loaded) => {
         setSettings(loaded);
-        setJimakuKey(loaded.jimaku_api_key ?? "");
         setSavedKey(loaded.jimaku_api_key ?? "");
-        setDeeplKey(loaded.deepl_api_key ?? "");
         setSavedDeeplKey(loaded.deepl_api_key ?? "");
-        setTmdbKey(loaded.tmdb_api_key ?? "");
         setSavedTmdbKey(loaded.tmdb_api_key ?? "");
       })
       .catch(() => {});
@@ -126,19 +120,19 @@ export default function SettingsPage({ onError, onNotice }: Props) {
     }
   }
 
-  async function saveKey() {
-    await saveSettings({ jimaku_api_key: jimakuKey.trim() || null }, "Jimaku key saved");
-    setSavedKey(jimakuKey.trim());
+  async function saveJimakuKey(key: string | null) {
+    await saveSettings({ jimaku_api_key: key }, key ? "Jimaku key saved" : "Jimaku key removed");
+    setSavedKey(key ?? "");
   }
 
-  async function saveTmdbKey() {
-    await saveSettings({ tmdb_api_key: tmdbKey.trim() || null }, "TMDB key saved");
-    setSavedTmdbKey(tmdbKey.trim());
+  async function saveTmdbKey(key: string | null) {
+    await saveSettings({ tmdb_api_key: key }, key ? "TMDB key saved" : "TMDB key removed");
+    setSavedTmdbKey(key ?? "");
   }
 
-  async function saveDeeplKey() {
-    await saveSettings({ deepl_api_key: deeplKey.trim() || null }, "DeepL key saved");
-    setSavedDeeplKey(deeplKey.trim());
+  async function saveDeeplKey(key: string | null) {
+    await saveSettings({ deepl_api_key: key }, key ? "DeepL key saved" : "DeepL key removed");
+    setSavedDeeplKey(key ?? "");
   }
 
   const reload = useCallback(async () => {
@@ -294,28 +288,20 @@ export default function SettingsPage({ onError, onNotice }: Props) {
     <>
       <section className="settings-block">
         <h2>Subtitles</h2>
-        <div className="settings-field">
-          <label htmlFor="jimaku-key">
-            <strong>Jimaku API key (optional)</strong>
-            <span className="catalog-desc">Japanese subtitles download automatically without it; a key adds Jimaku's results.</span>
-          </label>
-          <div className="install-bar">
-            <input
-              id="jimaku-key"
-              type="password"
-              value={jimakuKey}
-              onChange={(event) => setJimakuKey(event.target.value)}
-              placeholder="Paste your key"
-              spellCheck={false}
-            />
-            <button type="button" disabled={jimakuKey.trim() === savedKey} onClick={saveKey}>
-              Save
-            </button>
-          </div>
-          <button className="link" onClick={() => openUrl("https://jimaku.cc/account")}>
-            Get a free key at jimaku.cc → Account
-          </button>
-        </div>
+        <ApiKeyField
+          id="jimaku-key"
+          service="jimaku"
+          title="Jimaku API key (optional)"
+          description="Japanese subtitles download automatically without it; a key adds Jimaku's results, especially for anime."
+          saved={savedKey}
+          steps={[
+            "Log in or register at jimaku.cc (username and password only, no email).",
+            "Open your account page (the ⚙ in the top bar) and generate an API key.",
+            "Copy it and paste it here.",
+          ]}
+          site={{ url: "https://jimaku.cc/account", label: "Open jimaku.cc account page" }}
+          onSave={saveJimakuKey}
+        />
 
         <div className="settings-field">
           <label className="settings-check">
@@ -341,59 +327,41 @@ export default function SettingsPage({ onError, onNotice }: Props) {
           </label>
         </div>
 
-        <div className="settings-field">
-          <label htmlFor="deepl-key">
-            <strong>DeepL API key (optional)</strong>
-            <span className="catalog-desc">Used for machine translation when Google Translate doesn't work.</span>
-          </label>
-          <div className="install-bar">
-            <input
-              id="deepl-key"
-              type="password"
-              value={deeplKey}
-              onChange={(event) => setDeeplKey(event.target.value)}
-              placeholder="Paste your key"
-              spellCheck={false}
-            />
-            <button type="button" disabled={deeplKey.trim() === savedDeeplKey} onClick={saveDeeplKey}>
-              Save
-            </button>
-          </div>
-          <button className="link" onClick={() => openUrl("https://www.deepl.com/pro-api")}>
-            Get a free key at deepl.com (500,000 characters a month)
-          </button>
-        </div>
+        <ApiKeyField
+          id="deepl-key"
+          service="deepl"
+          title="DeepL API key (optional)"
+          description="Used for machine translation when Google Translate doesn't work."
+          saved={savedDeeplKey}
+          steps={[
+            "Sign up for the free DeepL API plan (500,000 characters a month).",
+            "In your DeepL account, open API Keys and copy your key (free keys end in :fx).",
+            "Paste it here.",
+          ]}
+          site={{ url: "https://www.deepl.com/pro-api", label: "Open DeepL API sign-up" }}
+          onSave={saveDeeplKey}
+        />
       </section>
 
       <section className="settings-block">
         <h2>Show info</h2>
-        <div className="settings-field">
-          <label htmlFor="tmdb-key">
-            <strong>TMDB API key{tmdbBuiltin ? " (optional)" : ""}</strong>
-            <span className="catalog-desc">
-              {tmdbBuiltin
-                ? "Kotoba has a key built in. Paste your own to use it instead."
-                : "Finds lesser-known Japanese dramas, variety shows and films, with their episode lists."}
-            </span>
-          </label>
-          <div className="install-bar">
-            <input
-              id="tmdb-key"
-              type="password"
-              value={tmdbKey}
-              onChange={(event) => setTmdbKey(event.target.value)}
-              placeholder="Paste your API key or read access token"
-              spellCheck={false}
-            />
-            <button type="button" disabled={tmdbKey.trim() === savedTmdbKey} onClick={saveTmdbKey}>
-              Save
-            </button>
-          </div>
-          <button className="link" onClick={() => openUrl("https://www.themoviedb.org/settings/api")}>
-            Get a free key at themoviedb.org → Settings → API
-          </button>
-          <p className="catalog-desc">This product uses the TMDB API but is not endorsed or certified by TMDB.</p>
-        </div>
+        <ApiKeyField
+          id="tmdb-key"
+          service="tmdb"
+          title={`TMDB API key${tmdbBuiltin ? " (optional)" : ""}`}
+          description="Finds lesser-known Japanese dramas, variety shows and films, with their episode lists."
+          saved={savedTmdbKey}
+          fallback={tmdbBuiltin ? "Kotoba has a key built in. Add your own only if you want to use it instead." : undefined}
+          steps={[
+            "Log in or sign up at themoviedb.org.",
+            "Open Settings → API and request a free developer key.",
+            "Copy the API key (or the read access token) and paste it here.",
+          ]}
+          site={{ url: "https://www.themoviedb.org/settings/api", label: "Open TMDB API settings" }}
+          placeholder="Paste your API key or read access token"
+          footnote="This product uses the TMDB API but is not endorsed or certified by TMDB."
+          onSave={saveTmdbKey}
+        />
       </section>
 
       <section className="hero compact">

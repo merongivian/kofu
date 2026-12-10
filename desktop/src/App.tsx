@@ -384,24 +384,39 @@ export default function App() {
     };
   }, []);
 
-  /** Show the player's loading screen at once, then the player when ready. */
+  /** Ends the wait for the player being opened (it was closed meanwhile). */
+  const stopWaiting = useRef<(() => void) | null>(null);
+
+  /** Show the player's loading screen at once, then the player when ready.
+   * Closing the loading screen ends the wait at once (the Play button is
+   * free again), even while the backend is still connecting; if it opens
+   * the player after all, it's closed straight away. */
   const openPlayback = useCallback(
     async (args: Record<string, unknown>, show: Omit<Opening, "request" | "stage">) => {
       const request = ++openRequest.current;
       setError(null);
       setOpening({ ...show, request, stage: "starting" });
+      const closed = new Promise<"closed">((resolve) => {
+        stopWaiting.current = () => resolve("closed");
+      });
+      const opening = invoke<OpenedPlayer>("open_player", { ...args, request });
+      // Closed while it was opening: when it does open, close it again.
+      opening
+        .then((opened) => {
+          if (openRequest.current !== request) invoke("close_player", { id: opened.session.id }).catch(() => {});
+        })
+        .catch(() => {});
       try {
-        const opened = await invoke<OpenedPlayer>("open_player", { ...args, request });
-        if (openRequest.current !== request) {
-          // Closed while it was opening.
-          invoke("close_player", { id: opened.session.id }).catch(() => {});
-          return;
-        }
-        setPlayer(opened);
+        const result = await Promise.race([opening, closed]);
+        if (result === "closed" || openRequest.current !== request) return;
+        setPlayer(result);
       } catch (err) {
         if (openRequest.current === request) setError(String(err));
       } finally {
-        if (openRequest.current === request) setOpening(null);
+        if (openRequest.current === request) {
+          setOpening(null);
+          stopWaiting.current = null;
+        }
       }
     },
     [],
@@ -410,6 +425,8 @@ export default function App() {
   const cancelOpening = useCallback(() => {
     openRequest.current++;
     setOpening(null);
+    stopWaiting.current?.();
+    stopWaiting.current = null;
     invoke("cancel_player_open").catch(() => {});
   }, []);
 

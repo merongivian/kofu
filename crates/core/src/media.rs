@@ -74,13 +74,19 @@ fn refused_link(stderr: &str) -> Option<String> {
 }
 
 pub async fn probe(input: &str) -> Result<MediaInfo> {
+    probe_within(input, Duration::from_secs(60)).await
+}
+
+/// [`probe`], giving up after `limit` (a slow torrent can take minutes to
+/// deliver the bits ffprobe reads; its caller watches it's still moving).
+pub async fn probe_within(input: &str, limit: Duration) -> Result<MediaInfo> {
     let mut command = ffrun::ffprobe();
     command
         .args(["-v", "error", "-print_format", "json", "-show_format", "-show_streams"])
         .arg(input);
-    let output = tokio::time::timeout(Duration::from_secs(60), command.output())
+    let output = tokio::time::timeout(limit, command.output())
         .await
-        .map_err(|_| anyhow!("ffprobe timed out — is the torrent downloading?"))??;
+        .map_err(|_| anyhow!("Reading the video took too long ({} s). Try a source with more seeders.", limit.as_secs()))??;
     if !output.success {
         if let Some(refused) = refused_link(&output.stderr) {
             bail!("{refused}");

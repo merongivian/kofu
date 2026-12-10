@@ -346,6 +346,9 @@ async fn addon_catalogs(state: tauri::State<'_, AppState>) -> Result<Vec<Catalog
     Ok(state.addons.read().await.catalogs())
 }
 
+/// A torrent being opened gives up after this long with no data arriving.
+const STALLED_AFTER: std::time::Duration = std::time::Duration::from_secs(75);
+
 /// `addon_catalog`'s answer while the Japanese catalogs are first built.
 const CATALOG_BUILDING: &str = "catalog-building";
 
@@ -1027,10 +1030,53 @@ async fn open_player(
             tokio::time::sleep(std::time::Duration::from_millis(150)).await;
         }
     };
+    // A torrent: wait as long as data keeps coming (a slow one can take
+    // minutes); give up once nothing has arrived for a while, saying why.
+    let stalled = async {
+        let (Some((torrent_id, _)), Some(engine)) = (torrent, state.engine.get().cloned()) else {
+            return std::future::pending::<String>().await;
+        };
+        let mut last = 0u64;
+        let mut since = std::time::Instant::now();
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            let Some(view) = engine.get(torrent_id).await else { continue };
+            if view.downloaded_bytes > last {
+                last = view.downloaded_bytes;
+                since = std::time::Instant::now();
+            } else if since.elapsed() >= STALLED_AFTER {
+                let waited = STALLED_AFTER.as_secs();
+                return if view.peers == 0 {
+                    format!("Nobody is sharing this torrent right now (no peers in {waited} s). Try a source with more seeders.")
+                } else {
+                    format!(
+                        "Connected to {} peer{}, but no data arrived in {waited} s. Try a source with more seeders.",
+                        view.peers,
+                        if view.peers == 1 { "" } else { "s" }
+                    )
+                };
+            }
+        }
+    };
+    let probe_limit = std::time::Duration::from_secs(if torrent.is_some() { 600 } else { 60 });
+    let opening_title = title.clone();
     let opened = tokio::select! {
-        opened = server.open(source, title) => Some(opened),
+        opened = server.open(source, title, probe_limit) => Some(opened),
+        why = stalled => Some(Err(anyhow::anyhow!(why))),
         _ = cancelled => None,
     };
+    // Why a video didn't open, for diagnosing later (with how the torrent did).
+    if let Some(Err(err)) = &opened {
+        let stats = match (torrent, state.engine.get()) {
+            (Some((torrent_id, _)), Some(engine)) => engine
+                .get(torrent_id)
+                .await
+                .map(|v| format!(" (peers {}, downloaded {:.1} MB)", v.peers, v.downloaded_bytes as f64 / 1e6))
+                .unwrap_or_default(),
+            _ => String::new(),
+        };
+        server.log(&format!("open failed \"{opening_title}\": {err:#}{stats}"));
+    }
     if let Some(ticker) = ticker {
         ticker.abort();
     }
@@ -1129,6 +1175,77 @@ async fn prepare_subtitles(
 #[tauri::command]
 fn tmdb_builtin() -> bool {
     jp_tv_core::tmdb::builtin_key().is_some()
+}
+
+/// After the app was asleep (iPad locked): the local stream and video
+/// servers listening again before the player reloads its video from them.
+#[tauri::command]
+async fn wake_servers(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    wake(&state).await
+}
+
+/// The local servers answering again after the app was suspended: the
+/// torrent stream server (videos being converted follow it if it had to
+/// move port) and the video server.
+async fn wake(state: &AppState) -> Result<(), String> {
+    let (hls, engine) = (state.hls.get().cloned(), state.engine.get().cloned());
+    if let Some(engine) = engine {
+        let before = engine.port();
+        engine.ensure_listening().await.map_err(|err| format!("{err:#}"))?;
+        if let (Some(hls), true) = (&hls, engine.port() != before) {
+            hls.retarget_sources(before, engine.port()).await;
+        }
+    }
+    if let Some(server) = hls {
+        server.ensure_listening().await.map_err(|err| format!("{err:#}"))?;
+        // Encoders left waiting on a connection that died while asleep:
+        // stopped, to start again from where they got to when needed.
+        server.wake_encoders().await;
+    }
+    Ok(())
+}
+
+/// A player session as it is now (its playlist address follows the video
+/// server if that had to move port).
+#[tauri::command]
+async fn player_view(state: tauri::State<'_, AppState>, id: String) -> Result<SessionView, String> {
+    Ok(session(&state, &id).await?.view().await)
+}
+
+/// How an API key check went: `valid` false when the service rejected the
+/// key, none when it couldn't be checked (offline, service down); `message`
+/// says what was found ("Connected · …") or what went wrong.
+#[derive(Serialize)]
+struct KeyCheck {
+    valid: Option<bool>,
+    message: String,
+}
+
+/// Check an API key with its service ("jimaku", "deepl", "tmdb") before
+/// it's saved, or when Settings opens.
+#[tauri::command]
+async fn check_api_key(state: tauri::State<'_, AppState>, service: String, key: String) -> Result<KeyCheck, String> {
+    let key = key.trim();
+    if key.is_empty() {
+        return Err("no key".into());
+    }
+    let result = match service.as_str() {
+        "jimaku" => jp_tv_core::subtitle_sources::check_jimaku_key(key).await,
+        "deepl" => state.translator.check_deepl_key(key).await,
+        "tmdb" => match jp_tv_core::tmdb::Tmdb::new(key) {
+            Ok(tmdb) => tmdb.check().await,
+            Err(err) => Err(err),
+        },
+        other => return Err(format!("unknown service {other}")),
+    };
+    Ok(match result {
+        Ok(message) => KeyCheck { valid: Some(true), message },
+        Err(err) => {
+            let message = format!("{err:#}");
+            let rejected = message.contains("rejected the API key");
+            KeyCheck { valid: if rejected { Some(false) } else { None }, message }
+        }
+    })
 }
 
 #[tauri::command]
@@ -1496,7 +1613,7 @@ async fn player_mine(
         .map(|track| track.index)
         .ok_or("no video track")?;
     let outcome = mining::mine_line(
-        &session.source,
+        &session.source(),
         video,
         session.current_audio().await,
         line,
@@ -1531,7 +1648,7 @@ async fn subtitle_autosync(
         let _ = app.emit("subsync-progress", serde_json::json!({ "id": id, "progress": fraction }));
     };
     jp_tv_core::subsync::auto_sync(
-        &session.source,
+        &session.source(),
         session.current_audio().await,
         &cues,
         around,
@@ -1699,7 +1816,7 @@ async fn secondary_autosync(
             .ok_or("no downloaded second subtitles to sync")?
     };
     jp_tv_core::subsync::auto_sync(
-        &session.source,
+        &session.source(),
         session.current_audio().await,
         &cues,
         around,
@@ -2231,7 +2348,7 @@ async fn ffmpeg_selftest(data_dir: std::path::PathBuf) {
         .map_err(|e| e.to_string())?
     };
     match jp_tv_core::hls::HlsServer::start(dir.join("hls")).await {
-        Ok(server) => match server.open(long.display().to_string(), "selftest".into()).await {
+        Ok(server) => match server.open(long.display().to_string(), "selftest".into(), std::time::Duration::from_secs(60)).await {
             Ok(session) => {
                 let view = session.view().await;
                 let base = view.playlist_url.trim_end_matches("index.m3u8").to_string();
@@ -2351,6 +2468,9 @@ pub fn run() {
             web_window::streaming_open,
             web_window::streaming_netflix,
             tmdb_builtin,
+            check_api_key,
+            wake_servers,
+            player_view,
             player_load_subtitles,
             player_mine,
             close_player,
@@ -2393,15 +2513,9 @@ pub fn run() {
             // paused video carries on.
             #[cfg(mobile)]
             if let tauri::RunEvent::Resumed = event {
-                let state = app.state::<AppState>();
-                let (hls, engine) = (state.hls.get().cloned(), state.engine.get().cloned());
+                let app = app.clone();
                 tauri::async_runtime::spawn(async move {
-                    if let Some(server) = hls {
-                        let _ = server.ensure_listening().await;
-                    }
-                    if let Some(engine) = engine {
-                        let _ = engine.ensure_listening().await;
-                    }
+                    let _ = wake(&app.state::<AppState>()).await;
                 });
             }
             // Don't leave ffmpeg transcodes running after the window closes,

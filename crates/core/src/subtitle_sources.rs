@@ -84,6 +84,13 @@ async fn jimaku_get<T: for<'de> Deserialize<'de>>(api_key: &str, url: &str) -> R
     }
 }
 
+/// Check a Jimaku API key with one small search. An error says why
+/// ("…rejected the API key…" when it's wrong).
+pub async fn check_jimaku_key(api_key: &str) -> Result<String> {
+    let _: serde_json::Value = jimaku_get(api_key.trim(), &format!("{JIMAKU}/entries/search?anime=true&query=a")).await?;
+    Ok("Connected".to_string())
+}
+
 /// Find Japanese subtitle files on Jimaku, best first. Exact IDs first
 /// (AniList for anime, TMDB for dramas/films); the title only as a fallback.
 pub async fn search_jimaku(api_key: &str, identity: &MediaIdentity) -> Result<Vec<SubtitleCandidate>> {

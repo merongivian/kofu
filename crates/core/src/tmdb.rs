@@ -98,6 +98,13 @@ impl Tmdb {
         })
     }
 
+    /// Check the key with one small request ("TMDB rejected the API key"
+    /// when it's wrong).
+    pub async fn check(&self) -> Result<String> {
+        self.get("/configuration", &[]).await?;
+        Ok("Connected".to_string())
+    }
+
     async fn get(&self, path: &str, params: &[(&str, &str)]) -> Result<Value> {
         let mut attempt = 0;
         let response = loop {

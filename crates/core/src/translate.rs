@@ -162,6 +162,33 @@ impl Translator {
         })
     }
 
+    /// Check a DeepL key: its usage this month ("…rejected the API key…"
+    /// when it's wrong).
+    pub async fn check_deepl_key(&self, key: &str) -> Result<String> {
+        let host = if key.trim().ends_with(":fx") { "api-free.deepl.com" } else { "api.deepl.com" };
+        let response = self
+            .client
+            .get(format!("https://{host}/v2/usage"))
+            .header("Authorization", format!("DeepL-Auth-Key {}", key.trim()))
+            .send()
+            .await
+            .context("contacting DeepL")?;
+        match response.status().as_u16() {
+            200 => {}
+            401 | 403 => bail!("DeepL rejected the API key"),
+            429 => bail!("DeepL is rate-limiting requests"),
+            code => bail!("DeepL answered {code}"),
+        }
+        let body: Value = response.json().await.context("reading DeepL's answer")?;
+        let (used, limit) = (body["character_count"].as_u64(), body["character_limit"].as_u64());
+        Ok(match (used, limit) {
+            (Some(used), Some(limit)) if limit > 0 => {
+                format!("Connected · {} of {} characters left this month", thousands(limit.saturating_sub(used)), thousands(limit))
+            }
+            _ => "Connected".to_string(),
+        })
+    }
+
     async fn deepl(&self, lines: &[String], key: &str, target: &str) -> Result<Vec<String>> {
         // Free-plan keys end in ":fx" and use their own host.
         let host = if key.trim().ends_with(":fx") { "api-free.deepl.com" } else { "api.deepl.com" };
@@ -196,4 +223,17 @@ impl Translator {
         }
         Ok(out)
     }
+}
+
+/// 500000 → "500,000".
+fn thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, c) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(c);
+    }
+    out
 }

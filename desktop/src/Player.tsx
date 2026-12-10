@@ -280,6 +280,12 @@ export default function Player({
   }, []);
 
   // --------------------------------------------------------------- source --
+  /** Bumped to load the video again (see `revive`). */
+  const [reloads, setReloads] = useState(0);
+  /** Whether the video starts playing once loaded (a revived one stays paused
+   * unless it was playing). */
+  const playOnLoad = useRef(true);
+
   useEffect(() => {
     const video = videoRef.current;
     if (!video) return;
@@ -303,7 +309,9 @@ export default function Player({
     const start = resumeAt.current;
     const onLoaded = () => {
       if (start > 0) video.currentTime = start;
-      video.play().catch(() => setPaused(true));
+      if (playOnLoad.current) video.play().catch(() => setPaused(true));
+      else setPaused(true);
+      playOnLoad.current = true;
     };
     video.addEventListener("loadedmetadata", onLoaded, { once: true });
 
@@ -313,7 +321,61 @@ export default function Player({
       video.removeAttribute("src");
       video.load();
     };
-  }, [session.playlist_url, showToast]);
+  }, [session.playlist_url, showToast, reloads]);
+
+  /** Load the video again where it was: after the iPad slept (iOS drops the
+   * video's decoder, leaving a black picture that won't play) or a playback
+   * error. The app's local servers are made to listen again first. */
+  const lastRevive = useRef(0);
+  /** Where the video last really was: iOS resets a dropped video to 0:00,
+   * so a reload goes back here instead. */
+  const lastGood = useRef(0);
+  useEffect(() => {
+    const video = videoRef.current;
+    if (!video) return;
+    const onTime = () => {
+      if (video.currentTime > 0.5 && !video.error) lastGood.current = video.currentTime;
+    };
+    video.addEventListener("timeupdate", onTime);
+    return () => video.removeEventListener("timeupdate", onTime);
+  }, []);
+  const revive = useCallback(
+    async (play: boolean) => {
+      const video = videoRef.current;
+      if (!video || Date.now() - lastRevive.current < 4000) return;
+      lastRevive.current = Date.now();
+      await invoke("wake_servers").catch(() => {});
+      resumeAt.current = lastGood.current || resumeAt.current;
+      playOnLoad.current = play;
+      // The video server may be on another port now: take its new address.
+      const view = await invoke<SessionView>("player_view", { id: session.id }).catch(() => null);
+      if (view && view.playlist_url !== session.playlist_url) setSession(view);
+      else setReloads((n) => n + 1);
+    },
+    [session.id, session.playlist_url],
+  );
+
+  // Back from sleep or the background (more than a few seconds): reload, to
+  // be sure the picture comes back. A playback error: reload too.
+  useEffect(() => {
+    const video = videoRef.current;
+    let hiddenAt = 0;
+    const onVisibility = () => {
+      if (document.visibilityState === "hidden") {
+        hiddenAt = Date.now();
+        return;
+      }
+      if (hiddenAt && Date.now() - hiddenAt > 5000) revive(false);
+      hiddenAt = 0;
+    };
+    const onError = () => revive(!(videoRef.current?.paused ?? true));
+    document.addEventListener("visibilitychange", onVisibility);
+    video?.addEventListener("error", onError);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibility);
+      video?.removeEventListener("error", onError);
+    };
+  }, [revive]);
 
   // Embedded subtitle tracks fill in as the transcoder reads ahead.
   useEffect(() => {
@@ -818,6 +880,15 @@ export default function Player({
     return last;
   }, [active, dialogue, offset, scale, time]);
 
+  /** The Japanese line said at `at` seconds (for the seek preview). */
+  const lineAt = useCallback(
+    (at: number): string | null => {
+      const cue = dialogue.find((c) => c.start * scale + offset <= at && at < c.end * scale + offset);
+      return cue ? cue.text.replace(/\n/g, " ") : null;
+    },
+    [dialogue, offset, scale],
+  );
+
   const mine = useCallback(
     async (cue: Cue | null, target?: TargetWord) => {
       const video = videoRef.current;
@@ -981,9 +1052,15 @@ export default function Player({
     if (!video) return;
     if (video.paused) {
       setHover(null);
-      video.play().catch(() => {});
+      // A video that can't play any more (iOS dropped it while asleep):
+      // load it again where it was, playing.
+      video.play().catch(() => revive(true));
+      window.setTimeout(() => {
+        const v = videoRef.current;
+        if (v && (v.error || v.readyState === 0)) revive(true);
+      }, 4000);
     } else video.pause();
-  }, []);
+  }, [revive]);
 
   const seekBy = useCallback((delta: number) => {
     const video = videoRef.current;
@@ -1013,13 +1090,77 @@ export default function Player({
     onOpenSettings();
   }, [fullscreen, onOpenSettings, session.id]);
 
-  const wake = useCallback(() => {
+  const wake = useCallback((ms = 2500) => {
     setControls(true);
     window.clearTimeout(hideTimer.current);
     hideTimer.current = window.setTimeout(() => {
       if (!videoRef.current?.paused) setControls(false);
-    }, 2500);
+    }, ms);
   }, []);
+
+  // ------------------------------------------------------------ touch taps --
+  // Like phone and tablet video apps: a tap shows or hides the controls (it
+  // doesn't pause); a double tap on the left or right side skips back or
+  // forward 10 s, each further quick tap there adding 10 s more. Taps on the
+  // subtitles never get here (they look words up).
+  const [skipFlash, setSkipFlash] = useState<{ side: "back" | "forward"; seconds: number; key: number } | null>(null);
+  const skipFlashTimer = useRef<number | undefined>(undefined);
+  const lastTap = useRef<{ at: number; side: "back" | "middle" | "forward" } | null>(null);
+  const skipStreak = useRef<{ side: "back" | "forward"; seconds: number; at: number } | null>(null);
+  const singleTap = useRef<number | undefined>(undefined);
+  /** The last press was a finger: the click the browser adds after it is ignored. */
+  const touched = useRef(false);
+
+  const skip = useCallback(
+    (side: "back" | "forward") => {
+      const now = Date.now();
+      const streak = skipStreak.current;
+      const seconds = streak && streak.side === side && now - streak.at < 900 ? streak.seconds + SKIP_SECONDS : SKIP_SECONDS;
+      skipStreak.current = { side, seconds, at: now };
+      seekBy(side === "back" ? -SKIP_SECONDS : SKIP_SECONDS);
+      setSkipFlash({ side, seconds, key: now });
+      window.clearTimeout(skipFlashTimer.current);
+      skipFlashTimer.current = window.setTimeout(() => setSkipFlash(null), 800);
+    },
+    [seekBy],
+  );
+
+  const onVideoTap = useCallback(
+    (event: React.PointerEvent<HTMLVideoElement>) => {
+      if (event.pointerType !== "touch") return;
+      touched.current = true;
+      const box = event.currentTarget.getBoundingClientRect();
+      const x = (event.clientX - box.left) / box.width;
+      const side = x < 0.35 ? "back" : x > 0.65 ? "forward" : "middle";
+      const now = Date.now();
+      const last = lastTap.current;
+      lastTap.current = { at: now, side };
+      if (side !== "middle") {
+        const streak = skipStreak.current;
+        // A second tap on the same side, or another while skipping there.
+        const double = last && last.side === side && now - last.at < 320;
+        const continuing = streak && streak.side === side && now - streak.at < 900;
+        if (double || continuing) {
+          window.clearTimeout(singleTap.current);
+          skip(side);
+          return;
+        }
+      }
+      // A single tap (once it's clear no second one follows).
+      window.clearTimeout(singleTap.current);
+      singleTap.current = window.setTimeout(
+        () => {
+          if (hover) hideLookup();
+          else if (controls && !videoRef.current?.paused) {
+            window.clearTimeout(hideTimer.current);
+            setControls(false);
+          } else wake(4000);
+        },
+        side === "middle" ? 0 : 320,
+      );
+    },
+    [controls, hideLookup, hover, skip, wake],
+  );
 
   const mineWord = useCallback(
     async (group: TermGroup) => {
@@ -1129,16 +1270,29 @@ export default function Player({
     <div
       className={`player${controls || paused ? "" : " idle"}`}
       ref={stageRef}
-      onMouseMove={wake}
+      onMouseMove={() => wake()}
     >
       <video
         ref={videoRef}
         className="player-video"
         playsInline
-        onClick={() => (hover ? hideLookup() : togglePlay())}
-        onDoubleClick={toggleFullscreen}
+        onPointerUp={onVideoTap}
+        onClick={() => {
+          // A finger's tap was handled on release (see `onVideoTap`).
+          if (touched.current) {
+            touched.current = false;
+            return;
+          }
+          if (hover) hideLookup();
+          else togglePlay();
+        }}
+        onDoubleClick={() => {
+          if (!touched.current) toggleFullscreen();
+        }}
         onPlay={() => {
           setPaused(false);
+          // Playing: the controls fade after a moment (a tap brings them back).
+          wake(3000);
           // Resumed after the end (a seek back): the torrent may need more pieces.
           if (finished.current) {
             finished.current = false;
@@ -1162,9 +1316,36 @@ export default function Player({
 
       {buffering && <div className="player-spinner" role="status" aria-label="Loading" />}
 
+      {/* A big play/pause button in the middle: while paused, and on touch
+          screens whenever the controls are up (skipping is a double tap on
+          either side). Hidden while a word is looked up (the popup has the
+          stage). */}
+      {(controls || paused) && !buffering && !hover && (
+        <div className={`player-center${paused ? " paused" : ""}`}>
+          <button
+            className="center-btn play"
+            onClick={(event) => {
+              event.stopPropagation();
+              togglePlay();
+              wake(4000);
+            }}
+            aria-label={paused ? "Play" : "Pause"}
+          >
+            {paused ? <PlayIcon /> : <PauseIcon />}
+          </button>
+        </div>
+      )}
+
+      {skipFlash && (
+        <div key={skipFlash.key} className={`skip-flash ${skipFlash.side}`} aria-live="polite">
+          <span className="skip-flash-arrows">{skipFlash.side === "back" ? "«" : "»"}</span>
+          {skipFlash.seconds} s
+        </div>
+      )}
+
       {active.length > 0 && (
         <div
-          className={`subtitle-box${controls || paused ? " raised" : ""}${furigana ? " furigana" : ""}${dual ? ` dual${swapped ? " swapped" : ""}` : ""}`}
+          className={`subtitle-box${furigana ? " furigana" : ""}${dual ? ` dual${swapped ? " swapped" : ""}` : ""}`}
           lang="ja"
           onMouseEnter={() => {
             keepOpen();
@@ -1186,7 +1367,7 @@ export default function Player({
 
       {dual && secondaryActive.length > 0 && (
         <div
-          className={`subtitle-box secondary-box${swapped ? " swapped" : ""}${controls || paused ? " raised" : ""}`}
+          className={`subtitle-box secondary-box${swapped ? " swapped" : ""}`}
           title={secondary?.label}
         >
           {secondaryActive.map((cue) => (
@@ -1498,7 +1679,7 @@ export default function Player({
 
       <footer className="player-bar" onClick={(event) => event.stopPropagation()}>
         <div
-          className="player-seek"
+          className={`player-seek${scrub != null ? " scrubbing" : ""}`}
           ref={seekBarRef}
           onPointerMove={(event) => setSeekHover(seekPoint(event.clientX))}
           onPointerLeave={() => setSeekHover(null)}
@@ -1519,12 +1700,28 @@ export default function Player({
               style={{ width: `${(Math.min(scrub ?? time, session.duration) / session.duration) * 100}%` }}
             />
           </div>
+          {/* Our own knob, so it sits on the line the same on every screen. */}
+          <span className="player-seek-knob" style={{ left: seekX(scrub ?? time) }} />
           {(scrub != null || seekHover) && (
             <div
-              className="player-seek-tip"
-              style={{ left: scrub != null ? seekX(scrub) : seekHover!.x }}
+              className={`player-seek-tip${scrub != null && lineAt(scrub) ? " with-line" : ""}`}
+              style={{
+                left:
+                  scrub != null && lineAt(scrub)
+                    ? // Wide with a line: kept inside the bar's ends.
+                      Math.min(Math.max(seekX(scrub), 160), (seekBarRef.current?.clientWidth ?? 0) - 160)
+                    : scrub != null
+                      ? seekX(scrub)
+                      : seekHover!.x,
+              }}
             >
-              {formatTime(scrub ?? seekHover!.time)}
+              {/* Dragging: the line said there, to find a scene by its words. */}
+              {scrub != null && lineAt(scrub) && (
+                <span className="player-seek-line" lang="ja">
+                  {lineAt(scrub)}
+                </span>
+              )}
+              <span className="player-seek-time">{formatTime(scrub ?? seekHover!.time)}</span>
             </div>
           )}
           <input
@@ -1543,8 +1740,16 @@ export default function Player({
                 scrubRef.current = point.time;
                 setScrub(point.time);
               };
-              place(event.clientX);
-              const move = (e: PointerEvent) => place(e.clientX);
+              // A finger seeks by dragging only: a tap on the bar (say, to
+              // bring the controls up) doesn't jump. A mouse click jumps.
+              const finger = event.pointerType === "touch";
+              const startX = event.clientX;
+              if (finger) wake(4000);
+              else place(event.clientX);
+              const move = (e: PointerEvent) => {
+                if (finger && scrubRef.current == null && Math.abs(e.clientX - startX) < 6) return;
+                place(e.clientX);
+              };
               // Jump once, where the drag ends (even if released off the bar).
               const release = () => {
                 window.removeEventListener("pointermove", move);
@@ -1674,4 +1879,24 @@ function shortName(name: string | null): string {
   if (!name) return "Loaded file";
   const base = name.replace(/\.(ass|ssa|srt|vtt)$/i, "");
   return base.length > 32 ? `${base.slice(0, 31)}…` : base;
+}
+
+/** Seconds a skip button or a double tap jumps (as most video apps do). */
+const SKIP_SECONDS = 10;
+
+function PlayIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="100%" height="100%" aria-hidden="true">
+      <path d="M8 5.5v13a1 1 0 0 0 1.5.86l10.4-6.5a1 1 0 0 0 0-1.72L9.5 4.64A1 1 0 0 0 8 5.5z" fill="currentColor" />
+    </svg>
+  );
+}
+
+function PauseIcon() {
+  return (
+    <svg viewBox="0 0 24 24" width="100%" height="100%" aria-hidden="true">
+      <rect x="6" y="5" width="4.2" height="14" rx="1.2" fill="currentColor" />
+      <rect x="13.8" y="5" width="4.2" height="14" rx="1.2" fill="currentColor" />
+    </svg>
+  );
 }

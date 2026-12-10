@@ -361,23 +361,61 @@ pub async fn local_port_answers(port: u16) -> bool {
     matches!(tokio::time::timeout(std::time::Duration::from_secs(1), connect).await, Ok(Ok(_)))
 }
 
+/// Does a local HTTP server on this port really answer (a request, not
+/// just a connection: after iOS suspends the app, a dead server's socket
+/// can still take connections)?
+pub async fn local_http_answers(port: u16, path: &str) -> bool {
+    let Ok(client) = reqwest::Client::builder().no_proxy().timeout(std::time::Duration::from_millis(1500)).build() else {
+        return false;
+    };
+    client.get(format!("http://127.0.0.1:{port}{path}")).send().await.is_ok_and(|r| r.status().is_success())
+}
+
+/// Listen on this local port again, the old server just stopped: retried
+/// for a moment (its socket may take a little to go away). None if the
+/// port stays taken.
+pub async fn bind_again(port: u16) -> Option<tokio::net::TcpListener> {
+    for _ in 0..10 {
+        let socket = tokio::net::TcpSocket::new_v4().ok()?;
+        let _ = socket.set_reuseaddr(true);
+        if socket.bind((Ipv4Addr::LOCALHOST, port).into()).is_ok() {
+            if let Ok(listener) = socket.listen(1024) {
+                return Some(listener);
+            }
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    None
+}
+
 impl Engine {
     /// Make sure the stream server still answers, and start it again if
     /// not: iOS closes an app's listening sockets while it's in the
     /// background, and players then get "connection refused". Same port
     /// when possible.
     pub async fn ensure_listening(&self) -> Result<()> {
-        if local_port_answers(self.port()).await {
+        // A real request (see `local_http_answers`).
+        if local_http_answers(self.port(), "/").await {
             return Ok(());
         }
-        if let Some(old) = self.server.lock().ok().and_then(|mut s| s.take()) {
+        let old = self.server.lock().ok().and_then(|mut s| s.take());
+        if let Some(old) = old {
             old.abort();
+            let _ = old.await; // its socket closed before binding the port again
         }
         let same: SocketAddr = (Ipv4Addr::LOCALHOST, self.port()).into();
-        let opts = BindOpts { request_dualstack: false, reuseport: false, device: None };
-        let (port, listener) = match TcpListener::bind_tcp(same, opts) {
-            Ok(listener) => (self.port(), listener),
-            Err(_) => bind_stream_listener()?,
+        let opts = || BindOpts { request_dualstack: false, reuseport: false, device: None };
+        let mut again = None;
+        for _ in 0..10 {
+            if let Ok(listener) = TcpListener::bind_tcp(same, opts()) {
+                again = Some(listener);
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        let (port, listener) = match again {
+            Some(listener) => (self.port(), listener),
+            None => bind_stream_listener()?,
         };
         self.port.store(port, std::sync::atomic::Ordering::Relaxed);
         if let Ok(mut server) = self.server.lock() {
