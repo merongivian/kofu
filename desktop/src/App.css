@@ -662,6 +662,17 @@ nav {
   box-shadow: 0 1px 6px rgba(0, 0, 0, 0.45);
 }
 
+/* Seeders still being checked: an empty pill shimmering like the loading
+   posters. */
+.seed-badge.loading {
+  width: 74px;
+  height: 19px;
+  padding: 0;
+  background: linear-gradient(100deg, rgba(8, 10, 15, 0.78) 30%, rgba(60, 66, 80, 0.85) 50%, rgba(8, 10, 15, 0.78) 70%);
+  background-size: 200% 100%;
+  animation: shimmer 1.2s ease-in-out infinite;
+}
+
 .seed-dot {
   flex-shrink: 0;
   width: 8px;

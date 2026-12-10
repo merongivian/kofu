@@ -41,10 +41,15 @@ const REFRESH_AFTER: Duration = Duration::from_secs(7 * 24 * 3600);
 /// Titles per page: each one's seeders get checked as it's shown, so
 /// small pages keep that quick.
 const PAGE: usize = 20;
+/// The Seeds sort's titles: released in the last this many years.
+const SEEDS_YEARS: u32 = 4;
 /// The built-in catalogs' era filter.
 pub const FILTERS: &[&str] = &["2020s", "2010s", "2000s", "1990s", "Older"];
 /// The built-in catalogs' orders (first = default).
 /// "Seeds" is done by the app (it needs the stream add-ons): see `seeds`.
+/// Here it picks what gets checked: the most popular of the last
+/// [`SEEDS_YEARS`] (recent releases are the well-seeded ones; older and
+/// newest-but-little-known titles mostly aren't).
 pub const SORTS: &[&str] = &["Popular", "Newest", "Oldest", "A–Z", "Seeds"];
 /// Bump when cached items need re-fetching (e.g. new poster sources).
 const DATA_VERSION: u32 = 3;
@@ -648,6 +653,12 @@ impl JapanCatalog {
             // Stream add-ons look titles up by IMDb id; without one, nothing can play.
             .filter(|item| item.id.starts_with("tt"))
             .collect();
+        // Seeds: the most popular recent titles (unless an era is picked
+        // or it's a search: then the user's choice stands).
+        if sort == Some("Seeds") && filter.is_none() && needle.is_none() {
+            let since = this_year().saturating_sub(SEEDS_YEARS);
+            matching.retain(|item| year(item).is_some_and(|y| y >= since));
+        }
         // Stable sorts: ties keep popularity order. Unknown years go last.
         match sort {
             Some("Newest") => matching.sort_by(|a, b| year(b).cmp(&year(a))),
@@ -762,6 +773,19 @@ impl JapanCatalog {
             Some((kind, tmdb_id)) => tmdb.names(kind, tmdb_id).await.unwrap_or_default(),
             None => Vec::new(),
         }
+    }
+
+    /// A title's names (as [`Self::names`]) and, for a series, the episode
+    /// a seeders check looks at (see [`crate::seeds::sample_episode`]).
+    pub async fn names_and_sample(&self, ty: &str, id: &str) -> (Vec<String>, Option<(u32, u32)>) {
+        let Some(tmdb) = self.tmdb() else { return Default::default() };
+        let Some((kind, tmdb_id)) = tmdb_entry(&tmdb, ty, id).await else { return Default::default() };
+        let found = tmdb.names_and_seasons(kind, tmdb_id).await.unwrap_or_default();
+        let sample = match kind {
+            tmdb::Kind::Tv => crate::seeds::sample_episode(&found.seasons, found.last_aired),
+            tmdb::Kind::Movie => None,
+        };
+        (found.names, sample)
     }
 
     pub async fn titles(&self, ty: &str, id: &str) -> Vec<String> {
@@ -880,6 +904,12 @@ async fn tmdb_entry(tmdb: &tmdb::Tmdb, ty: &str, id: &str) -> Option<(tmdb::Kind
     } else {
         None
     }
+}
+
+/// The current year (UTC, close enough for picking recent titles).
+fn this_year() -> u32 {
+    let secs = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+    1970 + (secs / 31_556_952) as u32
 }
 
 /// Does a release year fall in one of [`FILTERS`]' eras? Unknown years don't.

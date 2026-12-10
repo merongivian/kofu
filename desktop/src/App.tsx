@@ -191,6 +191,16 @@ function seedDot(rank: SeedRank): { level: string; text: string; title: string }
  * stuck add-on mustn't hold the list back; late dots fill in after). */
 const SEEDS_WAIT_MS = 12_000;
 
+/** About how many posters fit on screen (the grid's columns times the rows
+ * the window shows): the ones whose seeders a list waits for. */
+function postersOnScreen(): number {
+  const width = document.querySelector(".poster-grid")?.clientWidth || window.innerWidth;
+  const gap = 16;
+  const columns = Math.max(1, Math.floor((width + gap) / (150 + gap)));
+  const posterHeight = ((width - gap * (columns - 1)) / columns) * 1.5 + 60;
+  return columns * Math.max(1, Math.ceil(window.innerHeight / posterHeight));
+}
+
 /** How long a green notice stays up. */
 const NOTICE_MS = 4000;
 
@@ -220,8 +230,14 @@ export default function App() {
   const [seedRanks, setSeedRanks] = useState<Record<string, SeedRank>>({});
   /** The list whose seeders are being followed (one loop per list). */
   const seedsFollowed = useRef(0);
+  /** Bumped when titles join the list's seeders checks. */
+  const seedsAdded = useRef(0);
+  /** The list's titles whose seeders were asked for: those that came on
+   * screen (posters never scrolled to cost add-on requests for nothing). */
+  const seedWanted = useRef<Set<string>>(new Set());
+  /** Titles whose seeders are being checked (their pill shimmers until in). */
+  const [seedsPending, setSeedsPending] = useState<Set<string>>(new Set());
   /** Next titles being checked before they're shown (placeholder posters). */
-  const [moreBusy, setMoreBusy] = useState(false);
   const [notice, setNotice] = useState<string | null>(null);
   // Green notices go by themselves (errors stay until dismissed).
   useEffect(() => {
@@ -400,6 +416,8 @@ export default function App() {
     ) => {
       const load = ++catalogLoad.current;
       setSeedRanks({});
+      seedWanted.current = new Set();
+      setSeedsPending(new Set());
       if (!entry) {
         setMetas([]);
         setCatalogBuilding(false);
@@ -488,12 +506,18 @@ export default function App() {
       try {
         const result = await firstPage();
         if (stale()) return;
-        // Loading posters until these titles' seeders are in (their dots).
-        await awaitSeeds(load, result);
-        if (stale()) return;
+        // The Seeds sort: loading posters until the seeders of those on
+        // screen are in (it's ordered by them). Otherwise the posters show
+        // at once, their pills shimmering until their seeders are in; the
+        // rest are asked for as they come on screen.
+        const onScreen = result.slice(0, postersOnScreen());
+        if (order === "Seeds") {
+          await awaitSeeds(load, onScreen);
+          if (stale()) return;
+        }
         setMetas(result);
         // Any still out (a slow add-on): their dots fill in as they come.
-        followSeeds(load, result);
+        followSeeds(load, onScreen);
         setHasMore(entry.pageable && result.length > 0 && order !== "Seeds");
         (async () => {
           // Seeds start being checked with this request: give them a moment.
@@ -544,6 +568,10 @@ export default function App() {
    * list holds by then), checking back until every one is done. One loop
    * per list; a newer list ends it. */
   const followSeeds = useCallback(async (load: number, shown: MetaPreview[]) => {
+    for (const m of shown) seedWanted.current.add(m.id);
+    const checkable = shown.filter((m) => m.id.startsWith("tt") || m.id.startsWith("kitsu:"));
+    setSeedsPending((current) => new Set([...current, ...checkable.map((m) => m.id)]));
+    seedsAdded.current += 1;
     if (seedsFollowed.current === load) {
       // Already following this list: just add the new titles.
       invoke("seed_ranks", { run: load, titles: shown.map((m) => [m.type, m.id]) }).catch(() => {});
@@ -555,17 +583,21 @@ export default function App() {
     // after a while (an add-on may stay paused).
     const until = Date.now() + 2 * 60_000;
     while (catalogLoad.current === load && Date.now() < until) {
+      const added = seedsAdded.current;
       const answer = await invoke<{ ranks: Record<string, SeedRank>; busy: boolean }>("seed_ranks", {
         run: load,
         titles: titles.map((m) => [m.type, m.id]),
       }).catch(() => null);
       if (!answer || catalogLoad.current !== load) break;
       setSeedRanks((current) => ({ ...current, ...answer.ranks }));
-      if (!answer.busy) break;
+      // Done, unless titles came on screen meanwhile (they're asked next round).
+      if (!answer.busy && added === seedsAdded.current) break;
       await new Promise((resolve) => window.setTimeout(resolve, 1500));
-      titles = metasRef.current;
+      titles = metasRef.current.filter((m) => seedWanted.current.has(m.id));
     }
     if (seedsFollowed.current === load) seedsFollowed.current = 0;
+    // Titles still without seeders (no add-on could answer): no more shimmer.
+    if (catalogLoad.current === load) setSeedsPending(new Set());
   }, []);
 
   /** Wait (at most `SEEDS_WAIT_MS`) for the seeders of `titles`, so they're
@@ -575,6 +607,7 @@ export default function App() {
     if (!hasStreamAddonRef.current) return;
     const checkable = titles.filter((m) => m.id.startsWith("tt") || m.id.startsWith("kitsu:"));
     if (checkable.length === 0) return;
+    for (const m of checkable) seedWanted.current.add(m.id);
     const until = Date.now() + SEEDS_WAIT_MS;
     while (catalogLoad.current === load && Date.now() < until) {
       const answer = await invoke<{ ranks: Record<string, SeedRank>; busy: boolean }>("seed_ranks", {
@@ -592,6 +625,7 @@ export default function App() {
     const entry = activeCatalogEntry;
     if (!entry || !hasMore || loadingMore.current || metaBusy) return;
     loadingMore.current = true;
+    const load = catalogLoad.current;
     try {
       const page = await invoke<MetaPreview[]>("addon_catalog", {
         baseUrl: entry.base_url,
@@ -605,20 +639,17 @@ export default function App() {
       });
       const known = new Set(metas.map((m) => `${m.type}-${m.id}`));
       const fresh = page.filter((m) => !known.has(`${m.type}-${m.id}`));
-      const load = catalogLoad.current;
-      setMoreBusy(true);
-      await awaitSeeds(load, fresh);
-      setMoreBusy(false);
       if (catalogLoad.current !== load) return;
+      // Their seeders are asked for as they come on screen.
       setMetas((current) => [...current, ...fresh]);
       setHasMore(fresh.length > 0);
-      followSeeds(catalogLoad.current, fresh);
     } catch {
       setHasMore(false);
     } finally {
       loadingMore.current = false;
     }
-  }, [activeCatalogEntry, awaitSeeds, filters, followSeeds, genre, hasMore, metaBusy, metas, sort]);
+  }, [activeCatalogEntry, filters, genre, hasMore, metaBusy, metas, sort]);
+
 
   useEffect(() => {
     const sentinel = sentinelRef.current;
@@ -908,6 +939,35 @@ export default function App() {
     [addons],
   );
   hasStreamAddonRef.current = hasStreamAddon;
+
+  // Posters coming on screen (or about to): ask for their seeders.
+  useEffect(() => {
+    if (metaBusy || !hasStreamAddon) return;
+    let timer = 0;
+    const fresh = new Set<string>();
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          const id = (entry.target as HTMLElement).dataset.seedId;
+          if (entry.isIntersecting && id && !seedWanted.current.has(id)) fresh.add(id);
+        }
+        if (fresh.size === 0) return;
+        window.clearTimeout(timer);
+        timer = window.setTimeout(() => {
+          const shown = metasRef.current.filter((m) => fresh.has(m.id));
+          fresh.clear();
+          if (shown.length) followSeeds(catalogLoad.current, shown);
+        }, 150);
+      },
+      // A little ahead of scrolling, so dots are usually in on arrival.
+      { rootMargin: "300px 0px" },
+    );
+    document.querySelectorAll<HTMLElement>(".poster[data-seed-id]").forEach((el) => observer.observe(el));
+    return () => {
+      window.clearTimeout(timer);
+      observer.disconnect();
+    };
+  }, [metas, metaBusy, hasStreamAddon, followSeeds]);
 
   // Stream add-ons added or removed: the open show's sources are out of
   // date, so ask again.
@@ -1325,10 +1385,14 @@ export default function App() {
                         <button
                           key={`${meta.type}-${meta.id}`}
                           className="poster"
+                          data-seed-id={meta.id}
                           onClick={() => openMeta(meta)}
                           title={meta.name}
                         >
                           <PosterArt name={meta.name} poster={meta.poster} />
+                          {hasStreamAddon && !seedRanks[meta.id] && seedsPending.has(meta.id) && (
+                            <span className="seed-badge loading" aria-label="Checking seeders" />
+                          )}
                           {hasStreamAddon && seedRanks[meta.id] && (() => {
                             const dot = seedDot(seedRanks[meta.id]);
                             return (
@@ -1346,16 +1410,6 @@ export default function App() {
                         </button>
                       ))}
 
-                      {/* The next titles, until their seeders are in. */}
-                      {!metaBusy &&
-                        moreBusy &&
-                        Array.from({ length: 6 }, (_, i) => (
-                          <div key={`more-${i}`} className="poster skeleton-poster">
-                            <span className="skeleton-art" />
-                            <span className="skeleton-line" />
-                            <span className="skeleton-line short" />
-                          </div>
-                        ))}
                       {!metaBusy && metas.length === 0 && catalogBuilding && (
                         <div className="empty">
                           <div className="empty-mark">
@@ -1374,7 +1428,7 @@ export default function App() {
                       )}
                     </section>
                     <div ref={sentinelRef} className="grid-sentinel">
-                      {hasMore && metas.length > 0 && !moreBusy && <span className="muted">Loading more…</span>}
+                      {hasMore && metas.length > 0 && <span className="muted">Loading more…</span>}
                     </div>
                   </>
               </>

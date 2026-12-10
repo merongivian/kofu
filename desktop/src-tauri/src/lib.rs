@@ -353,8 +353,8 @@ const CATALOG_BUILDING: &str = "catalog-building";
 /// checking more takes too long.
 const SEEDS_TITLES: usize = 20;
 
-/// A Japanese catalog sorted by seeders: its most popular titles only
-/// ([`SEEDS_TITLES`]), checked against the stream add-ons in the background
+/// A Japanese catalog sorted by seeders: its most popular recent titles
+/// only ([`SEEDS_TITLES`]), checked against the stream add-ons in the background
 /// and ordered by what's known so far. `run` is the page's Seeds sort: a new
 /// one checks afresh, the same one (the page refreshing while checks go on)
 /// just reads what's found. No further pages.
@@ -369,7 +369,8 @@ async fn japan_by_seeds(
     if skip > 0 {
         return Ok(Vec::new());
     }
-    let page = state.japan.catalog(id, search, genre, None, skip).await;
+    // "Seeds": the most popular recent titles, sorted below.
+    let page = state.japan.catalog(id, search, genre, Some("Seeds"), skip).await;
     if page.is_empty() && skip == 0 && search.is_none() && state.japan.is_building().await {
         return Err(CATALOG_BUILDING.to_string());
     }
@@ -399,28 +400,20 @@ async fn sort_page_by_seeds(state: &AppState, mut page: Vec<MetaPreview>, run: u
     page
 }
 
-/// A show's names in every language (original, English, translations…), to
-/// tell its releases from other shows' an add-on filed under it. The show
-/// id: an episode's `tt…:season:episode` is cut to `tt…`. Anime (Kitsu ids)
-/// isn't filtered: its id matching is reliable and its releases go by many
-/// nicknames. Empty when unknown (nothing gets filtered).
-async fn show_names(state: &AppState, ty: &str, id: &str) -> Vec<String> {
-    if !id.starts_with("tt") {
-        return Vec::new();
-    }
-    let show = id.split(':').next().unwrap_or(id);
-    let ty = if id.contains(':') { "series" } else { ty };
-    state.japan.names(ty, show).await
-}
-
-/// Titles for a seeders check, with their names (looked up only for those
-/// `run` hasn't asked about yet: the page asks again every few seconds).
+/// Titles for a seeders check, with their names and, for a series, the
+/// episode to check (looked up only for those `run` hasn't asked about
+/// yet: the page asks again every few seconds).
 async fn seed_titles(state: &AppState, run: u64, titles: Vec<(String, String)>) -> Vec<jp_tv_core::seeds::Title> {
     let ids: Vec<String> = titles.iter().map(|(_, id)| id.clone()).collect();
     let new = state.seeds.not_asked(run, &ids).await;
     let lookups = titles.into_iter().filter(|(_, id)| new.contains(id)).map(|(ty, id)| async move {
-        let names = show_names(state, &ty, &id).await;
-        jp_tv_core::seeds::Title { ty, id, names }
+        // Names to tell its releases from other shows' an add-on filed
+        // under it. IMDb ids only: anime (Kitsu) isn't filtered (its id
+        // matching is reliable, its releases go by many nicknames) and goes
+        // by its first episode.
+        let (names, episode) =
+            if id.starts_with("tt") { state.japan.names_and_sample(&ty, &id).await } else { Default::default() };
+        jp_tv_core::seeds::Title { ty, id, names, episode }
     });
     futures_util::future::join_all(lookups).await
 }
@@ -798,6 +791,13 @@ async fn addon_streams(
         }
     }
 
+    // Every add-on answered (none failed): its poster's dot, if the list
+    // shown hasn't asked about it yet. The poster's id: a show's, not its
+    // episode's (`tt…`, `kitsu:…`).
+    if errors.is_empty() {
+        let poster = id.splitn(3, ':').take(if id.starts_with("kitsu:") { 2 } else { 1 }).collect::<Vec<_>>().join(":");
+        state.seeds.offer(&poster, &streams).await;
+    }
     Ok(StreamResults { streams: order_streams(streams), errors })
 }
 

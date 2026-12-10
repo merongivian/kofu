@@ -4,9 +4,12 @@
 //! about the titles a list shows, a few at a time, in the background. A list
 //! (one catalog, sort and filters, as loaded) is a "run": scrolling adds
 //! titles to it; a new list starts a new run. Nothing is kept beyond the
-//! run: the next list asks again, so counts are always current. A series counts by
-//! its first episode. A title's count is the best-seeded release with
-//! Japanese audio, which is what the player lists, and a title with a
+//! run: the next list asks again, so counts are always current. A title's
+//! count is its best-seeded release with Japanese audio (what the player
+//! lists): for a series, for one episode in the middle of its first season
+//! (see [`sample_episode`]; season and complete packs show up there too).
+//! One request per title and add-on: more (say, one per season) soon has
+//! add-ons refusing. A title with a
 //! working direct link (no torrent needed) ranks above every seeded one.
 //! Add-ons that give neither seeders nor direct links are left out of the
 //! rest of the run after a few answers.
@@ -25,8 +28,18 @@ use crate::release::Audio;
 /// count nor a direct link before an add-on is left out: it only slows
 /// checking down.
 const NO_SEEDS_AFTER: u32 = 5;
-/// Give up on one title's answer after this.
-const TIMEOUT: Duration = Duration::from_secs(25);
+/// Titles each add-on is asked about at the start of a run, all add-ons at
+/// once, to learn which give seeders (or direct links). After that a title
+/// asks one add-on at a time (see [`Seeds::plan`]): add-ons limit how often
+/// they're asked (some to a hundred requests, then one a minute, for a
+/// whole household), and playing needs those requests more than the dots.
+const LEARN: u32 = 3;
+/// Seeders requests per add-on: up to this many at once (a screenful of
+/// posters, or a Seeds sort's titles), then [`PACE`] apart, so scrolling
+/// through long lists doesn't fire bursts at an add-on. Playing doesn't go
+/// through this: it isn't slowed down by it.
+const BURST: f64 = 20.0;
+const PACE: Duration = Duration::from_secs(1);
 /// Give up on one add-on's answer after this. It includes waiting for a
 /// turn (each add-on takes a few requests at a time), so not short: a
 /// title shows as soon as any add-on reports seeders anyway.
@@ -40,6 +53,9 @@ pub struct Title {
     pub ty: String,
     pub id: String,
     pub names: Vec<String>,
+    /// A series' episode to check, (season, episode) (see
+    /// [`sample_episode`]); none: its first episode.
+    pub episode: Option<(u32, u32)>,
 }
 
 /// What a title is ranked by in the Seeds sort (and its dot shows).
@@ -57,6 +73,21 @@ pub struct Progress {
     pub total: usize,
 }
 
+/// How an add-on's answers went in a run.
+#[derive(Debug, Default, Clone, Copy)]
+struct Record {
+    /// Titles it was asked about at the start (see [`LEARN`]).
+    learning: u32,
+    /// Answers (even empty or too slow ones, not failures).
+    answers: u32,
+    /// Answers with something to rank by (seeders or a direct link).
+    useful: u32,
+    /// Answers with seeders.
+    seeded: u32,
+    /// Answers with a working direct link.
+    direct: u32,
+}
+
 /// One list's checks.
 #[derive(Default)]
 struct Run {
@@ -64,15 +95,17 @@ struct Run {
     ranks: HashMap<String, Rank>,
     /// Titles asked about (checked or waiting).
     queued: std::collections::HashSet<String>,
-    /// Per add-on: answers (even empty or too slow ones), and how many gave
-    /// something to rank by (seeders or a direct link).
-    useful_answers: HashMap<String, (u32, u32)>,
+    /// Per add-on (base URL): how its answers went.
+    records: HashMap<String, Record>,
     progress: Progress,
 }
 
 #[derive(Default)]
 pub struct Seeds {
     run: RwLock<Run>,
+    /// Per add-on (base URL): requests it can take now (see [`BURST`]), as
+    /// of when. Below zero: requests waiting for their turn.
+    turns: std::sync::Mutex<HashMap<String, (f64, tokio::time::Instant)>>,
 }
 
 fn stream_addons(installed: &[InstalledAddon]) -> Vec<InstalledAddon> {
@@ -133,26 +166,25 @@ impl Seeds {
     async fn drain(self: Arc<Self>, run: u64, titles: Vec<Title>, addons: Vec<InstalledAddon>) {
         let addons = Arc::new(addons);
         let mut tasks = tokio::task::JoinSet::new();
-        for Title { ty, id, names } in titles {
+        for Title { ty, id, names, episode } in titles {
             let (this, addons) = (self.clone(), addons.clone());
             tasks.spawn(async move {
                 if this.run.read().await.id != run {
                     return; // a newer run started: stop asking for this one
                 }
-                let asked = this.asked(run, &addons).await;
-                let rank = tokio::time::timeout(TIMEOUT, this.rank(run, &asked, &ty, &id, &names)).await;
+                let rank = this.rank(run, &addons, &ty, &id, &names, episode).await;
                 let mut current = this.run.write().await;
                 if current.id != run {
                     return;
                 }
                 match rank {
-                    Ok(Some(rank)) => {
+                    Some(rank) => {
                         current.ranks.insert(id, rank);
                     }
                     // No add-on could answer (paused, offline, too slow): not
                     // "nothing found". Left unranked, and asked again the next
                     // time the list checks in.
-                    _ => {
+                    None => {
                         current.queued.remove(&id);
                     }
                 }
@@ -164,6 +196,23 @@ impl Seeds {
             });
         }
         while tasks.join_next().await.is_some() {}
+    }
+
+    /// A title's sources, fetched anyway (its page opened): its dot for the
+    /// current list, when that hasn't asked about it, so it needn't ask.
+    /// `id` is the poster's (a show's, not an episode's); `streams` already
+    /// without dead links and other shows' releases.
+    pub async fn offer(&self, id: &str, streams: &[crate::addons::StreamResult]) {
+        let mut current = self.run.write().await;
+        if current.id == 0 || !current.queued.insert(id.to_string()) {
+            return;
+        }
+        let japanese = || streams.iter().filter(|s| s.audio != Audio::Other);
+        let rank = Rank {
+            direct: japanese().any(|s| s.kind == StreamKind::Url),
+            seeds: japanese().filter(|s| s.kind == StreamKind::Torrent).filter_map(|s| s.seeders).max().unwrap_or(0),
+        };
+        current.ranks.insert(id.to_string(), rank);
     }
 
     /// Which of `ids` `run` hasn't been asked about yet (all, for a new run).
@@ -182,41 +231,99 @@ impl Seeds {
         self.run.read().await.progress.clone()
     }
 
-    /// The add-ons worth asking: not those that keep answering with nothing
-    /// to rank by.
-    async fn asked(&self, run: u64, addons: &[InstalledAddon]) -> Vec<InstalledAddon> {
-        let current = self.run.read().await;
-        if current.id != run {
-            return Vec::new();
+    /// Wait for `addon`'s turn (see [`BURST`]). False when `run` was replaced
+    /// meanwhile: the request isn't made (and its turn goes back).
+    async fn turn(&self, run: u64, addon: &str) -> bool {
+        let wait = {
+            let mut turns = self.turns.lock().unwrap();
+            let now = tokio::time::Instant::now();
+            let (left, at) = turns.entry(addon.to_string()).or_insert((BURST, now));
+            *left = (*left + now.duration_since(*at).as_secs_f64() / PACE.as_secs_f64()).min(BURST) - 1.0;
+            *at = now;
+            if *left >= 0.0 { Duration::ZERO } else { PACE.mul_f64(-*left) }
+        };
+        if wait.is_zero() {
+            return true;
         }
-        addons
-            .iter()
-            .filter(|a| {
-                current.useful_answers.get(&a.base_url).is_none_or(|(all, useful)| *all < NO_SEEDS_AFTER || *useful > 0)
-            })
-            .cloned()
-            .collect()
+        tokio::time::sleep(wait).await;
+        if self.run.read().await.id == run {
+            return true;
+        }
+        if let Some((left, _)) = self.turns.lock().unwrap().get_mut(addon) {
+            *left += 1.0;
+        }
+        false
     }
 
-    /// The best-seeded Japanese-audio torrent any add-on has for the title
-    /// (its first episode for a series), and whether one has a working
-    /// direct link. `None` when no add-on answered at all.
-    async fn rank(&self, run: u64, addons: &[InstalledAddon], ty: &str, id: &str, names: &[String]) -> Option<Rank> {
+    /// Which add-ons to ask about a title, of those worth asking (not those
+    /// that keep answering with nothing to rank by): `together` at once (any
+    /// still being learned about, see [`LEARN`], and those with direct links,
+    /// so those keep ranking first), then `one_by_one`: the rest, the one
+    /// with seeders most often first, each asked only when those before it
+    /// answered without seeders. The torrent add-ons mostly list the same
+    /// torrents: one answer with seeders is enough for a dot. One that
+    /// refuses (rate limits) or is too slow doesn't pass the title on: the
+    /// next ones' requests are worth more for playing than for a dot (the
+    /// title just shows none until asked again).
+    async fn plan(&self, run: u64, addons: &[InstalledAddon]) -> (Vec<InstalledAddon>, Vec<InstalledAddon>) {
+        let mut current = self.run.write().await;
+        if current.id != run {
+            return Default::default();
+        }
+        let mut together = Vec::new();
+        let mut one_by_one = Vec::new();
+        for addon in addons {
+            let record = current.records.entry(addon.base_url.clone()).or_default();
+            if record.answers >= NO_SEEDS_AFTER && record.useful == 0 {
+                continue;
+            }
+            if record.learning < LEARN {
+                record.learning += 1;
+                together.push(addon.clone());
+            } else if record.direct > 0 {
+                together.push(addon.clone());
+            } else {
+                one_by_one.push((record.seeded, addon.clone()));
+            }
+        }
+        // Stable: ties keep the installed order.
+        one_by_one.sort_by_key(|(seeded, _)| std::cmp::Reverse(*seeded));
+        (together, one_by_one.into_iter().map(|(_, addon)| addon).collect())
+    }
+
+    /// The best-seeded Japanese-audio torrent the add-ons asked (see
+    /// [`Self::plan`]) have for the title (for a series, `episode`, else its
+    /// first), and whether one has a working direct link. `None` when no
+    /// add-on answered at all.
+    async fn rank(
+        &self,
+        run: u64,
+        addons: &[InstalledAddon],
+        ty: &str,
+        id: &str,
+        names: &[String],
+        episode: Option<(u32, u32)>,
+    ) -> Option<Rank> {
         use futures_util::StreamExt;
         // Episode ids: `tt…:season:episode`; anime (Kitsu) `kitsu:…:episode`,
         // or the bare id for an anime film.
         let stream_ids: Vec<String> = match ty {
-            "series" => vec![format!("{id}:1:1")],
+            "series" => {
+                let (season, number) = episode.unwrap_or((1, 1));
+                vec![format!("{id}:{season}:{number}")]
+            }
             "anime" => vec![format!("{id}:1"), id.to_string()],
             _ => vec![id.to_string()],
         };
-        let ask = |addon: &InstalledAddon| {
+        let ask = |addon: InstalledAddon| {
             let stream_ids = stream_ids.clone();
-            let addon = addon.clone();
             async move {
                 // The next id only when the one before found nothing.
                 let mut last = None;
                 for stream_id in &stream_ids {
+                    if !self.turn(run, &addon.base_url).await {
+                        return (addon.base_url.clone(), Answer::Failed);
+                    }
                     last = tokio::time::timeout(ADDON_TIMEOUT, addons::fetch_streams(&addon, ty, stream_id)).await.ok();
                     if !matches!(&last, Some(Ok(found)) if found.is_empty()) {
                         break;
@@ -234,28 +341,48 @@ impl Seeds {
                 (addon.base_url.clone(), answer)
             }
         };
-        // Answers as they come, from whichever add-ons are installed: the
-        // title shows as soon as one has seeders or a working direct link; a
-        // slow or blocked add-on can't hold the others back. "Nothing found"
-        // needs an actual answer saying so: a failure or a timeout is no
-        // answer (the title is then asked again later).
-        let mut answers: futures_util::stream::FuturesUnordered<_> = addons.iter().map(ask).collect();
+        // Answers as they come: the title shows as soon as one has seeders
+        // or a working direct link; a slow or blocked add-on can't hold the
+        // others back (the next one is asked instead). "Nothing found" needs
+        // an actual answer saying so: a failure or a timeout is no answer
+        // (the title is then asked again later).
+        let (together, one_by_one) = self.plan(run, addons).await;
+        let mut one_by_one = one_by_one.into_iter();
+        let mut answers: futures_util::stream::FuturesUnordered<_> = together.into_iter().map(ask).collect();
+        // The one-by-one add-on being asked, if any.
+        let mut asking: Option<String> = None;
+        if let Some(addon) = one_by_one.next() {
+            asking = Some(addon.base_url.clone());
+            answers.push(ask(addon));
+        }
         let mut rank: Option<Rank> = None;
         while let Some((addon, answer)) = answers.next().await {
+            if asking.as_deref() == Some(addon.as_str()) {
+                asking = None;
+                // "Nothing" passes it on; a refusal or no answer doesn't.
+                let nothing = matches!(&answer, Answer::Got((_, found)) if found.seeds == 0);
+                if nothing {
+                    if let Some(next) = one_by_one.next() {
+                        asking = Some(next.base_url.clone());
+                        answers.push(ask(next));
+                    }
+                }
+            }
             {
                 let mut current = self.run.write().await;
                 if current.id == run {
                     // Too slow counts against an add-on (like an answer with
                     // nothing to rank by); a failure doesn't.
-                    let useful = match &answer {
-                        Answer::Got((useful, _)) => Some(*useful),
-                        Answer::TooSlow => Some(false),
-                        Answer::Failed => None,
-                    };
-                    if let Some(useful) = useful {
-                        let tally = current.useful_answers.entry(addon).or_default();
-                        tally.0 += 1;
-                        tally.1 += u32::from(useful);
+                    let record = current.records.entry(addon).or_default();
+                    match &answer {
+                        Answer::Got((useful, found)) => {
+                            record.answers += 1;
+                            record.useful += u32::from(*useful);
+                            record.seeded += u32::from(found.seeds > 0);
+                            record.direct += u32::from(found.direct);
+                        }
+                        Answer::TooSlow => record.answers += 1,
+                        Answer::Failed => {}
                     }
                 }
             }
@@ -344,6 +471,22 @@ async fn what_it_has(streams: &[crate::addons::StreamResult]) -> (bool, Rank) {
 }
 
 
+/// The episode a series' seeders are checked on, (season, episode): the
+/// middle of its first season (of the episodes aired so far, while that's
+/// still airing). The middle shows what a typical episode has (first
+/// episodes are often the most downloaded), and add-ons list the season and
+/// complete packs holding it too. `seasons`: (number, episode count);
+/// `last_aired`: (season, episode). None when unknown or nothing aired.
+pub fn sample_episode(seasons: &[(u32, u32)], last_aired: Option<(u32, u32)>) -> Option<(u32, u32)> {
+    let (last_season, last_episode) = last_aired?;
+    let aired = match last_season {
+        0 => return None,
+        1 => last_episode,
+        _ => seasons.iter().find(|(season, _)| *season == 1)?.1,
+    };
+    (aired > 0).then(|| (1, aired.div_ceil(2)))
+}
+
 /// Order titles for the Seeds sort: those with a direct link first (by
 /// seeds among them), then by seeds, most first; titles not checked yet
 /// keep their order after them, and titles with nothing go last.
@@ -420,7 +563,7 @@ mod tests {
         let refusing = fake_addon(None).await;
         let seeds = Seeds::new();
         let started = std::time::Instant::now();
-        seeds.check(1, vec![Title { ty: "movie".into(), id: "tt1".into(), names: Vec::new() }], vec![fast, refusing]).await;
+        seeds.check(1, vec![Title { ty: "movie".into(), id: "tt1".into(), names: Vec::new(), ..Default::default() }], vec![fast, refusing]).await;
         loop {
             if seeds.ranks(1).await.contains_key("tt1") || started.elapsed() > Duration::from_secs(10) {
                 break;
@@ -438,7 +581,7 @@ mod tests {
         let empty = fake_addon_after(None, Duration::ZERO, true).await;
         let slow = fake_addon_after(Some(422), Duration::from_millis(800), false).await;
         let seeds = Seeds::new();
-        seeds.check(1, vec![Title { ty: "anime".into(), id: "kitsu:1".into(), names: Vec::new() }], vec![empty, slow]).await;
+        seeds.check(1, vec![Title { ty: "anime".into(), id: "kitsu:1".into(), names: Vec::new(), ..Default::default() }], vec![empty, slow]).await;
         seeds.wait(1, Duration::from_secs(10)).await;
         assert_eq!(seeds.ranks(1).await.get("kitsu:1"), Some(&Rank { direct: false, seeds: 422 }));
     }
@@ -449,13 +592,148 @@ mod tests {
         let addon = fake_addon(Some(18)).await; // its release is "Show 1080p"
         let seeds = Seeds::new();
         let names = vec!["水曜日のダウンタウン".to_string(), "Wednesday's Downtown".to_string()];
-        seeds.check(1, vec![Title { ty: "series".into(), id: "tt3".into(), names }], vec![addon.clone()]).await;
+        seeds.check(1, vec![Title { ty: "series".into(), id: "tt3".into(), names, ..Default::default() }], vec![addon.clone()]).await;
         seeds.wait(1, Duration::from_secs(10)).await;
         assert_eq!(seeds.ranks(1).await.get("tt3"), Some(&Rank { direct: false, seeds: 0 }));
         // The same answer for a show it does name: counted.
-        seeds.check(2, vec![Title { ty: "series".into(), id: "tt4".into(), names: vec!["Show".into()] }], vec![addon]).await;
+        seeds.check(2, vec![Title { ty: "series".into(), id: "tt4".into(), names: vec!["Show".into()], ..Default::default() }], vec![addon]).await;
         seeds.wait(2, Duration::from_secs(10)).await;
         assert_eq!(seeds.ranks(2).await.get("tt4"), Some(&Rank { direct: false, seeds: 18 }));
+    }
+
+    #[test]
+    fn a_series_is_checked_in_the_middle_of_its_first_season() {
+        let seasons = [(0, 5), (1, 12), (2, 13)];
+        assert_eq!(sample_episode(&seasons, Some((2, 4))), Some((1, 6)));
+        assert_eq!(sample_episode(&[(1, 13)], Some((2, 1))), Some((1, 7)));
+        // First season still airing (4 of 12 out): the middle of those.
+        assert_eq!(sample_episode(&[(1, 12)], Some((1, 4))), Some((1, 2)));
+        assert_eq!(sample_episode(&[(1, 8)], Some((1, 1))), Some((1, 1)));
+        // Unknown, nothing aired, or only specials: none (episode 1 then).
+        assert_eq!(sample_episode(&seasons, None), None);
+        assert_eq!(sample_episode(&[(0, 3)], Some((0, 3))), None);
+    }
+
+    /// A series is asked about its sample episode.
+    #[tokio::test]
+    async fn a_series_is_asked_about_its_sample_episode() {
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        let manifest = serde_json::json!({
+            "id": "test.episode", "version": "1.0.0", "name": "Test",
+            "resources": ["stream"], "types": ["series"], "catalogs": []
+        });
+        // Only episode 6 of season 1 has a release.
+        let app = axum::Router::new()
+            .route("/manifest.json", get(move || async move { axum::Json(manifest) }))
+            .fallback(|uri: axum::http::Uri| async move {
+                let streams = if uri.path().replace("%3A", ":") == "/stream/series/tt7:1:6.json" {
+                    vec![serde_json::json!({ "infoHash": "0123456789abcdef0123456789abcdef01234567", "title": "Show 1080p\n👤 90 💾 1 GB" })]
+                } else {
+                    Vec::new()
+                };
+                axum::Json(serde_json::json!({ "streams": streams })).into_response()
+            });
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let addon = crate::addons::install(&format!("{base}/manifest.json")).await.unwrap();
+        let seeds = Seeds::new();
+        let title = Title { ty: "series".into(), id: "tt7".into(), episode: Some((1, 6)), ..Default::default() };
+        seeds.check(1, vec![title], vec![addon]).await;
+        seeds.wait(1, Duration::from_secs(10)).await;
+        assert_eq!(seeds.ranks(1).await.get("tt7"), Some(&Rank { direct: false, seeds: 90 }));
+    }
+
+    /// A fake add-on counting the stream requests it gets; its streams have
+    /// `seeders` (none: no streams).
+    async fn counting_addon(seeders: Option<u32>) -> (InstalledAddon, Arc<std::sync::atomic::AtomicUsize>) {
+        use axum::response::IntoResponse;
+        use axum::routing::get;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let asked = Arc::new(AtomicUsize::new(0));
+        let counter = asked.clone();
+        let manifest = serde_json::json!({
+            "id": "test.counting", "version": "1.0.0", "name": "Test",
+            "resources": ["stream"], "types": ["movie"], "catalogs": []
+        });
+        let app = axum::Router::new().route("/manifest.json", get(move || async move { axum::Json(manifest) })).fallback(
+            move || {
+                let counter = counter.clone();
+                async move {
+                    counter.fetch_add(1, Ordering::SeqCst);
+                    let streams = seeders.map_or(Vec::new(), |n| {
+                        vec![serde_json::json!({ "infoHash": "0123456789abcdef0123456789abcdef01234567", "title": format!("Show 1080p\n👤 {n} 💾 1 GB") })]
+                    });
+                    axum::Json(serde_json::json!({ "streams": streams })).into_response()
+                }
+            },
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        (crate::addons::install(&format!("{base}/manifest.json")).await.unwrap(), asked)
+    }
+
+    /// After the first few titles, a title asks one add-on at a time: the
+    /// next only when the ones before had no seeders.
+    #[tokio::test]
+    async fn one_addon_with_seeders_is_enough() {
+        use std::sync::atomic::Ordering;
+        let (first, first_asked) = counting_addon(Some(50)).await;
+        let (second, second_asked) = counting_addon(Some(80)).await;
+        let seeds = Seeds::new();
+        let titles: Vec<Title> =
+            (1..=8).map(|n| Title { ty: "movie".into(), id: format!("tt{n}"), ..Default::default() }).collect();
+        seeds.check(1, titles, vec![first, second]).await;
+        seeds.wait(1, Duration::from_secs(10)).await;
+        assert_eq!(first_asked.load(Ordering::SeqCst), 8);
+        assert_eq!(second_asked.load(Ordering::SeqCst), LEARN as usize);
+        assert_eq!(seeds.ranks(1).await.len(), 8);
+
+        // The first has nothing: the second is asked too.
+        let (empty, empty_asked) = counting_addon(None).await;
+        let (seeded, seeded_asked) = counting_addon(Some(9)).await;
+        let titles: Vec<Title> =
+            (1..=4).map(|n| Title { ty: "movie".into(), id: format!("tt{n}"), ..Default::default() }).collect();
+        seeds.check(2, titles, vec![empty, seeded]).await;
+        seeds.wait(2, Duration::from_secs(10)).await;
+        assert_eq!((empty_asked.load(Ordering::SeqCst), seeded_asked.load(Ordering::SeqCst)), (4, 4));
+        assert_eq!(seeds.ranks(2).await.get("tt4"), Some(&Rank { direct: false, seeds: 9 }));
+    }
+
+    /// An add-on that refuses (rate limits) doesn't pass titles on to the
+    /// next one: their requests are kept for playing.
+    #[tokio::test]
+    async fn a_refusal_does_not_spend_the_next_addons_requests() {
+        use std::sync::atomic::Ordering;
+        let refusing = fake_addon(None).await; // "too many requests"
+        let (seeded, seeded_asked) = counting_addon(Some(30)).await;
+        let seeds = Seeds::new();
+        let titles: Vec<Title> =
+            (1..=6).map(|n| Title { ty: "movie".into(), id: format!("tt{n}"), ..Default::default() }).collect();
+        seeds.check(1, titles, vec![refusing, seeded]).await;
+        seeds.wait(1, Duration::from_secs(30)).await;
+        // Only the first few, asked of every add-on to learn about them.
+        assert_eq!(seeded_asked.load(Ordering::SeqCst), LEARN as usize);
+        assert_eq!(seeds.ranks(1).await.len(), LEARN as usize);
+    }
+
+    /// Past a burst, an add-on's seeders requests are spaced out.
+    #[tokio::test]
+    async fn requests_past_a_burst_wait_their_turn() {
+        let seeds = Seeds::default();
+        for _ in 0..BURST as usize {
+            assert!(seeds.turn(0, "a").await);
+        }
+        let started = tokio::time::Instant::now();
+        assert!(seeds.turn(0, "a").await);
+        let waited = started.elapsed();
+        assert!(waited >= PACE.mul_f64(0.9) && waited < PACE * 2, "waited {waited:?}");
+        // Another add-on has its own turns.
+        let started = tokio::time::Instant::now();
+        assert!(seeds.turn(0, "b").await);
+        assert!(started.elapsed() < Duration::from_millis(50));
     }
 
     /// A stream with no release name at all can't be judged: kept.
@@ -489,7 +767,7 @@ mod tests {
     async fn no_answer_is_not_nothing_found() {
         let refusing = fake_addon(None).await;
         let seeds = Seeds::new();
-        seeds.check(1, vec![Title { ty: "movie".into(), id: "tt9".into(), names: Vec::new() }], vec![refusing]).await;
+        seeds.check(1, vec![Title { ty: "movie".into(), id: "tt9".into(), names: Vec::new(), ..Default::default() }], vec![refusing]).await;
         seeds.wait(1, Duration::from_secs(15)).await;
         assert_eq!(seeds.ranks(1).await.get("tt9"), None);
     }
@@ -500,7 +778,7 @@ mod tests {
         let seeds = Seeds::new();
         seeds.run.write().await.ranks.insert("tt1".into(), Rank { direct: false, seeds: 9 });
         assert_eq!(seeds.ranks(0).await.len(), 1);
-        seeds.check(1, vec![Title { ty: "series".into(), id: "tt2".into(), names: Vec::new() }], Vec::new()).await;
+        seeds.check(1, vec![Title { ty: "series".into(), id: "tt2".into(), names: Vec::new(), ..Default::default() }], Vec::new()).await;
         assert!(seeds.ranks(0).await.is_empty(), "old run's results dropped");
         assert!(seeds.ranks(1).await.is_empty());
         assert!(!seeds.progress().await.running, "no stream add-ons: nothing to check");

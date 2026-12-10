@@ -649,10 +649,15 @@ const PER_ADDON: usize = 3;
 /// the add-on: most limits are on short bursts.
 const BURST_RETRIES: u32 = 2;
 
-/// An add-on, as far as limits go: its host (configured variants of one
-/// add-on share a server, and its limits).
+/// An add-on, as far as limits go: its server, host and port (configured
+/// variants of one add-on share a server, and its limits).
 fn host_of(url: &str) -> String {
-    reqwest::Url::parse(url).ok().and_then(|u| u.host_str().map(str::to_lowercase)).unwrap_or_else(|| url.to_string())
+    let Ok(parsed) = reqwest::Url::parse(url) else { return url.to_string() };
+    match (parsed.host_str(), parsed.port()) {
+        (Some(host), Some(port)) => format!("{}:{port}", host.to_lowercase()),
+        (Some(host), None) => host.to_lowercase(),
+        _ => url.to_string(),
+    }
 }
 
 /// Add-ons that answered "too many requests" (or "busy, retry later"), and

@@ -290,6 +290,12 @@ impl Tmdb {
     /// "La città incantata"…). To recognise its releases, which are often
     /// named in the uploader's language (and many keep the Japanese audio).
     pub async fn names(&self, kind: Kind, tmdb: u64) -> Result<Vec<String>> {
+        Ok(self.names_and_seasons(kind, tmdb).await?.names)
+    }
+
+    /// A title's names (as [`Tmdb::names`]) and, for a series, its seasons
+    /// and latest aired episode, from one request.
+    pub async fn names_and_seasons(&self, kind: Kind, tmdb: u64) -> Result<NamesAndSeasons> {
         let body = self
             .get(
                 &format!("/{}/{tmdb}", kind.path()),
@@ -309,7 +315,16 @@ impl Tmdb {
                 names.push(title);
             }
         }
-        Ok(names)
+        let number = |v: &Value| v.as_u64().and_then(|n| u32::try_from(n).ok());
+        let seasons = body["seasons"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|s| Some((number(&s["season_number"])?, number(&s["episode_count"])?)))
+            .collect();
+        let last = &body["last_episode_to_air"];
+        let last_aired = number(&last["season_number"]).zip(number(&last["episode_number"]));
+        Ok(NamesAndSeasons { names, seasons, last_aired })
     }
 
     pub async fn providers(&self, kind: Kind, tmdb: u64, country: &str) -> Result<Vec<u64>> {
@@ -333,6 +348,16 @@ impl Tmdb {
             videos: Vec::new(),
         })
     }
+}
+
+/// See [`Tmdb::names_and_seasons`].
+#[derive(Debug, Clone, Default)]
+pub struct NamesAndSeasons {
+    pub names: Vec<String>,
+    /// (season number, episode count); season 0 is specials.
+    pub seasons: Vec<(u32, u32)>,
+    /// (season, episode) of the latest episode aired.
+    pub last_aired: Option<(u32, u32)>,
 }
 
 fn text(value: &Value) -> Option<String> {
