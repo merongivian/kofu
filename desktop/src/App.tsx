@@ -191,6 +191,24 @@ function seedDot(rank: SeedRank): { level: string; text: string; title: string }
  * stuck add-on mustn't hold the list back; late dots fill in after). */
 const SEEDS_WAIT_MS = 12_000;
 
+/** Streams from a build's extra sources (found by the show's names; none
+ * in the public build) have add-on ids starting with this. */
+const EXTRA_SOURCE_PREFIX = "extra:";
+
+/** A stream id's show: `tt1:2:3` → `tt1`, `tvmaze:7:2026:19` → `tvmaze:7`. */
+function showId(id: string): string {
+  const parts = /^(kitsu|tvmaze|tmdb):/.test(id) ? 2 : 1;
+  return id.split(":").slice(0, parts).join(":");
+}
+
+/** A poster whose sources come mostly from extra sources: shows no add-on
+ * knows (no IMDb/Kitsu id: only extra sources find them, by name; listed
+ * only in builds that have some), or ones opened whose sources were mostly
+ * theirs. */
+function foundByName(id: string, opened: Set<string>): boolean {
+  return !/^(tt|kitsu:)/.test(id) || opened.has(id);
+}
+
 /** About how many posters fit on screen (the grid's columns times the rows
  * the window shows): the ones whose seeders a list waits for. */
 function postersOnScreen(): number {
@@ -271,6 +289,9 @@ export default function App() {
   const sentinelRef = useRef<HTMLDivElement>(null);
   const [searchPage, setSearchPage] = useState<{ query: string; groups: SearchGroup[] | null } | null>(null);
   const [selected, setSelected] = useState<MetaPreview | null>(null);
+  /** Shows of the list whose opened sources came mostly from extra sources
+   * (their posters get tinted). This list only. */
+  const [foundByNameShows, setFoundByNameShows] = useState<Set<string>>(new Set());
   const [streams, setStreams] = useState<StreamResult[]>([]);
   const [streamErrors, setStreamErrors] = useState<string[]>([]);
   const [streamBusy, setStreamBusy] = useState(false);
@@ -418,6 +439,7 @@ export default function App() {
       setSeedRanks({});
       seedWanted.current = new Set();
       setSeedsPending(new Set());
+      setFoundByNameShows(new Set());
       if (!entry) {
         setMetas([]);
         setCatalogBuilding(false);
@@ -569,7 +591,8 @@ export default function App() {
    * per list; a newer list ends it. */
   const followSeeds = useCallback(async (load: number, shown: MetaPreview[]) => {
     for (const m of shown) seedWanted.current.add(m.id);
-    const checkable = shown.filter((m) => m.id.startsWith("tt") || m.id.startsWith("kitsu:"));
+    // Any title: the app checks those it can (see `seedable`).
+    const checkable = shown;
     setSeedsPending((current) => new Set([...current, ...checkable.map((m) => m.id)]));
     seedsAdded.current += 1;
     if (seedsFollowed.current === load) {
@@ -605,7 +628,7 @@ export default function App() {
    * Skipped without stream add-ons (nothing to check). */
   const awaitSeeds = useCallback(async (load: number, titles: MetaPreview[]) => {
     if (!hasStreamAddonRef.current) return;
-    const checkable = titles.filter((m) => m.id.startsWith("tt") || m.id.startsWith("kitsu:"));
+    const checkable = titles;
     if (checkable.length === 0) return;
     for (const m of checkable) seedWanted.current.add(m.id);
     const until = Date.now() + SEEDS_WAIT_MS;
@@ -784,6 +807,15 @@ export default function App() {
       if (request !== streamsRequest.current) return;
       setStreams(result.streams);
       setStreamErrors(result.errors);
+      // Tint the show's poster when most sources came from extra sources.
+      const fromSearch = result.streams.filter((s) => s.addon_id.startsWith(EXTRA_SOURCE_PREFIX)).length;
+      const show = showId(id);
+      setFoundByNameShows((current) => {
+        const next = new Set(current);
+        if (fromSearch > 0 && fromSearch * 2 > result.streams.length) next.add(show);
+        else next.delete(show);
+        return next;
+      });
     } catch (err) {
       if (request === streamsRequest.current) setError(String(err));
     } finally {
@@ -1384,7 +1416,7 @@ export default function App() {
                       {!metaBusy && metas.map((meta) => (
                         <button
                           key={`${meta.type}-${meta.id}`}
-                          className="poster"
+                          className={`poster${foundByName(meta.id, foundByNameShows) ? " found-by-name" : ""}`}
                           data-seed-id={meta.id}
                           onClick={() => openMeta(meta)}
                           title={meta.name}

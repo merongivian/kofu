@@ -22,3 +22,6 @@ Thumbs.db
 
 # Built overlay script for streaming pages (npm run build:overlay)
 desktop/src-tauri/overlay-dist/
+
+# A build's own extra sources (see crates/core/src/extra.rs): never published.
+/private/

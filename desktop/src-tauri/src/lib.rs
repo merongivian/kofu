@@ -386,7 +386,7 @@ async fn sort_page_by_seeds(state: &AppState, mut page: Vec<MetaPreview>, run: u
     // IMDb ids (Japanese catalogs) and Kitsu ids (anime): what add-ons know.
     let titles = page
         .iter()
-        .filter(|m| m.id.starts_with("tt") || m.id.starts_with("kitsu:"))
+        .filter(|m| seedable(&m.id))
         .map(|m| (m.ty.clone(), m.id.clone()))
         .collect();
     let titles = seed_titles(state, run, titles).await;
@@ -400,6 +400,12 @@ async fn sort_page_by_seeds(state: &AppState, mut page: Vec<MetaPreview>, run: u
     page
 }
 
+/// Titles whose seeders can be checked: those the stream add-ons know (IMDb
+/// and Kitsu ids), and with a build's extra sources any (found by name).
+fn seedable(id: &str) -> bool {
+    id.starts_with("tt") || id.starts_with("kitsu:") || jp_tv_core::extra::available()
+}
+
 /// Titles for a seeders check, with their names and, for a series, the
 /// episode to check (looked up only for those `run` hasn't asked about
 /// yet: the page asks again every few seconds).
@@ -408,11 +414,17 @@ async fn seed_titles(state: &AppState, run: u64, titles: Vec<(String, String)>) 
     let new = state.seeds.not_asked(run, &ids).await;
     let lookups = titles.into_iter().filter(|(_, id)| new.contains(id)).map(|(ty, id)| async move {
         // Names to tell its releases from other shows' an add-on filed
-        // under it. IMDb ids only: anime (Kitsu) isn't filtered (its id
-        // matching is reliable, its releases go by many nicknames) and goes
-        // by its first episode.
-        let (names, episode) =
-            if id.starts_with("tt") { state.japan.names_and_sample(&ty, &id).await } else { Default::default() };
+        // under it (IMDb ids), or to search it by (no id add-ons know: see
+        // `seedable`). Anime (Kitsu) isn't filtered (its id matching is
+        // reliable, its releases go by many nicknames) and goes by its
+        // first episode.
+        let (names, episode) = if id.starts_with("tt") {
+            state.japan.names_and_sample(&ty, &id).await
+        } else if id.starts_with("kitsu:") {
+            Default::default()
+        } else {
+            (state.japan.search_names(&ty, &id).await, None)
+        };
         jp_tv_core::seeds::Title { ty, id, names, episode }
     });
     futures_util::future::join_all(lookups).await
@@ -435,7 +447,7 @@ async fn seed_ranks(
 ) -> Result<SeedRanks, String> {
     // IMDb ids (Japanese catalogs) and Kitsu ids (anime): what add-ons know.
     let titles: Vec<(String, String)> =
-        titles.into_iter().filter(|(_, id)| id.starts_with("tt") || id.starts_with("kitsu:")).collect();
+        titles.into_iter().filter(|(_, id)| seedable(id)).collect();
     let wanted: Vec<String> = titles.iter().map(|(_, id)| id.clone()).collect();
     let installed = state.addons.read().await.addons.clone();
     let titles = seed_titles(&state, run, titles).await;
@@ -686,6 +698,13 @@ async fn addon_meta(
 
 /// What a stream request's id asks for: a film, or a season and episode
 /// (`tt…:1:3`, `tmdb:5:1:3`, `kitsu:12:3`). None for a bare series id.
+/// A stream id's show (its poster's id): `tt…:1:2` → `tt…`, `kitsu:5:3` →
+/// `kitsu:5`, `tvmaze:7:1:2` → `tvmaze:7`.
+fn show_id(id: &str) -> String {
+    let parts = if id.starts_with("kitsu:") || id.starts_with("tvmaze:") || id.starts_with("tmdb:") { 2 } else { 1 };
+    id.split(':').take(parts).collect::<Vec<_>>().join(":")
+}
+
 fn wanted_from_id(ty: &str, id: &str) -> Option<episodes::Wanted> {
     let parts: Vec<&str> = id.split(':').collect();
     let number = |i: usize| parts.get(i).and_then(|p| p.parse::<u32>().ok());
@@ -772,6 +791,27 @@ async fn addon_streams(
             (addon.manifest.name, result)
         });
     }
+    // This build's extra sources (none in the public one), by the show's
+    // names. Not for anime: its add-ons know it by Kitsu id.
+    if !id.starts_with("kitsu:") {
+        // Looked up once for all of them: the names, and the episode's air date.
+        let lookup = std::sync::Arc::new(tokio::sync::OnceCell::<(Vec<String>, Option<String>)>::new());
+        for source in jp_tv_core::extra::sources() {
+            let (source, lookup) = (source.clone(), lookup.clone());
+            let (japan, ty, id) = (state.japan.clone(), ty.clone(), id.clone());
+            tasks.spawn(async move {
+                let (names, aired) = lookup
+                    .get_or_init(|| async {
+                        let show = show_id(&id);
+                        tokio::join!(japan.search_names(&ty, &show), japan.air_date(&id, &show))
+                    })
+                    .await
+                    .clone();
+                let query = jp_tv_core::extra::Query { names, wanted: wanted_from_id(&ty, &id), aired, quick: false };
+                (source.id().to_string(), source.streams(query).await)
+            });
+        }
+    }
     let mut streams = Vec::new();
     let mut errors = Vec::new();
     while let Some(joined) = tasks.join_next().await {
@@ -795,8 +835,7 @@ async fn addon_streams(
     // shown hasn't asked about it yet. The poster's id: a show's, not its
     // episode's (`tt…`, `kitsu:…`).
     if errors.is_empty() {
-        let poster = id.splitn(3, ':').take(if id.starts_with("kitsu:") { 2 } else { 1 }).collect::<Vec<_>>().join(":");
-        state.seeds.offer(&poster, &streams).await;
+        state.seeds.offer(&show_id(&id), &streams).await;
     }
     Ok(StreamResults { streams: order_streams(streams), errors })
 }

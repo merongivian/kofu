@@ -650,8 +650,9 @@ impl JapanCatalog {
             })
             .filter(|item| filter.is_none() || era(item))
             .filter(|item| !foreign.contains(item.id.as_str()))
-            // Stream add-ons look titles up by IMDb id; without one, nothing can play.
-            .filter(|item| item.id.starts_with("tt"))
+            // Stream add-ons look titles up by IMDb id; without one, only a
+            // build's extra sources can find any (by name).
+            .filter(|item| item.id.starts_with("tt") || crate::extra::available())
             .collect();
         // Seeds: the most popular recent titles (unless an era is picked
         // or it's a search: then the user's choice stands).
@@ -786,6 +787,51 @@ impl JapanCatalog {
             tmdb::Kind::Movie => None,
         };
         (found.names, sample)
+    }
+
+    /// When an episode first aired (`YYYY-MM-DD`), from its show's episode
+    /// list: `id` an episode id (`tt…:1:3`, `tvmaze:7:2026:19`), `show` its
+    /// show's. None for films or when unknown.
+    pub async fn air_date(&self, id: &str, show: &str) -> Option<String> {
+        if id == show {
+            return None;
+        }
+        let meta = self.meta("series", show).await.ok()?;
+        let video = meta.videos.iter().find(|v| v.id == id)?;
+        let date: String = video.released.as_deref()?.chars().take(10).collect();
+        (date.len() == 10).then_some(date)
+    }
+
+    /// The names to search a title by (see [`crate::extra`]), Japanese
+    /// first. Any catalog id: IMDb/TMDB ones through TMDB; others (TVmaze,
+    /// Wikidata) by the catalog's own names, plus TMDB's for its best match.
+    pub async fn search_names(&self, ty: &str, id: &str) -> Vec<String> {
+        let mut names = if id.starts_with("tt") || id.starts_with("tmdb:") {
+            self.names(ty, id).await
+        } else {
+            let item = {
+                let data = self.data.read().await;
+                [&data.dramas, &data.reality, &data.films, &data.reality_wikidata, &data.reality_tvmaze]
+                    .iter()
+                    .flat_map(|list| list.iter())
+                    .find(|item| item.id == id)
+                    .cloned()
+            };
+            let mut names: Vec<String> = Vec::new();
+            if let Some(item) = item {
+                names.extend(item.alt.clone());
+                names.push(item.name.clone());
+                if let Some(tmdb) = self.tmdb() {
+                    if let Some(found) = tmdb.search(&item.name).await.ok().and_then(|f| f.into_iter().next()) {
+                        names.extend(tmdb.names(found.kind, found.tmdb).await.unwrap_or_default());
+                    }
+                }
+            }
+            names
+        };
+        let japanese = |n: &String| n.chars().any(|c| matches!(c as u32, 0x3040..=0x30ff | 0x4e00..=0x9fff));
+        names.sort_by_key(|n| !japanese(n));
+        names
     }
 
     pub async fn titles(&self, ty: &str, id: &str) -> Vec<String> {

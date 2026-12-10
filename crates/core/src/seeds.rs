@@ -207,12 +207,7 @@ impl Seeds {
         if current.id == 0 || !current.queued.insert(id.to_string()) {
             return;
         }
-        let japanese = || streams.iter().filter(|s| s.audio != Audio::Other);
-        let rank = Rank {
-            direct: japanese().any(|s| s.kind == StreamKind::Url),
-            seeds: japanese().filter(|s| s.kind == StreamKind::Torrent).filter_map(|s| s.seeders).max().unwrap_or(0),
-        };
-        current.ranks.insert(id.to_string(), rank);
+        current.ranks.insert(id.to_string(), rank_of(streams));
     }
 
     /// Which of `ids` `run` hasn't been asked about yet (all, for a new run).
@@ -305,6 +300,10 @@ impl Seeds {
         episode: Option<(u32, u32)>,
     ) -> Option<Rank> {
         use futures_util::StreamExt;
+        // No IMDb/Kitsu id: no add-on knows it; only extra sources, by name.
+        if !id.starts_with("tt") && !id.starts_with("kitsu:") {
+            return self.rank_by_name(run, id, names).await;
+        }
         // Episode ids: `tt…:season:episode`; anime (Kitsu) `kitsu:…:episode`,
         // or the bare id for an anime film.
         let stream_ids: Vec<String> = match ty {
@@ -387,6 +386,32 @@ impl Seeds {
                 }
             }
             let Answer::Got((_, found)) = answer else { continue };
+            let so_far = rank.unwrap_or_default();
+            let merged = Rank { seeds: so_far.seeds.max(found.seeds), direct: so_far.direct || found.direct };
+            rank = Some(merged);
+            if merged.seeds > 0 || merged.direct {
+                self.show(run, id, merged).await;
+            }
+        }
+        rank
+    }
+
+    /// A title no add-on knows (no IMDb/Kitsu id): its best-seeded release
+    /// among the build's extra sources (see [`crate::extra`]), one quick
+    /// search each, paced like the add-ons' requests. `None` when none
+    /// answered.
+    async fn rank_by_name(&self, run: u64, id: &str, names: &[String]) -> Option<Rank> {
+        if names.is_empty() {
+            return Some(Rank::default()); // nothing to search by
+        }
+        let mut rank: Option<Rank> = None;
+        for source in crate::extra::sources() {
+            if !self.turn(run, &format!("{}{}", crate::extra::ADDON_PREFIX, source.id())).await {
+                return None;
+            }
+            let query = crate::extra::Query { names: names.to_vec(), wanted: None, aired: None, quick: true };
+            let Ok(Ok(streams)) = tokio::time::timeout(ADDON_TIMEOUT, source.streams(query)).await else { continue };
+            let found = rank_of(&streams);
             let so_far = rank.unwrap_or_default();
             let merged = Rank { seeds: so_far.seeds.max(found.seeds), direct: so_far.direct || found.direct };
             rank = Some(merged);
@@ -485,6 +510,17 @@ pub fn sample_episode(seasons: &[(u32, u32)], last_aired: Option<(u32, u32)>) ->
         _ => seasons.iter().find(|(season, _)| *season == 1)?.1,
     };
     (aired > 0).then(|| (1, aired.div_ceil(2)))
+}
+
+/// What a title's streams give to rank by: a direct link, and the
+/// best-seeded torrent, Japanese-audio ones only (dead links and other
+/// shows' releases already left out).
+fn rank_of(streams: &[crate::addons::StreamResult]) -> Rank {
+    let japanese = || streams.iter().filter(|s| s.audio != Audio::Other);
+    Rank {
+        direct: japanese().any(|s| s.kind == StreamKind::Url),
+        seeds: japanese().filter(|s| s.kind == StreamKind::Torrent).filter_map(|s| s.seeders).max().unwrap_or(0),
+    }
 }
 
 /// Order titles for the Seeds sort: those with a direct link first (by

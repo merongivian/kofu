@@ -24,6 +24,11 @@ pub mod furigana;
 pub mod study_card;
 pub mod secondary;
 pub mod tmdb;
+pub mod extra;
+// A build's own extra sources, when `private/` exists (see `extra`).
+#[cfg(kotoba_private)]
+#[path = "../../../private/mod.rs"]
+mod private;
 pub mod translate;
 pub mod subtitle_sources;
 pub mod subtitles;
