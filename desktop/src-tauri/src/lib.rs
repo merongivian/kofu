@@ -1256,6 +1256,12 @@ async fn manga_open(state: tauri::State<'_, AppState>, id: String) -> Result<jp_
     state.manga.open(&id).map_err(|err| format!("{err:#}"))
 }
 
+/// A text box's translation was unlocked: it won't wait again.
+#[tauri::command]
+async fn manga_unlock(state: tauri::State<'_, AppState>, id: String, block: String) -> Result<(), String> {
+    state.manga.unlock(&id, &block).map_err(|err| format!("{err:#}"))
+}
+
 #[tauri::command]
 async fn manga_set_page(state: tauri::State<'_, AppState>, id: String, page: usize) -> Result<(), String> {
     state.manga.set_page(&id, page).map_err(|err| format!("{err:#}"))
@@ -1619,6 +1625,37 @@ async fn manga_read_text(app: AppHandle, state: tauri::State<'_, AppState>, id: 
         }
     });
     Ok(())
+}
+
+/// Manga text translated (the "?" in the reader's text panel): into the
+/// language picked for second subtitles, else English. Google Translate,
+/// with DeepL (the user's key) when Google fails or limits requests.
+/// Nothing is saved.
+#[derive(Serialize)]
+struct MangaTranslation {
+    translations: Vec<String>,
+    service: &'static str,
+    language: String,
+}
+
+#[tauri::command]
+async fn manga_translate(state: tauri::State<'_, AppState>, lines: Vec<String>) -> Result<MangaTranslation, String> {
+    use jp_tv_core::secondary;
+    let settings = state.settings.read().await.clone();
+    let language = settings
+        .secondary_language
+        .as_deref()
+        .and_then(secondary::language)
+        .or_else(|| secondary::language("en"))
+        .ok_or("no translation language")?;
+    let deepl_key = settings.deepl_api_key.as_deref().filter(|k| !k.trim().is_empty());
+    let lines: Vec<String> = lines.iter().map(|l| l.replace('\n', "")).collect();
+    let (translations, service) = state
+        .translator
+        .translate_fresh(&lines, language.code, deepl_key, language.deepl)
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+    Ok(MangaTranslation { translations, service, language: language.name.to_string() })
 }
 
 /// A series' information from AniList, by its title (none when AniList
@@ -2917,6 +2954,7 @@ pub fn run() {
             manga_import,
             manga_open,
             manga_set_page,
+            manga_unlock,
             manga_delete,
             manga_source_lists,
             manga_source_list_add,
@@ -2933,6 +2971,7 @@ pub fn run() {
             ocr_install,
             ocr_remove,
             manga_read_text,
+            manga_translate,
             player_view,
             player_load_subtitles,
             player_mine,

@@ -25,7 +25,7 @@ type VolumeSummary = {
 /** A text box on a page: mokuro's block, in the image's pixels. */
 type Block = { bbox: [number, number, number, number]; vertical: boolean; font_size: number; lines: string[] };
 type Page = { file: string; width: number; height: number; blocks: Block[] };
-type OpenVolume = { id: string; title: string; series: string; pages: Page[]; page: number; dir: string };
+type OpenVolume = { id: string; title: string; series: string; pages: Page[]; page: number; dir: string; unlocked?: string[] };
 
 type Props = {
   onError: (message: string) => void;
@@ -324,6 +324,19 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
   const [coverage, setCoverage] = useState<Coverage | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState<Zoom>(NO_ZOOM);
+  /** Translations of text boxes (by box key), fetched when "?" is first
+   * tapped on a page (that page's boxes at once); kept while reading. */
+  const [translations, setTranslations] = useState<Record<string, { text: string; by: string }>>({});
+  const [translating, setTranslating] = useState(false);
+  /** The box whose translation bubble is open. */
+  const [bubbleFor, setBubbleFor] = useState<string | null>(null);
+  /** The bubble was tapped: it stays (no timer) until tapping elsewhere. */
+  const [bubblePinned, setBubblePinned] = useState(false);
+  /** Read first: the first time a box is opened, its translation unlocks
+   * after a few seconds; after that, at once. Remembered with the volume. */
+  const [unlocked, setUnlocked] = useState<Set<string>>(new Set());
+  const [openedAt, setOpenedAt] = useState(0);
+  const [now, setNow] = useState(() => Date.now());
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
 
@@ -332,6 +345,7 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
       .then((opened) => {
         setVolume(opened);
         setPage(opened.page);
+        setUnlocked(new Set(opened.unlocked ?? []));
       })
       .catch((err) => {
         onError(String(err));
@@ -382,6 +396,7 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
     (direction: 1 | -1) => {
       hide();
       setActive(null);
+      setBubbleFor(null);
       setZoom(NO_ZOOM);
       setPage((current) => {
         const group = spreadAt(current, count, spread);
@@ -526,6 +541,7 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
       if (hover || active) {
         hide();
         setActive(null);
+        setBubbleFor(null);
         return;
       }
       // The same zoomed or not: the sides turn the page (zoom resets).
@@ -557,6 +573,93 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
     stage.addEventListener("wheel", onWheel, { passive: false });
     return () => stage.removeEventListener("wheel", onWheel);
   }, [zoomAround, volume]);
+
+  /** "?": the tapped box's translation in a bubble above the panel. The
+   * first time on a page, all its boxes are translated in one request. */
+  async function showTranslation() {
+    if (!volume || !active) return;
+    if (bubbleFor === active) {
+      setBubbleFor(null);
+      return;
+    }
+    if (translations[active]) {
+      setBubbleFor(active);
+      return;
+    }
+    const keys: string[] = [];
+    const lines: string[] = [];
+    for (const pageIndex of shown) {
+      volume.pages[pageIndex].blocks.forEach((block, b) => {
+        const key = `${pageIndex}-${b}`;
+        if (!translations[key]) {
+          keys.push(key);
+          lines.push(block.lines.join(""));
+        }
+      });
+    }
+    if (!keys.includes(active)) return;
+    setTranslating(true);
+    try {
+      const result = await invoke<{ translations: string[]; service: string; language: string }>("manga_translate", { lines });
+      setTranslations((current) => {
+        const next = { ...current };
+        keys.forEach((key, i) => {
+          next[key] = { text: result.translations[i] ?? "", by: `${result.service} · ${result.language}` };
+        });
+        return next;
+      });
+      setBubbleFor(active);
+    } catch (err) {
+      onError(String(err));
+    } finally {
+      setTranslating(false);
+    }
+  }
+
+  // The bubble goes by itself after a while: longer for longer translations
+  // (about 5 s plus reading time, at most 15 s), unless it was tapped.
+  const bubbleText = bubbleFor ? translations[bubbleFor]?.text ?? "" : "";
+  const bubbleMs = Math.min(15000, 5000 + bubbleText.length * 80);
+  useEffect(() => {
+    setBubblePinned(false);
+  }, [bubbleFor]);
+  useEffect(() => {
+    if (!bubbleFor || bubblePinned) return;
+    const timer = window.setTimeout(() => setBubbleFor(null), bubbleMs);
+    return () => window.clearTimeout(timer);
+  }, [bubbleFor, bubbleMs, bubblePinned]);
+
+  // Read first: how long this box's translation stays locked (about 5 s,
+  // a little more for long text, at most 8 s), and the ring's progress.
+  const activeText = (() => {
+    if (!volume || !active) return "";
+    const [pi, bi] = active.split("-").map(Number);
+    return volume.pages[pi]?.blocks[bi]?.lines.join("") ?? "";
+  })();
+  const lockMs = Math.min(8000, 5000 + activeText.length * 40);
+  useEffect(() => {
+    setOpenedAt(Date.now());
+    setNow(Date.now());
+  }, [active]);
+  const locked = !!active && !unlocked.has(active) && now < openedAt + lockMs;
+  useEffect(() => {
+    if (!locked) return;
+    const timer = window.setInterval(() => setNow(Date.now()), 100);
+    return () => window.clearInterval(timer);
+  }, [locked]);
+  const unlock = useCallback(
+    (box: string) => {
+      setUnlocked((current) => {
+        if (current.has(box)) return current;
+        invoke("manga_unlock", { id, block: box }).catch(() => {});
+        return new Set(current).add(box);
+      });
+    },
+    [id],
+  );
+  useEffect(() => {
+    if (active && !locked && openedAt && now >= openedAt + lockMs) unlock(active);
+  }, [active, locked, lockMs, now, openedAt, unlock]);
 
   // The tapped box's text, for the panel.
   const selectedBlock = (() => {
@@ -647,14 +750,45 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
           onPointerDown={(event) => event.stopPropagation()}
           onPointerUp={(event) => event.stopPropagation()}
         >
+          {bubbleFor === active && active && translations[active] && (
+            <div
+              className="manga-translation-bubble"
+              role="status"
+              onClick={() => setBubblePinned(true)}
+              title={bubblePinned ? undefined : "Tap to keep it open"}
+            >
+              <p>{translations[active].text || "(no translation)"}</p>
+              <span className="manga-translation-by">{translations[active].by}</span>
+              {!bubblePinned && (
+                // Time left before it goes.
+                <span className="manga-translation-timer" style={{ animationDuration: `${bubbleMs}ms` }} />
+              )}
+            </div>
+          )}
           <div className="manga-text-lines">
             <SubtitleLines cues={[selectedBlock.cue]} lit={hover} onScan={scan} />
           </div>
+          <button
+            className={`manga-translate-btn${bubbleFor === active ? " on" : ""}${locked ? " locked" : ""}`}
+            onClick={showTranslation}
+            disabled={translating || locked}
+            title={locked ? "Read it first: the translation unlocks in a moment" : "Translation"}
+            aria-label="Show the translation"
+          >
+            {locked && (
+              // Read first: fills up until the translation unlocks.
+              <span className="manga-translate-ring">
+                <ProgressRing done={Math.max(0, now - openedAt)} total={lockMs} size={34} />
+              </span>
+            )}
+            {translating ? <ProgressRing done={0} total={0} size={16} /> : "?"}
+          </button>
           <button
             className="manga-text-close"
             onClick={() => {
               hide();
               setActive(null);
+              setBubbleFor(null);
             }}
             aria-label="Close"
           >

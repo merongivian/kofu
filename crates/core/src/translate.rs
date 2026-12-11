@@ -68,27 +68,8 @@ impl Translator {
         }
         let mut service = None;
         if !missing.is_empty() {
-            let translated = match self.google(&missing, google_target).await {
-                Ok(done) => {
-                    service = Some("Google Translate");
-                    done
-                }
-                Err(google) => match (deepl_key, deepl_target) {
-                    (Some(key), Some(target)) => match self.deepl(&missing, key, target).await {
-                        Ok(done) => {
-                            service = Some("DeepL");
-                            done
-                        }
-                        Err(deepl) => bail!("Google Translate ({google:#}) and DeepL ({deepl:#}) both failed"),
-                    },
-                    (Some(_), None) => {
-                        bail!("Google Translate isn't working ({google:#}), and DeepL doesn't offer this language")
-                    }
-                    (None, _) => bail!(
-                        "Google Translate isn't working ({google:#}). Add a DeepL key in Settings to use DeepL instead"
-                    ),
-                },
-            };
+            let (translated, by) = self.translate_fresh(&missing, google_target, deepl_key, deepl_target).await?;
+            service = Some(by);
             for (line, text) in missing.into_iter().zip(translated) {
                 cache.insert(line, text);
             }
@@ -164,6 +145,33 @@ impl Translator {
 
     /// Check a DeepL key: its usage this month ("…rejected the API key…"
     /// when it's wrong).
+    /// Translate `lines` now, nothing saved: Google first, DeepL (the user's
+    /// key) when Google fails or limits requests. Returns one translation
+    /// per line and which service did it.
+    pub async fn translate_fresh(
+        &self,
+        lines: &[String],
+        google_target: &str,
+        deepl_key: Option<&str>,
+        deepl_target: Option<&str>,
+    ) -> Result<(Vec<String>, &'static str)> {
+        match self.google(lines, google_target).await {
+            Ok(done) => Ok((done, "Google Translate")),
+            Err(google) => match (deepl_key, deepl_target) {
+                (Some(key), Some(target)) => match self.deepl(lines, key, target).await {
+                    Ok(done) => Ok((done, "DeepL")),
+                    Err(deepl) => bail!("Google Translate ({google:#}) and DeepL ({deepl:#}) both failed"),
+                },
+                (Some(_), None) => {
+                    bail!("Google Translate isn't working ({google:#}), and DeepL doesn't offer this language")
+                }
+                (None, _) => {
+                    bail!("Google Translate isn't working ({google:#}). Add a DeepL key in Settings to use DeepL instead")
+                }
+            },
+        }
+    }
+
     pub async fn check_deepl_key(&self, key: &str) -> Result<String> {
         let host = if key.trim().ends_with(":fx") { "api-free.deepl.com" } else { "api.deepl.com" };
         let response = self
