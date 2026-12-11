@@ -1,6 +1,5 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { DictionaryPopup, type Coverage, type LookupResult } from "./dictionary";
 import SubtitleLines from "./overlay/SubtitleLines";
@@ -8,7 +7,7 @@ import { hoverOffset, useLookup, type Hover } from "./overlay/useLookup";
 import type { Cue } from "./overlay/types";
 import MangaBrowse from "./MangaBrowse";
 import ProgressRing from "./ProgressRing";
-import Markdown, { FINAL_LINE, inline } from "./Markdown";
+import { AiExplanation, BubbleHead, EMPTY_EXPLANATION, useAiExplain, type Focus } from "./AiExplain";
 import { dismissDownload, generateText, onDownloadFinished, onTextFinished, retryDownload, useDownloads, useTextJobs } from "./mangaDownloads";
 
 /** A volume as the library lists it (see `manga_list`). */
@@ -286,206 +285,6 @@ const DOUBLE_TAP_PX = 30;
 type Zoom = { scale: number; x: number; y: number };
 const NO_ZOOM: Zoom = { scale: 1, x: 0, y: 0 };
 
-/** An AI explanation of a text box: streaming, done, or failed (every
- * service, why); `failures` also lists services that failed before the
- * one that answered. */
-/** A part of a box's text (characters, end excluded); none: all of it. */
-type Focus = [number, number] | null;
-type Explanation = { request: string; focus: Focus; status: "streaming" | "done" | "failed"; text: string; by: string; failures: string[] };
-const EMPTY_EXPLANATION: Explanation = { request: "", focus: null, status: "streaming", text: "", by: "", failures: [] };
-
-/**
- * The box's text in the AI bubble, to pick a part of with iOS's own text
- * selection (press and hold, then drag its handles). What's asked about
- * is underlined: all of it at first, then the last selection (kept so Ask
- * again can use it after the tap clears it); a plain tap on the text goes
- * back to all of it. Ask again explains the
- * pick (all of it: the whole bubble, piece by piece).
- */
-function PartPicker({ text, focus, onAsk }: { text: string; focus: Focus; onAsk: (focus: Focus) => void }) {
-  const chars = [...text];
-  const [pick, setPick] = useState<Focus>(focus);
-  const textRef = useRef<HTMLDivElement>(null);
-  // Another box, or another answer's part: start from that.
-  useEffect(() => {
-    setPick(focus);
-  }, [text, focus]);
-
-  // What's selected in the text, as character offsets.
-  useEffect(() => {
-    const onChange = () => {
-      const element = textRef.current;
-      const selection = document.getSelection();
-      if (!element || !selection || selection.isCollapsed || selection.rangeCount === 0) return;
-      const range = selection.getRangeAt(0);
-      if (!element.contains(range.startContainer) || !element.contains(range.endContainer)) return;
-      const offset = (node: Node, at: number) => {
-        const before = document.createRange();
-        before.selectNodeContents(element);
-        before.setEnd(node, at);
-        return [...before.toString()].length;
-      };
-      const start = offset(range.startContainer, range.startOffset);
-      const end = offset(range.endContainer, range.endOffset);
-      if (end > start) setPick(start === 0 && end === chars.length ? null : [start, end]);
-    };
-    document.addEventListener("selectionchange", onChange);
-    return () => document.removeEventListener("selectionchange", onChange);
-  }, [chars.length]);
-
-  const [start, end] = pick ?? [0, chars.length];
-  return (
-    <div className="manga-part-picker">
-      <div
-        ref={textRef}
-        className="manga-part-text"
-        lang="ja"
-        onClick={() => {
-          // A plain tap (nothing selected): all of it again.
-          if (document.getSelection()?.isCollapsed) setPick(null);
-        }}
-      >
-        {/* A span per character, always: only classes change while
-            selecting, so iOS's selection isn't disturbed. */}
-        {chars.map((char, i) => (
-          // What's asked about is underlined: all of it at first.
-          <span key={i} className={i >= start && i < end ? "picked" : undefined}>
-            {char}
-          </span>
-        ))}
-      </div>
-      <button
-        className="manga-part-ask"
-        onClick={() => {
-          document.getSelection()?.removeAllRanges();
-          onAsk(pick);
-        }}
-      >
-        Ask again
-      </button>
-    </div>
-  );
-}
-/** One of the user's AI services, in the order they're tried. */
-type AiChoice = { name: string; model: string };
-type ExplainEvent = { request: string; kind: "start" | "text" | "failed"; provider?: string; model?: string; text?: string; error?: string };
-
-/** A bubble's top line: where its text came from, and ✕ to close it (it
- * stays until closed). */
-function BubbleHead({
-  by,
-  onClose,
-  choices,
-  onPick,
-  message,
-}: {
-  by: string;
-  onClose: () => void;
-  choices?: AiChoice[];
-  onPick?: (index: number) => void;
-  /** What went wrong (shown on the left, before the service). */
-  message?: ReactNode;
-}) {
-  // Several AI services: pick another one (asks it now, and it's tried
-  // first from then on).
-  const picked = choices?.findIndex((c) => `${c.name} · ${c.model}` === by) ?? -1;
-  return (
-    <div className="manga-bubble-head">
-      {choices && choices.length > 1 && onPick ? (
-        <select
-          className="manga-ai-picker"
-          value={picked >= 0 ? picked : 0}
-          onChange={(event) => onPick(Number(event.target.value))}
-          aria-label="AI service"
-        >
-          {choices.map((choice, index) => (
-            <option key={index} value={index}>
-              {choice.name} · {choice.model}
-            </option>
-          ))}
-        </select>
-      ) : (
-        <span className="manga-translation-by">{by}</span>
-      )}
-      {/* What went wrong: after the service, before ✕. */}
-      {message ? <div className="manga-bubble-message">{message}</div> : <span className="manga-bubble-gap" />}
-      <button className="manga-bubble-close" onClick={onClose} aria-label="Close">
-        ✕
-      </button>
-    </div>
-  );
-}
-
-function ExplanationBubble({
-  explanation,
-  translation,
-  onClose,
-  choices,
-  onPick,
-  text,
-  onAsk,
-}: {
-  explanation: Explanation;
-  translation?: { text: string; by: string };
-  onClose: () => void;
-  choices: AiChoice[];
-  onPick: (index: number) => void;
-  /** The box's text, to pick a part of. */
-  text: string;
-  onAsk: (focus: Focus) => void;
-}) {
-  // The closing translation line is set apart under the rest.
-  const lines = explanation.text.split("\n");
-  let finalAt = -1;
-  lines.forEach((line, i) => {
-    if (FINAL_LINE.test(line.trim())) finalAt = i;
-  });
-  const body = (finalAt >= 0 ? lines.slice(0, finalAt) : lines).join("\n");
-  const final = finalAt >= 0 ? lines.slice(finalAt).join(" ").trim().replace(FINAL_LINE, "") : "";
-  // Services that failed (the next was tried), or all of them failed.
-  const current = explanation.by.split(" · ")[0];
-  const waiting = explanation.status === "streaming" && !explanation.text.trim();
-  const message =
-    explanation.status === "failed" ? (
-      <>
-        <strong className="bad">{choices.length > 1 ? "None of your AI services answered" : "The AI didn't answer"}</strong>
-        {explanation.failures.map((failure, i) => (
-          <span key={i}>{failure}</span>
-        ))}
-      </>
-    ) : explanation.failures.length > 0 ? (
-      <>
-        {explanation.failures.map((failure, i) => (
-          <span key={i} className="warn">
-            {failure}
-          </span>
-        ))}
-        <strong>{waiting ? `Trying ${current || "the next one"}…` : `Answered by ${current}`}</strong>
-      </>
-    ) : null;
-  return (
-    <div className="manga-translation-bubble manga-explain-bubble" role="status" lang="en">
-      <BubbleHead by={explanation.by} onClose={onClose} choices={choices} onPick={onPick} message={message} />
-      <PartPicker text={text} focus={explanation.focus} onAsk={onAsk} />
-      <div className="manga-explain-scroll">
-        {body.trim() && <Markdown text={body} className="explain-md" />}
-        {final && <p className="explain-final">{inline(final)}</p>}
-        {explanation.status === "streaming" && !explanation.text.trim() && (
-          <p className="explain-wait">
-            <ProgressRing done={0} total={0} size={14} /> {explanation.by ? `Asking ${explanation.by.split(" · ")[0]}…` : "Asking…"}
-          </p>
-        )}
-        {translation?.text && (
-          <p className="explain-machine">
-            <span>{translation.by}</span>
-            {translation.text}
-          </p>
-        )}
-      </div>
-    </div>
-  );
-}
-
 function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void; onError: (message: string) => void }) {
   const [volume, setVolume] = useState<OpenVolume | null>(null);
   const [page, setPage] = useState(0);
@@ -503,12 +302,10 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
   const [translating, setTranslating] = useState(false);
   /** The box whose translation bubble is open. */
   const [bubbleFor, setBubbleFor] = useState<string | null>(null);
-  /** AI services added in Settings, in the order they're tried: with any,
-   * Ask AI explains instead of only translating. */
-  const [aiChoices, setAiChoices] = useState<AiChoice[]>([]);
-  const aiReady = aiChoices.length > 0;
-  /** AI explanations of text boxes (by box key): the latest asked. */
-  const [explanations, setExplanations] = useState<Record<string, Explanation>>({});
+  /** AI services added in Settings (with any, Ask AI explains instead of
+   * only translating) and the explanations asked for, by box key. */
+  const ai = useAiExplain(onError);
+  const aiReady = ai.ready;
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
 
@@ -524,9 +321,6 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
       });
     invoke<Coverage>("dictionary_coverage")
       .then(setCoverage)
-      .catch(() => {});
-    invoke<AiChoice[]>("ai_choices")
-      .then(setAiChoices)
       .catch(() => {});
   }, [id, onClose, onError]);
 
@@ -804,49 +598,9 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
         else if (b === blockIndex) context.push(`>>> ${block.lines.join("")} <<<`);
       });
     }
-    const request = `${key}:${Date.now()}`;
-    // Only this request's answer shows (an earlier one still streaming for
-    // the same box is left out).
-    const update = (change: (e: Explanation) => Explanation) =>
-      setExplanations((current) => {
-        const x = current[key];
-        return x?.request === request ? { ...current, [key]: change(x) } : current;
-      });
-    setExplanations((current) => ({ ...current, [key]: { ...EMPTY_EXPLANATION, request, focus } }));
-    const stop = await listen<ExplainEvent>("manga-explain", ({ payload: e }) => {
-      if (e.request !== request) return;
-      if (e.kind === "start") update((x) => ({ ...x, text: "", by: `${e.provider} · ${e.model}` }));
-      else if (e.kind === "text") update((x) => ({ ...x, text: x.text + (e.text ?? "") }));
-      else update((x) => ({ ...x, text: "", failures: [...x.failures, `${e.provider}: ${e.error}`] }));
-    });
-    try {
-      await invoke("manga_explain", { request, series: volume.series, chapter: volume.title, text, context: context.slice(-60), focus });
-      update((x) => ({ ...x, status: "done" }));
-    } catch (err) {
-      update((x) => ({ ...x, status: "failed", failures: x.failures.length ? x.failures : [String(err)] }));
-    } finally {
-      stop();
-    }
+    ai.ask(key, { kind: "manga", title: volume.series, part: volume.title, text, context: context.slice(-60) }, focus);
   }
 
-  /** Another AI service picked in the bubble: it's tried first from now
-   * on (top of the list in Settings), and asked about this box now. */
-  async function pickAi(index: number) {
-    const box = bubbleFor;
-    try {
-      await invoke("ai_make_default", { index });
-      setAiChoices(await invoke<AiChoice[]>("ai_choices"));
-    } catch (err) {
-      onError(String(err));
-      return;
-    }
-    if (box) explain(box, explanations[box]?.focus ?? null);
-  }
-
-  /** Ask AI: with AI services, the tapped box explained (and the machine
-   * translation under it); without, its translation in a bubble above the
-   * panel. The first time on a page, all its boxes are translated in one
-   * request. */
   /** "Ask AI about …" in the dictionary: the word's part of the box,
    * explained in the AI bubble. */
   function askAboutWord(word: Hover) {
@@ -977,12 +731,12 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
           onPointerUp={(event) => event.stopPropagation()}
         >
           {bubbleFor === active && active && aiReady && (
-            <ExplanationBubble
-              explanation={explanations[active] ?? EMPTY_EXPLANATION}
+            <AiExplanation
+              explanation={ai.explanations[active] ?? EMPTY_EXPLANATION}
               translation={translations[active]}
               onClose={() => setBubbleFor(null)}
-              choices={aiChoices}
-              onPick={pickAi}
+              choices={ai.choices}
+              onPick={(index) => ai.pick(index, bubbleFor)}
               text={selectedBlock.cue.text.replace(/\n/g, "")}
               onAsk={(focus) => explain(active, focus)}
             />

@@ -1555,12 +1555,13 @@ async fn manga_translate(state: tauri::State<'_, AppState>, lines: Vec<String>) 
     Ok(MangaTranslation { translations, service, language: language.name.to_string() })
 }
 
-/// Manga text explained by the user's AI services (the "?" with one
-/// added): piece by piece, with its grammar, then translated, in the
-/// language picked for second subtitles (else English). Streamed as
-/// `manga-explain` events for `request`: "start" (a service begins: what
-/// came before from another is dropped), "text", "failed" (that service,
-/// why). The services are tried in the user's order. Nothing is saved.
+/// A manga bubble or a subtitle line explained by the user's AI services
+/// (Ask AI): piece by piece, with its grammar, then translated, in the
+/// language picked for second subtitles (else English); or, when a part was
+/// picked, that part in detail. Streamed as `manga-explain` events for
+/// `request`: "start" (a service begins: what came before from another is
+/// dropped), "text", "failed" (that service, why). The services are tried
+/// in the user's order. Nothing is saved.
 #[derive(Serialize)]
 struct Explained {
     provider: String,
@@ -1568,25 +1569,29 @@ struct Explained {
 }
 
 #[tauri::command]
-async fn manga_explain(
+async fn ai_explain(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     request: String,
-    series: String,
-    chapter: String,
+    // "manga" or "video".
+    kind: String,
+    // The manga or show, and the chapter or episode.
+    title: String,
+    part: String,
     text: String,
     context: Vec<String>,
     focus: Option<(usize, usize)>,
 ) -> Result<Explained, String> {
     use jp_tv_core::secondary;
-    // A part picked in the bubble (character range): it's explained in
-    // detail; none (or all of it): the whole bubble, piece by piece.
-    let bubble = text.replace('\n', "");
-    let chars: Vec<char> = bubble.chars().collect();
+    let video = kind == "video";
+    // A part picked (character range): it's explained in detail; none (or
+    // all of it): the whole line, piece by piece.
+    let line = text.replace('\n', "");
+    let chars: Vec<char> = line.chars().collect();
     let focus = focus
         .map(|(start, end)| (start.min(chars.len()), end.min(chars.len())))
         .filter(|(start, end)| start < end && !(*start == 0 && *end == chars.len()));
-    let part: Option<String> = focus.map(|(start, end)| chars[start..end].iter().collect());
+    let picked: Option<String> = focus.map(|(start, end)| chars[start..end].iter().collect());
     let settings = state.settings.read().await.clone();
     if settings.ai_providers.is_empty() {
         return Err("add an AI service in Settings → Manga".into());
@@ -1598,55 +1603,82 @@ async fn manga_explain(
         .or_else(|| secondary::language("en"))
         .map(|l| l.name)
         .unwrap_or("English");
-    let manga = if series.trim().is_empty() { "a manga".to_string() } else { format!("the manga \"{}\"", series.trim()) };
+    let title = title.trim();
+    // The words that differ between a manga and a video.
+    let (what, unit, unit_short, context_is, title_label, part_label) = if video {
+        (
+            if title.is_empty() { "a Japanese show or film".to_string() } else { format!("\"{title}\" (a Japanese show or film)") },
+            "one line of dialogue from its Japanese subtitles",
+            "line",
+            "the lines said just before it, up to this one (marked >>> <<<)",
+            "Show",
+            "Episode",
+        )
+    } else {
+        (
+            if title.is_empty() { "a manga".to_string() } else { format!("the manga \"{title}\"") },
+            "one speech bubble or caption",
+            "bubble",
+            "the bubbles read so far (a few pages, up to this one, which is marked >>> <<<), in reading order",
+            "Manga",
+            "Chapter",
+        )
+    };
+    let verb = if video { "watch" } else { "read" };
+    let first = if video {
+        "If the line looks mistranscribed or cut off mid-sentence (subtitles sometimes are), say so first, briefly."
+    } else {
+        "If the text looks misread by OCR (a wrong or missing character), say so first, with the likely right text."
+    };
+    let how = match &picked {
+        None => format!(
+            "How to explain:\n\
+             - {first}\n\
+             - Break the {unit_short} into its pieces, in order, as a numbered list. Each item starts with the piece in bold, with its kanji form or reading in brackets when it helps (e.g. **ひとこと（一言）**). Under it, short bullet points: what each part means, a particle's role, a conjugation step by step from the dictionary form (e.g. 添える → 添えます → 添えたい), and what the form adds.\n\
+             - Spend more words on what's interesting or hard: an uncommon word, a set phrase, a nuance, slang, dialect, a contraction, wordplay. Keep common things short.\n\
+             - When it helps, after the list add \"### Examples\" with a few natural example sentences as a table (Japanese | {language}), and \"### Nuance\" with a short note, e.g. how it differs from a similar word.\n\
+             - End with one line: \"**Translation:**\" and a natural translation of the whole {unit_short}, as it's meant in this scene.\n"
+        ),
+        Some(_) => format!(
+            "How to explain: the learner picked one part of the {unit_short}, marked 【 】. Explain that part in detail, in the context of the whole sentence and the scene:\n\
+             - Start with the part in bold, with its kanji form or reading in brackets when it helps.\n\
+             - How it's built: each piece in it, a particle's role, a conjugation step by step from the dictionary form, and what the form adds. If the part starts or ends inside a word, say what the whole word is.\n\
+             - What it means here and why it's used in this sentence: its nuance, tone, and how it differs from similar words or expressions.\n\
+             - \"### Examples\": a few natural example sentences with it, as a table (Japanese | {language}).\n\
+             - End with one line: \"**Translation:**\" and a natural translation of the whole {unit_short}, as it's meant in this scene.\n"
+        ),
+    };
     let system = format!(
-        "You are a friendly Japanese teacher helping a learner read {manga} in Japanese. Explain one speech bubble or caption to them, in {language}, using Markdown.\n\n\
-         Context: you're given the manga's title, the chapter, and the bubbles read so far (a few pages, up to this one, which is marked >>> <<<), in reading order. Use them: who is speaking and to whom, what is happening in the scene, omitted subjects, tone. If you know this manga, use what you know of its characters and story so far to explain the line as it's meant here, without spoiling later events. If you're unsure of something, say so rather than guessing.\n\n\
-         You may also get entries from the learner's own dictionaries for words in the bubble (dictionary form, reading, inflection, meanings). Rely on them for readings and meanings, and when a word has several senses, say which one fits here. They come from a simple scan, so a word may be split wrongly; then go by the sentence.\n\n\
+        "You are a friendly Japanese teacher helping a learner {verb} {what} in Japanese. Explain {unit} to them, in {language}, using Markdown.\n\n\
+         Context: you're given the title, the {part_lower}, and {context_is}. Use them: who is speaking and to whom, what is happening in the scene, omitted subjects, tone. If you know this work, use what you know of its characters and story so far to explain the line as it's meant here, without spoiling later events. If you're unsure of something, say so rather than guessing.\n\n\
+         You may also get entries from the learner's own dictionaries for words in the {unit_short} (dictionary form, reading, inflection, meanings). Rely on them for readings and meanings, and when a word has several senses, say which one fits here. They come from a simple scan, so a word may be split wrongly; then go by the sentence.\n\n\
          {how}\
          No introduction or closing remarks.",
-        how = match &part {
-            None => format!("How to explain:\n\
-         - If the text looks misread by OCR (a wrong or missing character), say so first, with the likely right text.\n\
-         - Break the bubble into its pieces, in order, as a numbered list. Each item starts with the piece in bold, with its kanji form or reading in brackets when it helps (e.g. **ひとこと（一言）**). Under it, short bullet points: what each part means, a particle's role, a conjugation step by step from the dictionary form (e.g. 添える → 添えます → 添えたい), and what the form adds.\n\
-         - Spend more words on what's interesting or hard: an uncommon word, a set phrase, a nuance, slang, dialect, a contraction, wordplay. Keep common things short.\n\
-         - When it helps, after the list add \"### Examples\" with a few natural example sentences as a table (Japanese | {language}), and \"### Nuance\" with a short note, e.g. how it differs from a similar word.\n\
-         - End with one line: \"**Translation:**\" and a natural translation of the whole bubble, as it's meant in this scene.\n"),
-            Some(_) => format!(
-                "How to explain: the learner picked one part of the bubble, marked 【 】. Explain that part in detail, in the context of the whole sentence and the scene:\n\
-                 - Start with the part in bold, with its kanji form or reading in brackets when it helps.\n\
-                 - How it's built: each piece in it, a particle's role, a conjugation step by step from the dictionary form, and what the form adds. If the part starts or ends inside a word, say what the whole word is.\n\
-                 - What it means here and why it's used in this sentence: its nuance, tone, and how it differs from similar words or expressions.\n\
-                 - \"### Examples\": a few natural example sentences with it, as a table (Japanese | {language}).\n\
-                 - End with one line: \"**Translation:**\" and a natural translation of the whole bubble, as it's meant in this scene.\n"
-            ),
-        }
+        part_lower = part_label.to_lowercase(),
     );
     let mut user = String::new();
-    if !series.trim().is_empty() {
-        user.push_str(&format!("Manga: {}\n", series.trim()));
+    if !title.is_empty() {
+        user.push_str(&format!("{title_label}: {title}\n"));
     }
-    if !chapter.trim().is_empty() {
-        user.push_str(&format!("Chapter: {}\n", chapter.trim()));
+    if !part.trim().is_empty() {
+        user.push_str(&format!("{part_label}: {}\n", part.trim()));
     }
-    let context: Vec<String> = context.iter().map(|l| l.replace('\n', "")).filter(|l| !l.trim().is_empty()).collect();
+    let context: Vec<String> = context.iter().map(|l| l.replace('\n', " ")).filter(|l| !l.trim().is_empty()).collect();
     if !context.is_empty() {
-        user.push_str(&format!(
-            "\nThe bubbles read so far, in reading order (the one to explain is marked >>> <<<):\n{}\n",
-            context.join("\n")
-        ));
+        let label = if video { "The lines said so far, in order" } else { "The bubbles read so far, in reading order" };
+        user.push_str(&format!("\n{label} (the one to explain is marked >>> <<<):\n{}\n", context.join("\n")));
     }
-    match (focus, &part) {
-        (Some((start, end)), Some(part)) => {
+    match (focus, &picked) {
+        (Some((start, end)), Some(picked)) => {
             let marked: String = chars[..start].iter().chain(['【'].iter()).chain(chars[start..end].iter()).chain(['】'].iter()).chain(chars[end..].iter()).collect();
-            user.push_str(&format!("\nThe bubble:\n{marked}\n\nThe part to explain: {part}\n"));
+            user.push_str(&format!("\nThe {unit_short}:\n{marked}\n\nThe part to explain: {picked}\n"));
         }
-        _ => user.push_str(&format!("\nThe bubble to explain:\n{bubble}\n")),
+        _ => user.push_str(&format!("\nThe {unit_short} to explain:\n{line}\n")),
     }
     // Its words as the user's dictionaries know them (none installed: none):
     // the picked part's, when one was picked.
     let store = state.dictionaries.clone();
-    let scanned = part.clone().unwrap_or_else(|| bubble.clone());
+    let scanned = picked.clone().unwrap_or_else(|| line.clone());
     let words = tauri::async_runtime::spawn_blocking(move || store.sentence_words(&scanned, 30))
         .await
         .ok()
@@ -3049,7 +3081,7 @@ pub fn run() {
             manga_set_page,
             manga_delete,
             manga_jobs,
-            manga_explain,
+            ai_explain,
             ai_presets,
             ai_check,
             ai_choices,

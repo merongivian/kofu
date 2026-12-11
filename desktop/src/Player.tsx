@@ -12,7 +12,8 @@ import {
   type TermGroup,
 } from "./dictionary";
 import SubtitleLines from "./overlay/SubtitleLines";
-import { hoverOffset, useLookup } from "./overlay/useLookup";
+import { hoverOffset, useLookup, type Hover } from "./overlay/useLookup";
+import { AiExplanation, EMPTY_EXPLANATION, useAiExplain, type Focus } from "./AiExplain";
 import { cueKey, type Cue, type MineOutcome, type RubyPart, type ShowRef } from "./overlay/types";
 
 export type Track = {
@@ -880,6 +881,69 @@ export default function Player({
     return last;
   }, [active, dialogue, offset, scale, time]);
 
+  // ------------------------------------------------------------- Ask AI --
+  // A subtitle line explained by the user's AI services, in a panel on the
+  // right (the video pauses; the Japanese line moves left of the panel).
+  const ai = useAiExplain(useCallback((message: string) => showToast(message, true), [showToast]));
+  /** The line the AI panel is about (its key), or none. */
+  const [aiFor, setAiFor] = useState<{ key: string; cue: Cue } | null>(null);
+  /** The video was playing when asked: it plays on when the panel closes. */
+  const aiResume = useRef(false);
+  /** The line's translation under the explanation: its second subtitles,
+   * else machine translation. */
+  const [aiTranslation, setAiTranslation] = useState<{ key: string; text: string; by: string } | null>(null);
+
+  const askLine = useCallback(
+    (cue: Cue | null, focus: Focus = null) => {
+      if (!cue) return;
+      const video = videoRef.current;
+      if (!aiFor) {
+        // Paused by hovering the line (a mouse): it was playing, so it plays
+        // on when the panel closes, not when the dictionary does.
+        aiResume.current = pausedByHover.current || (!!video && !video.paused);
+        pausedByHover.current = false;
+      }
+      video?.pause();
+      hideLookup();
+      const key = cueKey(cue);
+      setAiFor({ key, cue });
+      const text = cue.text.replace(/\n/g, "");
+      // What was said before it (nothing after: no spoilers), the line marked.
+      const index = dialogue.indexOf(cue);
+      const before = index > 0 ? dialogue.slice(Math.max(0, index - 15), index).map((c) => c.text.replace(/\n/g, " ")) : [];
+      const show = showOf(identityRef.current);
+      const part = show && !show.movie && show.episode != null ? `Season ${show.season ?? 1}, episode ${show.episode}` : "";
+      ai.ask(key, { kind: "video", title: show?.title ?? "", part, text, context: [...before, `>>> ${text} <<<`] }, focus);
+      const pair = secondaryPairs?.byJapanese.get(cue);
+      if (pair?.length) {
+        setAiTranslation({ key, text: pair.map((c) => c.text.replace(/\n/g, " ")).join(" "), by: secondary?.label ?? "Second subtitles" });
+      } else {
+        setAiTranslation(null);
+        invoke<{ translations: string[]; service: string; language: string }>("manga_translate", { lines: [text] })
+          .then((result) => setAiTranslation({ key, text: result.translations[0] ?? "", by: `${result.service} · ${result.language}` }))
+          .catch(() => {});
+      }
+    },
+    [ai, aiFor, dialogue, hideLookup, secondary, secondaryPairs],
+  );
+
+  /** "Ask AI" in the dictionary: the looked-up word, in its line. */
+  const askAboutWord = useCallback(
+    (word: Hover) => {
+      const at = [...word.cue.text].slice(0, hoverOffset(word)).filter((c) => c !== "\n").length;
+      askLine(word.cue, [at, at + word.length]);
+    },
+    [askLine],
+  );
+
+  const closeAi = useCallback(() => {
+    setAiFor(null);
+    if (aiResume.current) {
+      aiResume.current = false;
+      videoRef.current?.play().catch(() => {});
+    }
+  }, []);
+
   /** The Japanese line said at `at` seconds (for the seek preview). */
   const lineAt = useCallback(
     (at: number): string | null => {
@@ -1151,6 +1215,7 @@ export default function Player({
       singleTap.current = window.setTimeout(
         () => {
           if (hover) hideLookup();
+          else if (aiFor) closeAi();
           else if (controls && !videoRef.current?.paused) {
             window.clearTimeout(hideTimer.current);
             setControls(false);
@@ -1159,7 +1224,7 @@ export default function Player({
         side === "middle" ? 0 : 320,
       );
     },
-    [controls, hideLookup, hover, skip, wake],
+    [aiFor, closeAi, controls, hideLookup, hover, skip, wake],
   );
 
   const mineWord = useCallback(
@@ -1203,13 +1268,14 @@ export default function Player({
       else if (event.key.toLowerCase() === MINE_KEY && !modifier) mine(currentLine());
       else if (event.key === "Escape") {
         if (hover) hideLookup();
+        else if (aiFor) closeAi();
         else if (fullscreen) toggleFullscreen();
         else close();
       }
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [alignTo, close, currentLine, fullscreen, hideLookup, hover, mine, nudge, seekBy, toggleFullscreen, toggleFurigana, toggleSecondary, togglePlay, wake]);
+  }, [aiFor, alignTo, close, closeAi, currentLine, fullscreen, hideLookup, hover, mine, nudge, seekBy, toggleFullscreen, toggleFurigana, toggleSecondary, togglePlay, wake]);
 
   // Drop a subtitle file (e.g. from jimaku.cc) anywhere on the player.
   useEffect(() => {
@@ -1268,7 +1334,7 @@ export default function Player({
 
   return (
     <div
-      className={`player${controls || paused ? "" : " idle"}`}
+      className={`player${controls || paused ? "" : " idle"}${aiFor ? " ai-open" : ""}`}
       ref={stageRef}
       onMouseMove={() => wake()}
     >
@@ -1284,6 +1350,7 @@ export default function Player({
             return;
           }
           if (hover) hideLookup();
+          else if (aiFor) closeAi();
           else togglePlay();
         }}
         onDoubleClick={() => {
@@ -1362,7 +1429,31 @@ export default function Player({
             lit={hover}
             onScan={scan}
           />
+          {ai.ready && !aiFor && (paused || controls) && (
+            // The line explained by the AI (the panel on the right).
+            <button
+              className="sub-ask-ai"
+              onClick={() => askLine(active[active.length - 1])}
+              title="Ask AI about this line"
+              aria-label="Ask AI about this line"
+            >
+              AI
+            </button>
+          )}
         </div>
+      )}
+
+      {aiFor && (
+        <AiExplanation
+          className="player-ai-panel"
+          explanation={ai.explanations[aiFor.key] ?? EMPTY_EXPLANATION}
+          translation={aiTranslation?.key === aiFor.key ? aiTranslation : undefined}
+          onClose={closeAi}
+          choices={ai.choices}
+          onPick={(index) => ai.pick(index, aiFor.key)}
+          text={aiFor.cue.text.replace(/\n/g, "")}
+          onAsk={(focus) => ai.ask(aiFor.key, undefined, focus)}
+        />
       )}
 
       {dual && secondaryActive.length > 0 && (
@@ -1399,6 +1490,11 @@ export default function Player({
             onMine={mineWord}
           />
           <div className="dict-popup-foot">
+            {ai.ready && hover.result && hover.result.groups.length > 0 && (
+              <button className="ghost" onClick={() => askAboutWord(hover)}>
+                Ask AI
+              </button>
+            )}
             <button className="ghost" disabled={mining} onClick={() => mine(hover.cue)}>
               ✎ Mine sentence only
             </button>

@@ -4771,3 +4771,59 @@ kbd {
   font-weight: 600;
   white-space: nowrap;
 }
+
+/* Ask AI in the player: the explanation as a panel on the right, above the
+   controls; the Japanese line moves to the left of it, and the second
+   subtitles hide (the panel has the line's translation). */
+.player-ai-panel.manga-translation-bubble {
+  position: absolute;
+  top: 16px;
+  right: 16px;
+  bottom: 110px;
+  left: auto;
+  width: min(44%, 560px);
+  display: flex;
+  flex-direction: column;
+  z-index: 4;
+}
+
+.player-ai-panel.manga-translation-bubble::after {
+  display: none;
+}
+
+.player-ai-panel .manga-explain-scroll {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+}
+
+.player.ai-open .subtitle-box {
+  left: 28%;
+  max-width: 50%;
+}
+
+.player.ai-open .subtitle-box.secondary-box {
+  display: none;
+}
+
+/* "Ask AI" beside the Japanese line (paused, or the controls showing): a
+   round button floating to its left, outside the subtitles' own layout
+   (they show exactly as without it). */
+.sub-ask-ai {
+  position: absolute;
+  right: 100%;
+  top: 50%;
+  transform: translate(-14px, -50%);
+  width: 46px;
+  height: 46px;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 2px solid rgba(255, 255, 255, 0.85);
+  background: linear-gradient(140deg, var(--accent), #5b7bff);
+  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  color: #fff;
+  font-size: 14px;
+  font-weight: 800;
+  letter-spacing: 0.02em;
+}
