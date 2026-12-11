@@ -18,6 +18,7 @@ use jp_tv_core::{
 use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
+mod manga_jobs;
 mod web_window;
 #[cfg(target_os = "macos")]
 mod web_audio;
@@ -37,6 +38,8 @@ struct AppState {
     manga_sources: Arc<jp_tv_core::manga_sources::MangaSources>,
     /// The manga text reader (OCR), loaded while it's working.
     manga_ocr: Arc<std::sync::Mutex<Option<manga_ocr::MangaOcr>>>,
+    /// Chapter downloads and text generation, queued on disk (see `manga_jobs`).
+    manga_jobs: manga_jobs::MangaJobs,
     /// The OCR models being downloaded (one download at a time).
     ocr_installing: Arc<std::sync::atomic::AtomicBool>,
     /// Manga sources loaded so far (their programs, running), by id.
@@ -102,6 +105,10 @@ struct AppSettings {
     /// The user's own TMDB key; None = the one built into the app.
     #[serde(default)]
     tmdb_api_key: Option<String>,
+    /// The user's AI services for explanations, in the order to try them
+    /// (the next when one fails).
+    #[serde(default)]
+    ai_providers: Vec<jp_tv_core::ai::AiProvider>,
     /// The Cinemeta add-on (international films and series, once installed
     /// by default) was removed: Kotoba is for Japanese media.
     #[serde(default)]
@@ -127,6 +134,7 @@ impl Default for AppSettings {
             machine_translation: true,
             deepl_api_key: None,
             tmdb_api_key: None,
+            ai_providers: Vec::new(),
             cinemeta_removed: false,
             japan_catalog_installed: false,
             anime_catalog_installed: false,
@@ -1256,12 +1264,6 @@ async fn manga_open(state: tauri::State<'_, AppState>, id: String) -> Result<jp_
     state.manga.open(&id).map_err(|err| format!("{err:#}"))
 }
 
-/// A text box's translation was unlocked: it won't wait again.
-#[tauri::command]
-async fn manga_unlock(state: tauri::State<'_, AppState>, id: String, block: String) -> Result<(), String> {
-    state.manga.unlock(&id, &block).map_err(|err| format!("{err:#}"))
-}
-
 #[tauri::command]
 async fn manga_set_page(state: tauri::State<'_, AppState>, id: String, page: usize) -> Result<(), String> {
     state.manga.set_page(&id, page).map_err(|err| format!("{err:#}"))
@@ -1269,6 +1271,7 @@ async fn manga_set_page(state: tauri::State<'_, AppState>, id: String, page: usi
 
 #[tauri::command]
 async fn manga_delete(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
+    state.manga_jobs.forget_text(&id);
     state.manga.delete(&id).map_err(|err| format!("{err:#}"))
 }
 
@@ -1389,7 +1392,8 @@ async fn manga_details(
 }
 
 /// Download chapters into the library, one after another, in the
-/// background: `manga-download` events report each chapter's progress.
+/// background (queued on disk: see `manga_jobs`); `manga-download` events
+/// report each chapter's progress, then `manga-text` its text's.
 #[tauri::command]
 async fn manga_download(
     app: AppHandle,
@@ -1398,70 +1402,21 @@ async fn manga_download(
     manga: manga_runtime::Manga,
     chapters: Vec<manga_runtime::Chapter>,
 ) -> Result<(), String> {
-    let engine = manga_engine(&state, &id)?;
-    let library = state.manga.clone();
-    let (ocr, ocr_dir) = (state.manga_ocr.clone(), ocr_dir(&state));
-    tokio::task::spawn_blocking(move || {
-        for chapter in chapters {
-            let report = |done: usize, total: usize, error: Option<String>, finished: bool| {
-                let _ = app.emit(
-                    "manga-download",
-                    serde_json::json!({
-                        "source": id, "manga": manga.key, "chapter": chapter.key,
-                        "done": done, "total": total, "error": error, "finished": finished,
-                    }),
-                );
-            };
-            // Starting: the page count isn't known yet (a spinner, then a ring).
-            report(0, 0, None, false);
-            let outcome = (|| -> Result<(), String> {
-                let pages = {
-                    let mut source = engine.lock().map_err(|_| "the source stopped".to_string())?;
-                    source.pages(&manga, &chapter).map_err(|err| format!("{err:#}"))?
-                };
-                let total = pages.len();
-                report(0, total, None, false);
-                let mut images = Vec::new();
-                for (n, page) in pages.iter().enumerate() {
-                    let image = match &page.content {
-                        manga_runtime::PageContent::Url(url, context) => {
-                            let mut source = engine.lock().map_err(|_| "the source stopped".to_string())?;
-                            source.page_image(url, context.as_ref()).map_err(|err| format!("page {}: {err:#}", n + 1))?
-                        }
-                        // Text pages, drawn or zipped images: not yet.
-                        _ => continue,
-                    };
-                    images.push((image.0, image.1.to_string()));
-                    report(n + 1, total, None, false);
-                }
-                let title = chapter_title(&chapter);
-                let origin = jp_tv_core::manga::Origin { source: id.clone(), manga: manga.key.clone(), chapter: chapter.key.clone() };
-                let volume = library.add_downloaded(&manga.title, &title, images, origin).map_err(|err| format!("{err:#}"))?;
-                // Text reading installed: read the chapter's text now (it
-                // reads fine without; a failure here doesn't undo the pages).
-                if manga_ocr::installed(&ocr_dir) {
-                    let read = read_volume_text(&ocr, &ocr_dir, &library, &volume.id, |done, total| {
-                        let _ = app.emit(
-                            "manga-download",
-                            serde_json::json!({
-                                "source": id, "manga": manga.key, "chapter": chapter.key, "stage": "text",
-                                "done": done, "total": total, "error": null, "finished": false,
-                            }),
-                        );
-                    });
-                    if let Err(err) = read {
-                        eprintln!("reading text of {}: {err}", volume.id);
-                    }
-                }
-                report(total, total, None, true);
-                Ok(())
-            })();
-            if let Err(error) = outcome {
-                report(0, 0, Some(error), true);
-            }
-        }
-    });
+    // The source works (it's installed and loads) before queueing.
+    manga_engine(&state, &id)?;
+    let jobs = chapters
+        .into_iter()
+        .map(|chapter| manga_jobs::DownloadJob { source: id.clone(), manga: manga.clone(), chapter })
+        .collect();
+    state.manga_jobs.add_downloads(&app, jobs);
     Ok(())
+}
+
+/// The chapters downloading and the text being generated (or waiting),
+/// for the Manga screens when they open.
+#[tauri::command]
+fn manga_jobs(state: tauri::State<'_, AppState>) -> manga_jobs::Snapshot {
+    state.manga_jobs.snapshot()
 }
 
 // ------------------------------------------------------- manga text (OCR) --
@@ -1469,52 +1424,6 @@ async fn manga_download(
 /// Where the text reading models are kept (downloaded from Settings).
 fn ocr_dir(state: &AppState) -> PathBuf {
     state.data_dir.join("ocr")
-}
-
-/// Read a volume's text on the device (see `manga_ocr`), page by page,
-/// and save it with the volume. The models are loaded for this, and let go
-/// after (they take a lot of memory).
-fn read_volume_text(
-    slot: &std::sync::Mutex<Option<manga_ocr::MangaOcr>>,
-    dir: &std::path::Path,
-    library: &jp_tv_core::manga::MangaLibrary,
-    id: &str,
-    mut progress: impl FnMut(usize, usize),
-) -> Result<(), String> {
-    let files = library.page_files(id).map_err(|err| format!("{err:#}"))?;
-    let mut guard = slot.lock().map_err(|_| "text reading stopped".to_string())?;
-    if guard.is_none() {
-        *guard = Some(manga_ocr::MangaOcr::load(dir).map_err(|err| format!("{err:#}"))?);
-    }
-    let reader = guard.as_mut().expect("loaded above");
-    let total = files.len();
-    progress(0, total);
-    let mut pages = Vec::with_capacity(total);
-    for (n, file) in files.iter().enumerate() {
-        let page = match reader.read_file(file) {
-            Ok((width, height, boxes)) => Some((
-                width as f64,
-                height as f64,
-                boxes
-                    .into_iter()
-                    .map(|b| jp_tv_core::manga::Block {
-                        bbox: b.bbox.map(f64::from),
-                        vertical: b.vertical,
-                        font_size: b.font_size as f64,
-                        lines: vec![b.text],
-                    })
-                    .collect(),
-            )),
-            Err(err) => {
-                eprintln!("reading page {}: {err:#}", n + 1);
-                None
-            }
-        };
-        pages.push(page);
-        progress(n + 1, total);
-    }
-    *guard = None;
-    library.set_text(id, pages).map_err(|err| format!("{err:#}"))
 }
 
 #[derive(Serialize)]
@@ -1603,27 +1512,15 @@ async fn ocr_remove(state: tauri::State<'_, AppState>) -> Result<(), String> {
     Ok(())
 }
 
-/// Read a library volume's text (one downloaded or imported before text
-/// reading was installed): `manga-text` events report pages done.
+/// Generate a library volume's text (one downloaded or imported before
+/// text reading was installed, or whose generation failed): queued, then
+/// `manga-text` events report pages done.
 #[tauri::command]
 async fn manga_read_text(app: AppHandle, state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
-    let dir = ocr_dir(&state);
-    if !manga_ocr::installed(&dir) {
+    if !manga_ocr::installed(&ocr_dir(&state)) {
         return Err("install text reading in Settings first".into());
     }
-    let (ocr, library) = (state.manga_ocr.clone(), state.manga.clone());
-    tokio::task::spawn_blocking(move || {
-        let report = |done: usize, total: usize, error: Option<String>, finished: bool| {
-            let _ = app.emit(
-                "manga-text",
-                serde_json::json!({ "volume": id, "done": done, "total": total, "error": error, "finished": finished }),
-            );
-        };
-        match read_volume_text(&ocr, &dir, &library, &id, |done, total| report(done, total, None, false)) {
-            Ok(()) => report(0, 0, None, true),
-            Err(err) => report(0, 0, Some(err), true),
-        }
-    });
+    state.manga_jobs.add_text(&app, &id);
     Ok(())
 }
 
@@ -1656,6 +1553,199 @@ async fn manga_translate(state: tauri::State<'_, AppState>, lines: Vec<String>) 
         .await
         .map_err(|err| format!("{err:#}"))?;
     Ok(MangaTranslation { translations, service, language: language.name.to_string() })
+}
+
+/// Manga text explained by the user's AI services (the "?" with one
+/// added): piece by piece, with its grammar, then translated, in the
+/// language picked for second subtitles (else English). Streamed as
+/// `manga-explain` events for `request`: "start" (a service begins: what
+/// came before from another is dropped), "text", "failed" (that service,
+/// why). The services are tried in the user's order. Nothing is saved.
+#[derive(Serialize)]
+struct Explained {
+    provider: String,
+    model: String,
+}
+
+#[tauri::command]
+async fn manga_explain(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    request: String,
+    series: String,
+    chapter: String,
+    text: String,
+    context: Vec<String>,
+    focus: Option<(usize, usize)>,
+) -> Result<Explained, String> {
+    use jp_tv_core::secondary;
+    // A part picked in the bubble (character range): it's explained in
+    // detail; none (or all of it): the whole bubble, piece by piece.
+    let bubble = text.replace('\n', "");
+    let chars: Vec<char> = bubble.chars().collect();
+    let focus = focus
+        .map(|(start, end)| (start.min(chars.len()), end.min(chars.len())))
+        .filter(|(start, end)| start < end && !(*start == 0 && *end == chars.len()));
+    let part: Option<String> = focus.map(|(start, end)| chars[start..end].iter().collect());
+    let settings = state.settings.read().await.clone();
+    if settings.ai_providers.is_empty() {
+        return Err("add an AI service in Settings → Manga".into());
+    }
+    let language = settings
+        .secondary_language
+        .as_deref()
+        .and_then(secondary::language)
+        .or_else(|| secondary::language("en"))
+        .map(|l| l.name)
+        .unwrap_or("English");
+    let manga = if series.trim().is_empty() { "a manga".to_string() } else { format!("the manga \"{}\"", series.trim()) };
+    let system = format!(
+        "You are a friendly Japanese teacher helping a learner read {manga} in Japanese. Explain one speech bubble or caption to them, in {language}, using Markdown.\n\n\
+         Context: you're given the manga's title, the chapter, and the bubbles read so far (a few pages, up to this one, which is marked >>> <<<), in reading order. Use them: who is speaking and to whom, what is happening in the scene, omitted subjects, tone. If you know this manga, use what you know of its characters and story so far to explain the line as it's meant here, without spoiling later events. If you're unsure of something, say so rather than guessing.\n\n\
+         You may also get entries from the learner's own dictionaries for words in the bubble (dictionary form, reading, inflection, meanings). Rely on them for readings and meanings, and when a word has several senses, say which one fits here. They come from a simple scan, so a word may be split wrongly; then go by the sentence.\n\n\
+         {how}\
+         No introduction or closing remarks.",
+        how = match &part {
+            None => format!("How to explain:\n\
+         - If the text looks misread by OCR (a wrong or missing character), say so first, with the likely right text.\n\
+         - Break the bubble into its pieces, in order, as a numbered list. Each item starts with the piece in bold, with its kanji form or reading in brackets when it helps (e.g. **ひとこと（一言）**). Under it, short bullet points: what each part means, a particle's role, a conjugation step by step from the dictionary form (e.g. 添える → 添えます → 添えたい), and what the form adds.\n\
+         - Spend more words on what's interesting or hard: an uncommon word, a set phrase, a nuance, slang, dialect, a contraction, wordplay. Keep common things short.\n\
+         - When it helps, after the list add \"### Examples\" with a few natural example sentences as a table (Japanese | {language}), and \"### Nuance\" with a short note, e.g. how it differs from a similar word.\n\
+         - End with one line: \"**Translation:**\" and a natural translation of the whole bubble, as it's meant in this scene.\n"),
+            Some(_) => format!(
+                "How to explain: the learner picked one part of the bubble, marked 【 】. Explain that part in detail, in the context of the whole sentence and the scene:\n\
+                 - Start with the part in bold, with its kanji form or reading in brackets when it helps.\n\
+                 - How it's built: each piece in it, a particle's role, a conjugation step by step from the dictionary form, and what the form adds. If the part starts or ends inside a word, say what the whole word is.\n\
+                 - What it means here and why it's used in this sentence: its nuance, tone, and how it differs from similar words or expressions.\n\
+                 - \"### Examples\": a few natural example sentences with it, as a table (Japanese | {language}).\n\
+                 - End with one line: \"**Translation:**\" and a natural translation of the whole bubble, as it's meant in this scene.\n"
+            ),
+        }
+    );
+    let mut user = String::new();
+    if !series.trim().is_empty() {
+        user.push_str(&format!("Manga: {}\n", series.trim()));
+    }
+    if !chapter.trim().is_empty() {
+        user.push_str(&format!("Chapter: {}\n", chapter.trim()));
+    }
+    let context: Vec<String> = context.iter().map(|l| l.replace('\n', "")).filter(|l| !l.trim().is_empty()).collect();
+    if !context.is_empty() {
+        user.push_str(&format!(
+            "\nThe bubbles read so far, in reading order (the one to explain is marked >>> <<<):\n{}\n",
+            context.join("\n")
+        ));
+    }
+    match (focus, &part) {
+        (Some((start, end)), Some(part)) => {
+            let marked: String = chars[..start].iter().chain(['【'].iter()).chain(chars[start..end].iter()).chain(['】'].iter()).chain(chars[end..].iter()).collect();
+            user.push_str(&format!("\nThe bubble:\n{marked}\n\nThe part to explain: {part}\n"));
+        }
+        _ => user.push_str(&format!("\nThe bubble to explain:\n{bubble}\n")),
+    }
+    // Its words as the user's dictionaries know them (none installed: none):
+    // the picked part's, when one was picked.
+    let store = state.dictionaries.clone();
+    let scanned = part.clone().unwrap_or_else(|| bubble.clone());
+    let words = tauri::async_runtime::spawn_blocking(move || store.sentence_words(&scanned, 30))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .unwrap_or_default();
+    if !words.is_empty() {
+        user.push_str("\nDictionary entries for words in it:\n");
+        for word in &words {
+            let reading = if word.reading.is_empty() || word.reading == word.expression {
+                String::new()
+            } else {
+                format!("（{}）", word.reading)
+            };
+            let form = if word.reasons.is_empty() { String::new() } else { format!(" [{}]", word.reasons.join(" < ")) };
+            user.push_str(&format!(
+                "- {} → {}{}{}: {} ({})\n",
+                word.source,
+                word.expression,
+                reading,
+                form,
+                word.meanings.join(" | "),
+                word.dictionary
+            ));
+        }
+    }
+
+    let emit = |payload: serde_json::Value| {
+        let _ = app.emit("manga-explain", payload);
+    };
+    let mut failures = Vec::new();
+    for provider in &settings.ai_providers {
+        let (name, model) = (provider.name().to_string(), provider.model().to_string());
+        emit(serde_json::json!({ "request": request, "kind": "start", "provider": name, "model": model }));
+        let result = jp_tv_core::ai::stream(provider, &system, &user, |text| {
+            emit(serde_json::json!({ "request": request, "kind": "text", "text": text }));
+        })
+        .await;
+        match result {
+            Ok(()) => return Ok(Explained { provider: name, model }),
+            Err(err) => {
+                emit(serde_json::json!({ "request": request, "kind": "failed", "provider": name, "error": err.to_string() }));
+                failures.push(format!("{name}: {err}"));
+            }
+        }
+    }
+    Err(failures.join(" · "))
+}
+
+/// The user's AI services, in the order they're tried (names and models
+/// only: for the reader's picker).
+#[derive(Serialize)]
+struct AiChoice {
+    name: String,
+    model: String,
+}
+
+#[tauri::command]
+async fn ai_choices(state: tauri::State<'_, AppState>) -> Result<Vec<AiChoice>, String> {
+    let settings = state.settings.read().await;
+    Ok(settings
+        .ai_providers
+        .iter()
+        .map(|p| AiChoice { name: p.name().to_string(), model: p.model().to_string() })
+        .collect())
+}
+
+/// Make one of the user's AI services the first tried (picked in the
+/// reader): it moves to the top of the list in Settings.
+#[tauri::command]
+async fn ai_make_default(state: tauri::State<'_, AppState>, index: usize) -> Result<(), String> {
+    let mut settings = state.settings.write().await;
+    if index >= settings.ai_providers.len() {
+        return Err("that AI service isn't there any more".into());
+    }
+    let provider = settings.ai_providers.remove(index);
+    settings.ai_providers.insert(0, provider);
+    let bytes = serde_json::to_vec_pretty(&*settings).map_err(|err| err.to_string())?;
+    std::fs::write(state.settings_path(), bytes).map_err(|err| err.to_string())
+}
+
+/// The AI services Settings offers.
+#[tauri::command]
+fn ai_presets() -> &'static [jp_tv_core::ai::Preset] {
+    jp_tv_core::ai::PRESETS
+}
+
+/// Check an AI service (its key and model) with a tiny question.
+#[tauri::command]
+async fn ai_check(provider: jp_tv_core::ai::AiProvider) -> Result<KeyCheck, String> {
+    Ok(match jp_tv_core::ai::check(&provider).await {
+        Ok(message) => KeyCheck { valid: Some(true), message },
+        Err(err) => {
+            let message = err.to_string();
+            // Only a rejected key or a missing model is surely wrong; the rest
+            // (offline, busy, limits) may pass.
+            let wrong = message.contains("rejected the API key") || message.contains("doesn't have the model") || message.starts_with("no ");
+            KeyCheck { valid: if wrong { Some(false) } else { None }, message }
+        }
+    })
 }
 
 /// A series' information from AniList, by its title (none when AniList
@@ -2896,6 +2986,7 @@ pub fn run() {
                 .ok()
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default();
+            let manga_jobs = manga_jobs::MangaJobs::open(&data_dir);
             app.manage(AppState {
                 engine: OnceCell::new(),
                 data_dir,
@@ -2907,6 +2998,7 @@ pub fn run() {
                 manga_sources,
                 manga_engines: Default::default(),
                 manga_ocr: Default::default(),
+                manga_jobs,
                 ocr_installing: Default::default(),
                 japan,
                 anime,
@@ -2921,6 +3013,7 @@ pub fn run() {
                 secondary: Mutex::new(std::collections::HashMap::new()),
             });
             tauri::async_runtime::spawn(install_default_catalogs(app.handle().clone()));
+            app.state::<AppState>().manga_jobs.resume(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -2954,8 +3047,13 @@ pub fn run() {
             manga_import,
             manga_open,
             manga_set_page,
-            manga_unlock,
             manga_delete,
+            manga_jobs,
+            manga_explain,
+            ai_presets,
+            ai_check,
+            ai_choices,
+            ai_make_default,
             manga_source_lists,
             manga_source_list_add,
             manga_source_list_remove,

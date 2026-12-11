@@ -3864,6 +3864,23 @@ kbd {
   z-index: 4;
 }
 
+/* "Ask AI": the looked-up word explained in the AI bubble (small, floating
+   near the popup's top right). */
+.dict-ask-ai {
+  /* Floating over the popup's corner, not pushing its content down. */
+  position: absolute;
+  top: 12px;
+  right: 12px;
+  z-index: 1;
+  padding: 4px 11px;
+  border-radius: 999px;
+  border: 1px solid rgba(124, 108, 255, 0.55);
+  background: var(--accent-soft);
+  color: #e3e0ff;
+  font-size: 12px;
+  font-weight: 600;
+}
+
 /* Sources page: manga source lists and sources. */
 .manga-sources {
   margin-top: 36px;
@@ -4270,15 +4287,19 @@ kbd {
    (closes when tapping elsewhere, another box, or turning the page). */
 .manga-translate-btn {
   flex: 0 0 auto;
-  width: 34px;
+  /* Centered against the text, however many lines it has. */
+  align-self: center;
+  min-width: 34px;
   height: 34px;
+  padding: 0 12px;
   display: grid;
   place-items: center;
-  border-radius: 50%;
+  border-radius: 17px;
+  white-space: nowrap;
   border: 1px solid #2c3546;
   color: #dfe3ee;
-  font-size: 16px;
-  font-weight: 700;
+  font-size: 14px;
+  font-weight: 600;
 }
 
 .manga-translate-btn.on {
@@ -4303,7 +4324,8 @@ kbd {
 .manga-translation-bubble::after {
   content: "";
   position: absolute;
-  right: 62px;
+  /* Points at the Ask AI button (on the panel's left). */
+  left: 40px;
   bottom: -7px;
   width: 12px;
   height: 12px;
@@ -4336,46 +4358,416 @@ kbd {
   overflow: visible;
 }
 
-/* Time left before the bubble goes: a line shrinking along its bottom. */
-.manga-translation-timer {
-  position: absolute;
-  left: 12px;
-  right: 12px;
-  bottom: 4px;
-  height: 2px;
-  border-radius: 999px;
-  background: rgba(124, 108, 255, 0.7);
-  transform-origin: left center;
-  animation: bubble-timer linear forwards;
+/* A bubble's top line: its source, and ✕ (it stays until closed). */
+.manga-bubble-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  margin: -4px -4px 6px 0;
 }
 
-@keyframes bubble-timer {
-  from {
-    transform: scaleX(1);
-  }
-  to {
-    transform: scaleX(0);
-  }
+/* What went wrong with the AI services: on the left of the bubble's top
+   line, a line per service, then what's happening now. */
+.manga-bubble-message {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  font-size: 12px;
+  line-height: 1.4;
+  color: #c5cad8;
+  overflow-wrap: anywhere;
 }
 
-/* Read first: the "?" greyed out while a ring around it fills up. */
-.manga-translate-btn {
-  position: relative;
+.manga-bubble-message .warn {
+  color: var(--warn);
 }
 
-.manga-translate-btn.locked {
-  color: #5d667a;
-  border-color: transparent;
+.manga-bubble-message strong {
+  font-weight: 600;
+  color: #eef0f6;
 }
 
-.manga-translate-ring {
-  position: absolute;
-  inset: -1px;
+.manga-bubble-message strong.bad {
+  color: var(--err);
+}
+
+.manga-bubble-head .manga-ai-picker,
+.manga-bubble-head .manga-translation-by {
+  flex-shrink: 0;
+  max-width: 45%;
+}
+
+.manga-bubble-gap {
+  flex: 1;
+}
+
+/* The AI service that answered; pick another to ask it (and make it the
+   one tried first). */
+.manga-ai-picker {
+  min-width: 0;
+  max-width: 100%;
+  padding: 5px 8px;
+  border-radius: 8px;
+  border: 1px solid #343e52;
+  background: rgba(255, 255, 255, 0.04);
+  color: #c5cad8;
+  font-size: 12px;
+}
+
+.manga-bubble-close {
+  flex-shrink: 0;
+  width: 30px;
+  height: 30px;
   display: grid;
   place-items: center;
-  pointer-events: none;
+  border-radius: 50%;
+  color: #b9c0d0;
+  font-size: 14px;
 }
 
-.manga-translate-ring .progress-ring-fill {
-  transition: none;
+.manga-bubble-close:hover {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* "?" with AI services: the explanation, scrolling when long; it stays
+   until closed. */
+.manga-explain-bubble {
+  padding: 12px 10px 10px 14px;
+}
+
+.manga-explain-scroll {
+  max-height: min(60vh, 560px);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  touch-action: pan-y;
+  padding-right: 8px;
+}
+
+.manga-translation-bubble .explain-line {
+  font-size: 15px;
+  line-height: 1.55;
+  margin: 0 0 7px;
+}
+
+.explain-line strong {
+  font-size: 17px;
+  font-weight: 600;
+  color: #fff;
+}
+
+/* The explanation's Markdown: numbered pieces with their notes, example
+   tables, short headings. */
+.explain-md {
+  font-size: 15px;
+  line-height: 1.55;
+  color: #e6e9f2;
+}
+
+.manga-translation-bubble .explain-md p {
+  margin: 0 0 8px;
+  font-size: 15px;
+}
+
+.explain-md strong {
+  color: #fff;
+  font-weight: 650;
+}
+
+.explain-md code {
+  font-size: 0.92em;
+  padding: 1px 5px;
+  border-radius: 5px;
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.explain-md h4 {
+  margin: 14px 0 6px;
+  font-size: 13px;
+  font-weight: 700;
+  letter-spacing: 0.03em;
+  text-transform: uppercase;
+  color: #b8b1ff;
+}
+
+.explain-md ul {
+  margin: 0 0 8px;
+  padding-left: 20px;
+}
+
+.explain-md li {
+  margin: 2px 0;
+}
+
+.explain-md li::marker {
+  color: var(--muted);
+}
+
+.explain-md ol.md-sections {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: none;
+}
+
+.explain-md ol.md-sections > li {
+  margin: 0 0 12px;
+  padding: 8px 10px 4px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.035);
+}
+
+.explain-md .md-section-head {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  margin-bottom: 4px;
+  font-size: 17px;
+}
+
+.explain-md .md-num {
+  flex-shrink: 0;
+  min-width: 20px;
+  height: 20px;
+  display: inline-grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: #d6d1ff;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.explain-md .md-section-head strong {
+  font-size: 18px;
+}
+
+.explain-md hr {
+  border: 0;
+  border-top: 1px solid #343e52;
+  margin: 10px 0;
+}
+
+.md-table {
+  overflow-x: auto;
+  margin: 4px 0 10px;
+}
+
+.md-table table {
+  border-collapse: collapse;
+  font-size: 14px;
+  min-width: 100%;
+}
+
+.md-table th,
+.md-table td {
+  text-align: left;
+  vertical-align: top;
+  padding: 5px 10px 5px 0;
+  border-bottom: 1px solid #2c3546;
+}
+
+.md-table th {
+  font-size: 12px;
+  color: var(--muted);
+  font-weight: 600;
+}
+
+.manga-translation-bubble .explain-final {
+  margin: 10px 0 4px;
+  padding-top: 9px;
+  border-top: 1px solid #343e52;
+  font-size: 16px;
+  font-weight: 550;
+  color: #fff;
+}
+
+.manga-translation-bubble .explain-wait {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.manga-translation-bubble .explain-error {
+  color: var(--err);
+  font-size: 14px;
+}
+
+.manga-translation-bubble .explain-note {
+  color: var(--warn);
+  font-size: 12.5px;
+}
+
+.manga-translation-bubble .explain-machine {
+  margin-top: 8px;
+  font-size: 14px;
+  color: #c5cad8;
+}
+
+.explain-machine span {
+  display: block;
+  font-size: 11px;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+}
+
+/* Settings → AI explanations: the services in the order they're tried. */
+.ai-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ai-row {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  background: var(--card);
+}
+
+.ai-row-main {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+/* The order buttons: plain, as in the dictionaries list. */
+.key-field .dict-order button.ghost {
+  padding: 2px 8px;
+  background: transparent;
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+
+.ai-row-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ai-rank {
+  width: 22px;
+  height: 22px;
+  flex-shrink: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  background: var(--accent-soft);
+  color: #d6d1ff;
+  font-size: 12px;
+  font-weight: 700;
+}
+
+.ai-name {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  font-size: 13px;
+}
+
+.ai-name .muted {
+  font-family: "SF Mono", ui-monospace, Menlo, monospace;
+  font-size: 11.5px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ai-form {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.settings-field .ai-form-row {
+  display: flex;
+  flex-direction: row;
+  align-items: center;
+  gap: 10px;
+  font-size: 13px;
+}
+
+.ai-form-row > span {
+  width: 64px;
+  flex-shrink: 0;
+  color: var(--muted);
+}
+
+.ai-form-row input,
+.ai-form-row select {
+  flex: 1;
+  min-width: 0;
+  background: var(--card);
+  border: 1px solid var(--border);
+  border-radius: 11px;
+  padding: 10px 12px;
+  color: var(--text);
+  font-size: 13px;
+  outline: none;
+}
+
+.ai-form-row input {
+  font-family: "SF Mono", ui-monospace, Menlo, monospace;
+  font-size: 12px;
+}
+
+/* The box's text in the AI bubble: a part picked (highlighted, with a
+   handle at each end), and Ask again on its right. */
+.manga-part-picker {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin: 0 0 10px;
+  padding: 8px 0;
+  border-bottom: 1px solid #343e52;
+}
+
+.manga-part-text {
+  flex: 1;
+  min-width: 0;
+  font-size: 22px;
+  line-height: 1.6;
+  color: #e6e9f2;
+  /* iOS's own selection works here (the reader turns it off elsewhere). */
+  user-select: text;
+  -webkit-user-select: text;
+  -webkit-touch-callout: none;
+  cursor: text;
+}
+
+.manga-part-text ::selection {
+  background: rgba(124, 108, 255, 0.45);
+}
+
+/* The part Ask again will explain (kept after the selection clears). */
+.manga-part-text .picked {
+  background: rgba(124, 108, 255, 0.28);
+  box-shadow: inset 0 -2px 0 #9d8fff;
+}
+
+.manga-part-ask {
+  flex-shrink: 0;
+  padding: 8px 14px;
+  border-radius: 17px;
+  border: 1px solid rgba(124, 108, 255, 0.55);
+  background: var(--accent-soft);
+  color: #e3e0ff;
+  font-size: 13px;
+  font-weight: 600;
+  white-space: nowrap;
 }

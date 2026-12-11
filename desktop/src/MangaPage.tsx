@@ -1,14 +1,15 @@
-import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { listen } from "@tauri-apps/api/event";
+import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import { DictionaryPopup, type Coverage, type LookupResult } from "./dictionary";
 import SubtitleLines from "./overlay/SubtitleLines";
-import { useLookup } from "./overlay/useLookup";
+import { hoverOffset, useLookup, type Hover } from "./overlay/useLookup";
 import type { Cue } from "./overlay/types";
 import MangaBrowse from "./MangaBrowse";
 import ProgressRing from "./ProgressRing";
-import { dismissDownload, onDownloadFinished, retryDownload, useDownloads } from "./mangaDownloads";
+import Markdown, { FINAL_LINE, inline } from "./Markdown";
+import { dismissDownload, generateText, onDownloadFinished, onTextFinished, retryDownload, useDownloads, useTextJobs } from "./mangaDownloads";
 
 /** A volume as the library lists it (see `manga_list`). */
 type VolumeSummary = {
@@ -25,7 +26,7 @@ type VolumeSummary = {
 /** A text box on a page: mokuro's block, in the image's pixels. */
 type Block = { bbox: [number, number, number, number]; vertical: boolean; font_size: number; lines: string[] };
 type Page = { file: string; width: number; height: number; blocks: Block[] };
-type OpenVolume = { id: string; title: string; series: string; pages: Page[]; page: number; dir: string; unlocked?: string[] };
+type OpenVolume = { id: string; title: string; series: string; pages: Page[]; page: number; dir: string };
 
 type Props = {
   onError: (message: string) => void;
@@ -35,7 +36,6 @@ type Props = {
 };
 
 /** A volume's text being read (see `manga_read_text`). */
-type Reading = { done: number; total: number };
 
 /** The Manga section: the library, and the reader over it. */
 export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) {
@@ -49,52 +49,14 @@ export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) 
   const active = downloads.filter((d) => d.status !== "failed").length;
   /** Text reading (OCR) installed: downloads get their text read. */
   const [ocrInstalled, setOcrInstalled] = useState<boolean | null>(null);
-  /** Volumes having their text read (Read text), by id. */
-  const [readingText, setReadingText] = useState<Record<string, Reading>>({});
+  /** Volumes having their text generated (or waiting, or failed), by id. */
+  const textJobs = useTextJobs();
 
   useEffect(() => {
     invoke<{ installed: boolean }>("ocr_status")
       .then((status) => setOcrInstalled(status.installed))
       .catch(() => setOcrInstalled(false));
   }, []);
-
-  useEffect(() => {
-    const stop = listen<{ volume: string; done: number; total: number; error: string | null; finished: boolean }>(
-      "manga-text",
-      (event) => {
-        const e = event.payload;
-        if (e.finished) {
-          setReadingText((current) => {
-            const next = { ...current };
-            delete next[e.volume];
-            return next;
-          });
-          if (e.error) onError(`Reading text failed: ${e.error}`);
-          reload();
-        } else {
-          setReadingText((current) => ({ ...current, [e.volume]: { done: e.done, total: e.total } }));
-        }
-      },
-    );
-    return () => {
-      stop.then((unlisten) => unlisten());
-    };
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [onError]);
-
-  async function readText(volume: VolumeSummary) {
-    setReadingText((current) => ({ ...current, [volume.id]: { done: 0, total: 0 } }));
-    try {
-      await invoke("manga_read_text", { id: volume.id });
-    } catch (err) {
-      onError(String(err));
-      setReadingText((current) => {
-        const next = { ...current };
-        delete next[volume.id];
-        return next;
-      });
-    }
-  }
 
   const reload = useCallback(async () => {
     try {
@@ -110,6 +72,8 @@ export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) 
 
   // A download finished: it's a volume now (its card replaces the progress one).
   useEffect(() => onDownloadFinished(() => reload()), [reload]);
+  // A volume's text was generated: it has its text now.
+  useEffect(() => onTextFinished(() => reload()), [reload]);
 
   async function importVolumes() {
     // No file-type filter: the iPad's picker greys out types it doesn't know
@@ -218,11 +182,7 @@ export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) 
                       <>
                         <ProgressRing done={d.done} total={d.total} size={54} />
                         <span className="download-label">
-                          {d.status === "reading"
-                            ? `Reading text ${d.done} / ${d.total}`
-                            : d.total
-                              ? `${d.done} / ${d.total}`
-                              : "Starting…"}
+                          {d.total ? `${d.done} / ${d.total}` : "Starting…"}
                         </span>
                       </>
                     )}
@@ -241,7 +201,8 @@ export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) 
             </div>
           ))}
           {volumes.map((volume) => {
-            const text = readingText[volume.id];
+            const job = textJobs[volume.id];
+            const text = job && job.status !== "failed" ? job : null;
             return (
             <div key={volume.id} className={`manga-card${text ? " downloading" : ""}`}>
               <button className="poster" onClick={() => setReading(volume.id)} title={volume.title}>
@@ -249,12 +210,24 @@ export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) 
                   {volume.cover ? <img src={convertFileSrc(volume.cover)} alt="" loading="lazy" /> : "本"}
                   {text && (
                     <div className="download-overlay">
-                      <ProgressRing done={text.done} total={text.total} size={54} />
-                      <span className="download-label">{text.total ? `Reading text ${text.done} / ${text.total}` : "Starting…"}</span>
+                      {text.status === "queued" ? (
+                        <span className="download-label">Waiting to generate text</span>
+                      ) : (
+                        <>
+                          <ProgressRing done={text.done} total={text.total} size={54} />
+                          <span className="download-label">
+                            {text.total ? `Generating text ${text.done} / ${text.total}` : "Starting…"}
+                          </span>
+                        </>
+                      )}
                     </div>
                   )}
                 </div>
-                {!volume.has_text && !text && <span className="seed-badge none">No text</span>}
+                {!volume.has_text && !text && (
+                  <span className="seed-badge none" title={job?.error ?? undefined}>
+                    {job?.status === "failed" ? "Text failed" : "No text"}
+                  </span>
+                )}
                 <div className="poster-meta">
                   <strong>{volume.title}</strong>
                   <span>
@@ -265,8 +238,8 @@ export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) 
               </button>
               <div className="manga-card-actions">
                 {!volume.has_text && ocrInstalled && !text && (
-                  <button className="ghost" onClick={() => readText(volume)}>
-                    Read text
+                  <button className="ghost" onClick={() => generateText(volume.id)}>
+                    Generate text
                   </button>
                 )}
                 <button className="ghost danger manga-remove" onClick={() => remove(volume)}>
@@ -313,6 +286,206 @@ const DOUBLE_TAP_PX = 30;
 type Zoom = { scale: number; x: number; y: number };
 const NO_ZOOM: Zoom = { scale: 1, x: 0, y: 0 };
 
+/** An AI explanation of a text box: streaming, done, or failed (every
+ * service, why); `failures` also lists services that failed before the
+ * one that answered. */
+/** A part of a box's text (characters, end excluded); none: all of it. */
+type Focus = [number, number] | null;
+type Explanation = { request: string; focus: Focus; status: "streaming" | "done" | "failed"; text: string; by: string; failures: string[] };
+const EMPTY_EXPLANATION: Explanation = { request: "", focus: null, status: "streaming", text: "", by: "", failures: [] };
+
+/**
+ * The box's text in the AI bubble, to pick a part of with iOS's own text
+ * selection (press and hold, then drag its handles). What's asked about
+ * is underlined: all of it at first, then the last selection (kept so Ask
+ * again can use it after the tap clears it); a plain tap on the text goes
+ * back to all of it. Ask again explains the
+ * pick (all of it: the whole bubble, piece by piece).
+ */
+function PartPicker({ text, focus, onAsk }: { text: string; focus: Focus; onAsk: (focus: Focus) => void }) {
+  const chars = [...text];
+  const [pick, setPick] = useState<Focus>(focus);
+  const textRef = useRef<HTMLDivElement>(null);
+  // Another box, or another answer's part: start from that.
+  useEffect(() => {
+    setPick(focus);
+  }, [text, focus]);
+
+  // What's selected in the text, as character offsets.
+  useEffect(() => {
+    const onChange = () => {
+      const element = textRef.current;
+      const selection = document.getSelection();
+      if (!element || !selection || selection.isCollapsed || selection.rangeCount === 0) return;
+      const range = selection.getRangeAt(0);
+      if (!element.contains(range.startContainer) || !element.contains(range.endContainer)) return;
+      const offset = (node: Node, at: number) => {
+        const before = document.createRange();
+        before.selectNodeContents(element);
+        before.setEnd(node, at);
+        return [...before.toString()].length;
+      };
+      const start = offset(range.startContainer, range.startOffset);
+      const end = offset(range.endContainer, range.endOffset);
+      if (end > start) setPick(start === 0 && end === chars.length ? null : [start, end]);
+    };
+    document.addEventListener("selectionchange", onChange);
+    return () => document.removeEventListener("selectionchange", onChange);
+  }, [chars.length]);
+
+  const [start, end] = pick ?? [0, chars.length];
+  return (
+    <div className="manga-part-picker">
+      <div
+        ref={textRef}
+        className="manga-part-text"
+        lang="ja"
+        onClick={() => {
+          // A plain tap (nothing selected): all of it again.
+          if (document.getSelection()?.isCollapsed) setPick(null);
+        }}
+      >
+        {/* A span per character, always: only classes change while
+            selecting, so iOS's selection isn't disturbed. */}
+        {chars.map((char, i) => (
+          // What's asked about is underlined: all of it at first.
+          <span key={i} className={i >= start && i < end ? "picked" : undefined}>
+            {char}
+          </span>
+        ))}
+      </div>
+      <button
+        className="manga-part-ask"
+        onClick={() => {
+          document.getSelection()?.removeAllRanges();
+          onAsk(pick);
+        }}
+      >
+        Ask again
+      </button>
+    </div>
+  );
+}
+/** One of the user's AI services, in the order they're tried. */
+type AiChoice = { name: string; model: string };
+type ExplainEvent = { request: string; kind: "start" | "text" | "failed"; provider?: string; model?: string; text?: string; error?: string };
+
+/** A bubble's top line: where its text came from, and ✕ to close it (it
+ * stays until closed). */
+function BubbleHead({
+  by,
+  onClose,
+  choices,
+  onPick,
+  message,
+}: {
+  by: string;
+  onClose: () => void;
+  choices?: AiChoice[];
+  onPick?: (index: number) => void;
+  /** What went wrong (shown on the left, before the service). */
+  message?: ReactNode;
+}) {
+  // Several AI services: pick another one (asks it now, and it's tried
+  // first from then on).
+  const picked = choices?.findIndex((c) => `${c.name} · ${c.model}` === by) ?? -1;
+  return (
+    <div className="manga-bubble-head">
+      {choices && choices.length > 1 && onPick ? (
+        <select
+          className="manga-ai-picker"
+          value={picked >= 0 ? picked : 0}
+          onChange={(event) => onPick(Number(event.target.value))}
+          aria-label="AI service"
+        >
+          {choices.map((choice, index) => (
+            <option key={index} value={index}>
+              {choice.name} · {choice.model}
+            </option>
+          ))}
+        </select>
+      ) : (
+        <span className="manga-translation-by">{by}</span>
+      )}
+      {/* What went wrong: after the service, before ✕. */}
+      {message ? <div className="manga-bubble-message">{message}</div> : <span className="manga-bubble-gap" />}
+      <button className="manga-bubble-close" onClick={onClose} aria-label="Close">
+        ✕
+      </button>
+    </div>
+  );
+}
+
+function ExplanationBubble({
+  explanation,
+  translation,
+  onClose,
+  choices,
+  onPick,
+  text,
+  onAsk,
+}: {
+  explanation: Explanation;
+  translation?: { text: string; by: string };
+  onClose: () => void;
+  choices: AiChoice[];
+  onPick: (index: number) => void;
+  /** The box's text, to pick a part of. */
+  text: string;
+  onAsk: (focus: Focus) => void;
+}) {
+  // The closing translation line is set apart under the rest.
+  const lines = explanation.text.split("\n");
+  let finalAt = -1;
+  lines.forEach((line, i) => {
+    if (FINAL_LINE.test(line.trim())) finalAt = i;
+  });
+  const body = (finalAt >= 0 ? lines.slice(0, finalAt) : lines).join("\n");
+  const final = finalAt >= 0 ? lines.slice(finalAt).join(" ").trim().replace(FINAL_LINE, "") : "";
+  // Services that failed (the next was tried), or all of them failed.
+  const current = explanation.by.split(" · ")[0];
+  const waiting = explanation.status === "streaming" && !explanation.text.trim();
+  const message =
+    explanation.status === "failed" ? (
+      <>
+        <strong className="bad">{choices.length > 1 ? "None of your AI services answered" : "The AI didn't answer"}</strong>
+        {explanation.failures.map((failure, i) => (
+          <span key={i}>{failure}</span>
+        ))}
+      </>
+    ) : explanation.failures.length > 0 ? (
+      <>
+        {explanation.failures.map((failure, i) => (
+          <span key={i} className="warn">
+            {failure}
+          </span>
+        ))}
+        <strong>{waiting ? `Trying ${current || "the next one"}…` : `Answered by ${current}`}</strong>
+      </>
+    ) : null;
+  return (
+    <div className="manga-translation-bubble manga-explain-bubble" role="status" lang="en">
+      <BubbleHead by={explanation.by} onClose={onClose} choices={choices} onPick={onPick} message={message} />
+      <PartPicker text={text} focus={explanation.focus} onAsk={onAsk} />
+      <div className="manga-explain-scroll">
+        {body.trim() && <Markdown text={body} className="explain-md" />}
+        {final && <p className="explain-final">{inline(final)}</p>}
+        {explanation.status === "streaming" && !explanation.text.trim() && (
+          <p className="explain-wait">
+            <ProgressRing done={0} total={0} size={14} /> {explanation.by ? `Asking ${explanation.by.split(" · ")[0]}…` : "Asking…"}
+          </p>
+        )}
+        {translation?.text && (
+          <p className="explain-machine">
+            <span>{translation.by}</span>
+            {translation.text}
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
 function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void; onError: (message: string) => void }) {
   const [volume, setVolume] = useState<OpenVolume | null>(null);
   const [page, setPage] = useState(0);
@@ -324,19 +497,18 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
   const [coverage, setCoverage] = useState<Coverage | null>(null);
   const stageRef = useRef<HTMLDivElement>(null);
   const [zoom, setZoom] = useState<Zoom>(NO_ZOOM);
-  /** Translations of text boxes (by box key), fetched when "?" is first
+  /** Translations of text boxes (by box key), fetched when Ask AI is first
    * tapped on a page (that page's boxes at once); kept while reading. */
   const [translations, setTranslations] = useState<Record<string, { text: string; by: string }>>({});
   const [translating, setTranslating] = useState(false);
   /** The box whose translation bubble is open. */
   const [bubbleFor, setBubbleFor] = useState<string | null>(null);
-  /** The bubble was tapped: it stays (no timer) until tapping elsewhere. */
-  const [bubblePinned, setBubblePinned] = useState(false);
-  /** Read first: the first time a box is opened, its translation unlocks
-   * after a few seconds; after that, at once. Remembered with the volume. */
-  const [unlocked, setUnlocked] = useState<Set<string>>(new Set());
-  const [openedAt, setOpenedAt] = useState(0);
-  const [now, setNow] = useState(() => Date.now());
+  /** AI services added in Settings, in the order they're tried: with any,
+   * Ask AI explains instead of only translating. */
+  const [aiChoices, setAiChoices] = useState<AiChoice[]>([]);
+  const aiReady = aiChoices.length > 0;
+  /** AI explanations of text boxes (by box key): the latest asked. */
+  const [explanations, setExplanations] = useState<Record<string, Explanation>>({});
   const zoomRef = useRef(zoom);
   zoomRef.current = zoom;
 
@@ -345,7 +517,6 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
       .then((opened) => {
         setVolume(opened);
         setPage(opened.page);
-        setUnlocked(new Set(opened.unlocked ?? []));
       })
       .catch((err) => {
         onError(String(err));
@@ -353,6 +524,9 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
       });
     invoke<Coverage>("dictionary_coverage")
       .then(setCoverage)
+      .catch(() => {});
+    invoke<AiChoice[]>("ai_choices")
+      .then(setAiChoices)
       .catch(() => {});
   }, [id, onClose, onError]);
 
@@ -538,10 +712,18 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
     lastTap.current = { at: now, ...point };
     window.clearTimeout(tapTimer.current);
     tapTimer.current = window.setTimeout(() => {
-      if (hover || active) {
+      // A tap outside closes the top layer only: the dictionary, then the
+      // AI or translation bubble, then the text panel.
+      if (hover) {
         hide();
-        setActive(null);
+        return;
+      }
+      if (bubbleFor) {
         setBubbleFor(null);
+        return;
+      }
+      if (active) {
+        setActive(null);
         return;
       }
       // The same zoomed or not: the sides turn the page (zoom resets).
@@ -574,18 +756,10 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
     return () => stage.removeEventListener("wheel", onWheel);
   }, [zoomAround, volume]);
 
-  /** "?": the tapped box's translation in a bubble above the panel. The
-   * first time on a page, all its boxes are translated in one request. */
-  async function showTranslation() {
-    if (!volume || !active) return;
-    if (bubbleFor === active) {
-      setBubbleFor(null);
-      return;
-    }
-    if (translations[active]) {
-      setBubbleFor(active);
-      return;
-    }
+  /** The machine translation of the shown pages' boxes (those not done
+   * yet), in one request; false when it failed. */
+  async function fetchTranslations(quiet: boolean): Promise<boolean> {
+    if (!volume) return false;
     const keys: string[] = [];
     const lines: string[] = [];
     for (const pageIndex of shown) {
@@ -597,8 +771,7 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
         }
       });
     }
-    if (!keys.includes(active)) return;
-    setTranslating(true);
+    if (!keys.length) return true;
     try {
       const result = await invoke<{ translations: string[]; service: string; language: string }>("manga_translate", { lines });
       setTranslations((current) => {
@@ -608,58 +781,107 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
         });
         return next;
       });
-      setBubbleFor(active);
+      return true;
     } catch (err) {
-      onError(String(err));
-    } finally {
-      setTranslating(false);
+      if (!quiet) onError(String(err));
+      return false;
     }
   }
 
-  // The bubble goes by itself after a while: longer for longer translations
-  // (about 5 s plus reading time, at most 15 s), unless it was tapped.
-  const bubbleText = bubbleFor ? translations[bubbleFor]?.text ?? "" : "";
-  const bubbleMs = Math.min(15000, 5000 + bubbleText.length * 80);
-  useEffect(() => {
-    setBubblePinned(false);
-  }, [bubbleFor]);
-  useEffect(() => {
-    if (!bubbleFor || bubblePinned) return;
-    const timer = window.setTimeout(() => setBubbleFor(null), bubbleMs);
-    return () => window.clearTimeout(timer);
-  }, [bubbleFor, bubbleMs, bubblePinned]);
-
-  // Read first: how long this box's translation stays locked (about 5 s,
-  // a little more for long text, at most 8 s), and the ring's progress.
-  const activeText = (() => {
-    if (!volume || !active) return "";
-    const [pi, bi] = active.split("-").map(Number);
-    return volume.pages[pi]?.blocks[bi]?.lines.join("") ?? "";
-  })();
-  const lockMs = Math.min(8000, 5000 + activeText.length * 40);
-  useEffect(() => {
-    setOpenedAt(Date.now());
-    setNow(Date.now());
-  }, [active]);
-  const locked = !!active && !unlocked.has(active) && now < openedAt + lockMs;
-  useEffect(() => {
-    if (!locked) return;
-    const timer = window.setInterval(() => setNow(Date.now()), 100);
-    return () => window.clearInterval(timer);
-  }, [locked]);
-  const unlock = useCallback(
-    (box: string) => {
-      setUnlocked((current) => {
-        if (current.has(box)) return current;
-        invoke("manga_unlock", { id, block: box }).catch(() => {});
-        return new Set(current).add(box);
+  /** Ask the AI services about a box: its explanation streams in. */
+  async function explain(key: string, focus: Focus = null) {
+    if (!volume) return;
+    const [pageIndex, blockIndex] = key.split("-").map(Number);
+    const text = volume.pages[pageIndex]?.blocks[blockIndex]?.lines.join("") ?? "";
+    // What was read up to it (the two pages before, then this page up to
+    // the box), the box marked: nothing after it (no spoilers, and clear
+    // which one is asked about).
+    const context: string[] = [];
+    for (let p = Math.max(0, pageIndex - 2); p <= pageIndex; p++) {
+      const blocks = volume.pages[p]?.blocks ?? [];
+      blocks.forEach((block, b) => {
+        if (p < pageIndex || b < blockIndex) context.push(block.lines.join(""));
+        else if (b === blockIndex) context.push(`>>> ${block.lines.join("")} <<<`);
       });
-    },
-    [id],
-  );
-  useEffect(() => {
-    if (active && !locked && openedAt && now >= openedAt + lockMs) unlock(active);
-  }, [active, locked, lockMs, now, openedAt, unlock]);
+    }
+    const request = `${key}:${Date.now()}`;
+    // Only this request's answer shows (an earlier one still streaming for
+    // the same box is left out).
+    const update = (change: (e: Explanation) => Explanation) =>
+      setExplanations((current) => {
+        const x = current[key];
+        return x?.request === request ? { ...current, [key]: change(x) } : current;
+      });
+    setExplanations((current) => ({ ...current, [key]: { ...EMPTY_EXPLANATION, request, focus } }));
+    const stop = await listen<ExplainEvent>("manga-explain", ({ payload: e }) => {
+      if (e.request !== request) return;
+      if (e.kind === "start") update((x) => ({ ...x, text: "", by: `${e.provider} · ${e.model}` }));
+      else if (e.kind === "text") update((x) => ({ ...x, text: x.text + (e.text ?? "") }));
+      else update((x) => ({ ...x, text: "", failures: [...x.failures, `${e.provider}: ${e.error}`] }));
+    });
+    try {
+      await invoke("manga_explain", { request, series: volume.series, chapter: volume.title, text, context: context.slice(-60), focus });
+      update((x) => ({ ...x, status: "done" }));
+    } catch (err) {
+      update((x) => ({ ...x, status: "failed", failures: x.failures.length ? x.failures : [String(err)] }));
+    } finally {
+      stop();
+    }
+  }
+
+  /** Another AI service picked in the bubble: it's tried first from now
+   * on (top of the list in Settings), and asked about this box now. */
+  async function pickAi(index: number) {
+    const box = bubbleFor;
+    try {
+      await invoke("ai_make_default", { index });
+      setAiChoices(await invoke<AiChoice[]>("ai_choices"));
+    } catch (err) {
+      onError(String(err));
+      return;
+    }
+    if (box) explain(box, explanations[box]?.focus ?? null);
+  }
+
+  /** Ask AI: with AI services, the tapped box explained (and the machine
+   * translation under it); without, its translation in a bubble above the
+   * panel. The first time on a page, all its boxes are translated in one
+   * request. */
+  /** "Ask AI about …" in the dictionary: the word's part of the box,
+   * explained in the AI bubble. */
+  function askAboutWord(word: Hover) {
+    if (!active) return;
+    // Its place in the box's text (lines joined without breaks).
+    const at = [...word.cue.text].slice(0, hoverOffset(word)).filter((c) => c !== "\n").length;
+    hide();
+    setBubbleFor(active);
+    explain(active, [at, at + word.length]);
+    fetchTranslations(true);
+  }
+
+  async function showTranslation() {
+    if (!volume || !active) return;
+    hide();
+    if (bubbleFor === active) {
+      setBubbleFor(null);
+      return;
+    }
+    if (aiReady) {
+      // Asked afresh every time.
+      setBubbleFor(active);
+      explain(active);
+      fetchTranslations(true);
+      return;
+    }
+    if (translations[active]) {
+      setBubbleFor(active);
+      return;
+    }
+    setTranslating(true);
+    const ok = await fetchTranslations(false);
+    setTranslating(false);
+    if (ok) setBubbleFor(active);
+  }
 
   // The tapped box's text, for the panel.
   const selectedBlock = (() => {
@@ -747,42 +969,43 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
         <div
           className="manga-text-panel"
           lang="ja"
-          onPointerDown={(event) => event.stopPropagation()}
+          onPointerDown={(event) => {
+            event.stopPropagation();
+            // Tapping the panel but not a word: the dictionary goes.
+            if (hover && !(event.target as HTMLElement).closest(".sub-char, .dict-popup")) hide();
+          }}
           onPointerUp={(event) => event.stopPropagation()}
         >
-          {bubbleFor === active && active && translations[active] && (
-            <div
-              className="manga-translation-bubble"
-              role="status"
-              onClick={() => setBubblePinned(true)}
-              title={bubblePinned ? undefined : "Tap to keep it open"}
-            >
+          {bubbleFor === active && active && aiReady && (
+            <ExplanationBubble
+              explanation={explanations[active] ?? EMPTY_EXPLANATION}
+              translation={translations[active]}
+              onClose={() => setBubbleFor(null)}
+              choices={aiChoices}
+              onPick={pickAi}
+              text={selectedBlock.cue.text.replace(/\n/g, "")}
+              onAsk={(focus) => explain(active, focus)}
+            />
+          )}
+          {bubbleFor === active && active && !aiReady && translations[active] && (
+            <div className="manga-translation-bubble" role="status">
+              <BubbleHead by={translations[active].by} onClose={() => setBubbleFor(null)} />
               <p>{translations[active].text || "(no translation)"}</p>
-              <span className="manga-translation-by">{translations[active].by}</span>
-              {!bubblePinned && (
-                // Time left before it goes.
-                <span className="manga-translation-timer" style={{ animationDuration: `${bubbleMs}ms` }} />
-              )}
             </div>
           )}
-          <div className="manga-text-lines">
-            <SubtitleLines cues={[selectedBlock.cue]} lit={hover} onScan={scan} />
-          </div>
+          {/* On the left, away from ✕ (on the right). */}
           <button
-            className={`manga-translate-btn${bubbleFor === active ? " on" : ""}${locked ? " locked" : ""}`}
+            className={`manga-translate-btn${bubbleFor === active ? " on" : ""}`}
             onClick={showTranslation}
-            disabled={translating || locked}
-            title={locked ? "Read it first: the translation unlocks in a moment" : "Translation"}
-            aria-label="Show the translation"
+            disabled={translating}
           >
-            {locked && (
-              // Read first: fills up until the translation unlocks.
-              <span className="manga-translate-ring">
-                <ProgressRing done={Math.max(0, now - openedAt)} total={lockMs} size={34} />
-              </span>
-            )}
-            {translating ? <ProgressRing done={0} total={0} size={16} /> : "?"}
+            {translating ? <ProgressRing done={0} total={0} size={16} /> : "Ask AI"}
           </button>
+          <div className="manga-text-lines">
+            {/* No dictionary while a bubble (AI or translation) is open: the
+                two would cover each other. */}
+            <SubtitleLines cues={[selectedBlock.cue]} lit={hover} onScan={bubbleFor === active ? () => {} : scan} />
+          </div>
           <button
             className="manga-text-close"
             onClick={() => {
@@ -806,6 +1029,17 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
           onPointerUp={(event) => event.stopPropagation()}
           onWheel={(event) => event.stopPropagation()}
         >
+          {aiReady && active && hover.result && hover.result.groups.length > 0 && (
+            // The looked-up word explained by the AI, as when picking it in
+            // the AI bubble: in the context of the whole sentence.
+            <button
+              className="dict-ask-ai"
+              onClick={() => askAboutWord(hover)}
+              title={`Ask AI about ${[...hover.cue.text.split("\n")[hover.line]].slice(hover.start, hover.start + hover.length).join("")}`}
+            >
+              Ask AI
+            </button>
+          )}
           <DictionaryPopup result={hover.result} coverage={coverage} mined={new Set()} miningWord={null} />
         </div>
       )}

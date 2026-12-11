@@ -4,6 +4,7 @@
 //! later, a remote/companion client that just consumes the HTTP stream.
 
 pub mod addons;
+pub mod ai;
 pub mod anime_catalog;
 pub mod deinflect;
 pub mod dictionary;

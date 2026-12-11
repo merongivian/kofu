@@ -2,7 +2,7 @@ import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEve
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import ProgressRing from "./ProgressRing";
-import { downloadKey, onDownloadFinished, retryDownload, startDownload, useDownloads } from "./mangaDownloads";
+import { chapterName, downloadKey, onDownloadFinished, retryDownload, startDownload, useDownloads } from "./mangaDownloads";
 
 /** A manga as sources describe it (Aidoku's `Manga`; passed back as is). */
 export type SourceManga = {
@@ -245,15 +245,6 @@ export default function MangaBrowse({ onError, onNotice, onRead, onLibraryChange
   );
 }
 
-/** A chapter's name: "Vol. 2 · Ch. 10 · title". */
-function chapterName(chapter: SourceChapter): string {
-  const parts = [];
-  if (chapter.volume_number != null) parts.push(`Vol. ${chapter.volume_number}`);
-  if (chapter.chapter_number != null) parts.push(`Ch. ${chapter.chapter_number}`);
-  if (chapter.title?.trim()) parts.push(chapter.title.trim());
-  return parts.join(" · ") || chapter.key;
-}
-
 function MangaSheet({
   source,
   manga,
@@ -431,9 +422,7 @@ function MangaSheet({
                       ? "Queued"
                       : d.status === "starting"
                         ? "Starting…"
-                        : d.status === "reading"
-                          ? `Reading text ${d.done} / ${d.total}`
-                          : `Downloading ${d.done} / ${d.total}`}
+                        : `Downloading ${d.done} / ${d.total}`}
                   </span>
                 ) : chapter.locked ? (
                   <span className="muted">Locked</span>

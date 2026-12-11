@@ -87,6 +87,21 @@ pub struct TermGroup {
     pub pitches: Vec<Pitch>,
 }
 
+/// A word of a sentence with its dictionary entry (see `sentence_words`).
+#[derive(Debug, Clone, Serialize)]
+pub struct SentenceWord {
+    /// As written in the sentence.
+    pub source: String,
+    /// Dictionary form.
+    pub expression: String,
+    pub reading: String,
+    /// How it's inflected ("-tai", "past"…), outermost first.
+    pub reasons: Vec<String>,
+    /// Its first senses, plain text.
+    pub meanings: Vec<String>,
+    pub dictionary: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct KanjiEntry {
     pub character: String,
@@ -389,6 +404,50 @@ impl DictionaryStore {
     }
 
     /// Look up the text starting at the hovered character.
+    /// The words of a sentence, as the user's dictionaries see them: from
+    /// each position the best entry (in the user's dictionary order), then
+    /// on past what it matched; single kana (particles, endings) and what
+    /// no dictionary knows are skipped. A greedy scan: it can split a word
+    /// wrongly, so it's a hint (for the AI explanations), not an analysis.
+    pub fn sentence_words(&self, text: &str, max: usize) -> Result<Vec<SentenceWord>> {
+        let chars: Vec<char> = text.chars().collect();
+        let mut words = Vec::new();
+        let mut at = 0;
+        while at < chars.len() && words.len() < max {
+            let rest: String = chars[at..].iter().collect();
+            let result = self.lookup(&rest)?;
+            let Some(group) = result.groups.into_iter().find(|g| g.source_len > 0) else {
+                at += 1;
+                continue;
+            };
+            let len = group.source_len.min(chars.len() - at);
+            let single_kana = len == 1 && matches!(chars[at], '\u{3040}'..='\u{30ff}');
+            if !single_kana {
+                let meanings: Vec<String> = group
+                    .definitions
+                    .iter()
+                    .take(2)
+                    .map(|d| {
+                        let plain = glossary_plain(&d.glossary);
+                        let short: String = plain.chars().take(160).collect();
+                        if short.len() < plain.len() { format!("{short}…") } else { short }
+                    })
+                    .filter(|m| !m.is_empty())
+                    .collect();
+                words.push(SentenceWord {
+                    source: group.source,
+                    expression: group.expression,
+                    reading: group.reading,
+                    reasons: group.reasons,
+                    meanings,
+                    dictionary: group.definitions.first().map(|d| d.dictionary.clone()).unwrap_or_default(),
+                });
+            }
+            at += len.max(1);
+        }
+        Ok(words)
+    }
+
     pub fn lookup(&self, text: &str) -> Result<LookupResult> {
         let chars: Vec<char> = text.chars().take(MAX_SCAN_CHARS).collect();
         if chars.is_empty() {
@@ -1440,5 +1499,20 @@ mod tests {
             "plain gloss"
         ]);
         assert_eq!(glossary_plain(&glossary), "study; diligence; plain gloss");
+    }
+}
+
+#[cfg(test)]
+mod sentence_scan {
+    /// The words of a sentence with real dictionaries (a copy of an
+    /// installed database, path in KOTOBA_DICT_DB). Run by hand.
+    #[test]
+    #[ignore]
+    fn words_of_a_manga_line() {
+        let Ok(path) = std::env::var("KOTOBA_DICT_DB") else { return };
+        let store = super::DictionaryStore::open(std::path::Path::new(&path)).unwrap();
+        for word in store.sentence_words("最後に一言を添えたいと思ったんだけどな", 30).unwrap() {
+            println!("{} → {}（{}） {:?}: {:?} ({})", word.source, word.expression, word.reading, word.reasons, word.meanings, word.dictionary);
+        }
     }
 }

@@ -4,6 +4,7 @@ import { listen } from "@tauri-apps/api/event";
 import { open } from "@tauri-apps/plugin-dialog";
 import ApiKeyField from "./ApiKeyField";
 import OcrSettings from "./OcrSettings";
+import AiSettings, { type AiProvider } from "./AiSettings";
 import type { DictionaryInfo } from "./dictionary";
 import { CATEGORY_USE, NEEDED_KINDS, kindOf } from "./dictionaryTypes";
 
@@ -74,6 +75,7 @@ type AppSettings = {
   machine_translation?: boolean;
   deepl_api_key?: string | null;
   tmdb_api_key?: string | null;
+  ai_providers?: AiProvider[];
   [internal: string]: unknown;
 };
 
@@ -347,6 +349,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
       <section className="settings-block">
         <h2>Manga</h2>
         <OcrSettings onError={onError} onNotice={onNotice} />
+        <AiSettings providers={settings?.ai_providers ?? []} onSave={(list, notice) => saveSettings({ ai_providers: list }, notice)} />
       </section>
 
       <section className="settings-block">

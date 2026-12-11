@@ -54,10 +54,6 @@ pub struct Volume {
     /// Where it was downloaded from (none: imported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
-    /// Text boxes whose translation was unlocked ("page-box", 0-based): the
-    /// reader's "?" only waits the first time a box is opened.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub unlocked: Vec<String>,
 }
 
 /// A downloaded chapter's source: which source, series and chapter.
@@ -152,16 +148,6 @@ impl MangaLibrary {
 
     pub fn open(&self, id: &str) -> Result<OpenVolume> {
         Ok(OpenVolume { volume: self.load(id)?, dir: self.volume_dir(id)?.display().to_string() })
-    }
-
-    /// Remember that a text box's translation was unlocked (see `unlocked`).
-    pub fn unlock(&self, id: &str, block: &str) -> Result<()> {
-        let mut volume = self.load(id)?;
-        if !volume.unlocked.iter().any(|b| b == block) {
-            volume.unlocked.push(block.to_string());
-            self.save(&volume)?;
-        }
-        Ok(())
     }
 
     pub fn set_page(&self, id: &str, page: usize) -> Result<()> {
@@ -280,7 +266,6 @@ impl MangaLibrary {
                 page: 0,
                 added: now.as_secs(),
                 origin: Some(origin),
-                unlocked: Vec::new(),
             };
             self.save(&volume)
         })();
@@ -353,7 +338,7 @@ impl MangaLibrary {
                 Some(data) => (data.title.clone(), if data.volume.is_empty() { name.to_string() } else { data.volume.clone() }),
                 None => (String::new(), name.to_string()),
             };
-            let volume = Volume { id: id.clone(), title, series, pages, page: 0, added: now.as_secs(), origin: None, unlocked: Vec::new() };
+            let volume = Volume { id: id.clone(), title, series, pages, page: 0, added: now.as_secs(), origin: None };
             self.save(&volume)?;
             Ok(volume)
         })();
