@@ -655,20 +655,47 @@ export default function Player({
   const secondarySource = useRef<Secondary["source"] | null>(null);
   secondarySource.current = secondary?.source ?? null;
 
-  /** Line downloaded second subtitles up with the audio. */
+  /** The Japanese lines and their timing now (for lining the second ones
+   * up), kept in refs so the second subtitles aren't loaded again when they
+   * change. */
+  const timingRef = useRef({ offset, scale });
+  timingRef.current = { offset, scale };
+  const dialogueRef = useRef(dialogue);
+  dialogueRef.current = dialogue;
+
+  /** Line downloaded second subtitles up: with the Japanese lines (in time
+   * with the video: `timing`, else as they are now) and with the audio,
+   * the Japanese first when they were just synced. True when one was sure
+   * enough to apply; each try goes in the playback log. */
   const syncSecondary = useCallback(
-    async (around: number) => {
-      try {
-        const result = await invoke<{ offset: number; scale: number; confident: boolean }>("secondary_autosync", {
-          id: session.id,
-          around,
-        });
-        if (result.confident) setSecondarySync({ offset: result.offset, scale: result.scale });
-      } catch {
-        // Keep the timing it had.
+    async (around: number, japaneseFirst = false, timing?: { offset: number; scale: number }) => {
+      type Sync = { offset: number; scale: number; confidence: number; confident: boolean };
+      const t = timing ?? timingRef.current;
+      const japanese = dialogueRef.current.map((c) => [c.start * t.scale + t.offset, c.end * t.scale + t.offset]);
+      const byJapanese = () =>
+        japanese.length >= 5 ? invoke<Sync>("secondary_align", { id: session.id, japanese }) : Promise.reject("no Japanese lines");
+      const byAudio = () => invoke<Sync>("secondary_autosync", { id: session.id, around });
+      const tries: [string, () => Promise<Sync>][] = japaneseFirst
+        ? [["with the Japanese", byJapanese], ["with the audio", byAudio]]
+        : [["with the audio", byAudio], ["with the Japanese", byJapanese]];
+      for (const [how, run] of tries) {
+        try {
+          const result = await run();
+          playbackLog(
+            `second subtitles sync ${how}: offset ${result.offset.toFixed(2)} scale ${result.scale} confidence ${result.confidence.toFixed(1)}${result.confident ? "" : " (not sure: not applied)"}`,
+          );
+          if (result.confident) {
+            setSecondarySync({ offset: result.offset, scale: result.scale });
+            setSecondaryShift(0);
+            return true;
+          }
+        } catch (err) {
+          playbackLog(`second subtitles sync ${how} failed: ${err}`);
+        }
       }
+      return false;
     },
-    [session.id],
+    [playbackLog, session.id],
   );
 
   /** A manual timing change to the Japanese: move real second subtitles along. */
@@ -1067,11 +1094,17 @@ export default function Player({
           timingCause.current = "auto-sync";
           setOffset(Math.round(result.offset * 1000) / 1000);
           setScale(result.scale);
-          // Second subtitles: drop manual shifts, re-sync a downloaded file.
+          // Second subtitles: drop manual shifts, re-sync a downloaded file
+          // (with the Japanese, now in time, first).
           setSecondaryShift(0);
-          if (secondarySource.current === "opensubtitles") syncSecondary(video?.currentTime ?? 0);
           const drift = result.scale !== 1 ? " (fps corrected)" : "";
-          showToast(`Synced: ${result.offset >= 0 ? "+" : ""}${result.offset.toFixed(2)}s${drift}`);
+          const synced = `Synced: ${result.offset >= 0 ? "+" : ""}${result.offset.toFixed(2)}s${drift}`;
+          if (secondarySource.current === "opensubtitles") {
+            const second = await syncSecondary(video?.currentTime ?? 0, true, { offset: result.offset, scale: result.scale });
+            showToast(second ? `${synced} · second subtitles too` : `${synced} · couldn't sync the second subtitles`, !second);
+          } else {
+            showToast(synced);
+          }
         } else if (!quiet) {
           showToast("Couldn't find a confident match — adjust manually (Ctrl+←/→ on a line)", true);
         }

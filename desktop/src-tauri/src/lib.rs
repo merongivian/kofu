@@ -2422,6 +2422,30 @@ async fn secondary_autosync(
     .map_err(|err| format!("{err:#}"))
 }
 
+/// Line downloaded second subtitles up with the Japanese ones, already in
+/// time with the video (`japanese`: each line's start and end as shown).
+#[tauri::command]
+async fn secondary_align(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    japanese: Vec<(f64, f64)>,
+) -> Result<jp_tv_core::subsync::SyncResult, String> {
+    let cues = {
+        let secondary = state.secondary.lock().await;
+        secondary
+            .iter()
+            .find_map(|((session_id, _), source)| match source {
+                SecondarySource::Fetched(_, cues) if *session_id == id => Some(cues.clone()),
+                _ => None,
+            })
+            .ok_or("no downloaded second subtitles to sync")?
+    };
+    tauri::async_runtime::spawn_blocking(move || jp_tv_core::subsync::align_to_reference(&cues, &japanese))
+        .await
+        .map_err(blocking_err)?
+        .map_err(|err| format!("{err:#}"))
+}
+
 #[tauri::command]
 async fn close_player(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
     state.sessions_identity.lock().await.remove(&id);
@@ -3111,6 +3135,7 @@ pub fn run() {
             secondary_subtitles,
             secondary_available,
             secondary_autosync,
+            secondary_align,
             subtitle_furigana,
             cancel_player_open,
             player_torrent_active,

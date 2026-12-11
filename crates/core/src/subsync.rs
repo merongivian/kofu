@@ -187,6 +187,30 @@ pub fn align(cues: &[Cue], speech: &[bool], window_start: f64) -> Result<SyncRes
     best.ok_or_else(|| anyhow!("no subtitle lines near this part of the video"))
 }
 
+/// Best offset/scale aligning `cues` with other subtitles already in time
+/// with the video (`reference`: start and end of each of their lines, in
+/// seconds): the same dialogue, so their lines come and go together. Used
+/// for second subtitles once the Japanese are synced; no audio needed.
+pub fn align_to_reference(cues: &[Cue], reference: &[(f64, f64)]) -> Result<SyncResult> {
+    let lines: Vec<&(f64, f64)> = reference.iter().filter(|(s, e)| e > s && *s >= 0.0).collect();
+    if lines.len() < 5 {
+        bail!("not enough Japanese lines to sync against");
+    }
+    // The reference's lines as "speech", over the whole stretch they cover
+    // (at most two hours).
+    let first = lines.iter().map(|(s, _)| *s).fold(f64::MAX, f64::min);
+    let last = lines.iter().map(|(_, e)| *e).fold(0.0, f64::max);
+    let start = (first - 5.0).max(0.0);
+    let end = (last + 5.0).min(start + 7200.0);
+    let mut speech = vec![false; ((end - start) * FPS).ceil() as usize];
+    for (s, e) in lines {
+        let from = (((s - start) * FPS).floor().max(0.0) as usize).min(speech.len());
+        let to = (((e - start) * FPS).ceil().max(0.0) as usize).min(speech.len());
+        speech[from..to].iter_mut().for_each(|v| *v = true);
+    }
+    align(cues, &speech, start)
+}
+
 /// Linear cross-correlation of `a` (short) against `b` (long) via FFT.
 fn cross_correlate(planner: &mut FftPlanner<f64>, a: &[f64], b: &[f64]) -> Vec<f64> {
     let n = (a.len() + b.len()).next_power_of_two();
@@ -249,6 +273,26 @@ mod tests {
         let result = align(&cues, &speech, 0.0).unwrap();
         assert!((result.offset - 3.4).abs() < 0.05, "{result:?}");
         assert_eq!(result.scale, 1.0);
+        assert!(result.confident, "{result:?}");
+    }
+
+    #[test]
+    fn aligns_to_other_subtitles() {
+        // Japanese lines in time; the second subtitles 8.8 s late, with
+        // lines split a little differently.
+        let mut japanese = Vec::new();
+        let mut second = Vec::new();
+        let mut t = 3.0;
+        let mut i = 0u32;
+        while t < 1300.0 {
+            let len = 1.2 + (i % 4) as f64 * 0.8;
+            japanese.push((t, t + len));
+            second.push(cue(t + 8.8 + 0.1, t + len + 8.8 - 0.1));
+            t += len + 0.6 + (i * 5 % 9) as f64 * 0.5;
+            i += 1;
+        }
+        let result = align_to_reference(&second, &japanese).unwrap();
+        assert!((result.offset + 8.8).abs() < 0.1, "{result:?}");
         assert!(result.confident, "{result:?}");
     }
 }
