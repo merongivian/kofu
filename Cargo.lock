@@ -3970,6 +3970,7 @@ dependencies = [
  "axum",
  "encoding_rs",
  "futures-util",
+ "image",
  "libc",
  "librqbit",
  "librqbit-dualstack-sockets",

@@ -78,7 +78,8 @@ function groupCards(cards: MinedCard[]): ShowGroup[] {
       season = { season: seasonNo, episodes: [] };
       group.seasons.push(season);
     }
-    const episodeKey = `${show.episode ?? "?"}`;
+    // By episode number; manga chapters (no number) by their name.
+    const episodeKey = show.episode != null ? `${show.episode}` : show.episode_title ? `t:${show.episode_title}` : "?";
     let episode = season.episodes.find((e) => e.key === episodeKey);
     if (!episode) {
       episode = { key: episodeKey, episode: show.episode ?? null, title: show.episode_title ?? null, cards: [] };
@@ -88,12 +89,15 @@ function groupCards(cards: MinedCard[]): ShowGroup[] {
     episode.cards.push(card);
   }
   const byNumber = (a: number | null, b: number | null) => (a ?? 1e9) - (b ?? 1e9);
-  const inEpisode = (a: MinedCard, b: MinedCard) => (a.start ?? a.time_pos) - (b.start ?? b.time_pos);
+  const inEpisode = (a: MinedCard, b: MinedCard) =>
+    (a.start ?? a.time_pos) - (b.start ?? b.time_pos) || a.created_at - b.created_at;
   for (const group of shows.values()) {
     group.cards.sort(inEpisode);
     group.seasons.sort((a, b) => byNumber(a.season, b.season));
     for (const season of group.seasons) {
-      season.episodes.sort((a, b) => byNumber(a.episode, b.episode));
+      season.episodes.sort(
+        (a, b) => byNumber(a.episode, b.episode) || (a.title ?? "").localeCompare(b.title ?? "", undefined, { numeric: true }),
+      );
       for (const episode of season.episodes) episode.cards.sort(inEpisode);
     }
   }
@@ -379,9 +383,9 @@ function CardRow({
         />
         <div className="mined-foot">
           <span className="muted" title={card.media_title ?? undefined}>
-            {card.source_title ?? card.media_title ?? "Unknown source"} ·{" "}
-            {formatTime(card.start ?? card.time_pos)}
-            {card.end != null ? `–${formatTime(card.end)}` : ""}
+            {card.source_title ?? card.media_title ?? "Unknown source"}
+            {/* A time in the video (manga cards have none). */}
+            {card.start != null && ` · ${formatTime(card.start)}${card.end != null ? `–${formatTime(card.end)}` : ""}`}
           </span>
           <div className="mined-actions">
             <button className={`ghost${showStudy ? " on" : ""}`} onClick={() => setShowStudy((v) => !v)}>
@@ -538,7 +542,9 @@ export default function MiningPage({ onError, onNotice }: Props) {
                             <span>
                               {episode.episode != null
                                 ? `${season.season != null ? `S${pad(season.season)}` : ""}E${pad(episode.episode)}`
-                                : "Episode ?"}
+                                : episode.title
+                                  ? null // A manga chapter: its name says it.
+                                  : "Episode ?"}
                             </span>
                             {episode.title && <span className="mined-episode-title">{episode.title}</span>}
                             <span className="muted">{episode.cards.length}</span>

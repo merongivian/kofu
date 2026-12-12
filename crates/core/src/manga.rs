@@ -57,6 +57,15 @@ pub struct Volume {
 }
 
 /// A downloaded chapter's source: which source, series and chapter.
+/// A text box being mined (see `MangaLibrary::text_box`).
+pub struct TextBox {
+    pub file: PathBuf,
+    pub page_size: (f64, f64),
+    pub bbox: [f64; 4],
+    pub series: String,
+    pub title: String,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Origin {
     pub source: String,
@@ -157,6 +166,21 @@ impl MangaLibrary {
     }
 
     /// The page image files of a volume, in order.
+    /// A text box, for mining it: its page's image file, the size the text
+    /// was read at, the box, and the volume's series and title.
+    pub fn text_box(&self, id: &str, page: usize, block: usize) -> Result<TextBox> {
+        let volume = self.load(id)?;
+        let p = volume.pages.get(page).context("no such page")?;
+        let b = p.blocks.get(block).context("no such text box")?;
+        Ok(TextBox {
+            file: self.volume_dir(id)?.join(&p.file),
+            page_size: (p.width, p.height),
+            bbox: b.bbox,
+            series: volume.series.clone(),
+            title: volume.title.clone(),
+        })
+    }
+
     pub fn page_files(&self, id: &str) -> Result<Vec<PathBuf>> {
         let volume = self.load(id)?;
         let dir = self.volume_dir(id)?;

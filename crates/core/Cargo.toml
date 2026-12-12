@@ -8,6 +8,7 @@ anyhow = "1"
 axum = "0.8"
 encoding_rs = "0.8.44"
 futures-util = "0.3.34"
+image = "0.25"
 # `tracing-subscriber-utils` is required alongside `http-api`: librqbit 9.1's
 # http_api handlers reference Api::api_log_lines_stream, which only exists with it.
 lindera = { version = "7.3", default-features = false }

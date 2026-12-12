@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
-import { DictionaryPopup, type Coverage, type LookupResult } from "./dictionary";
+import { DictionaryPopup, type Coverage, type LookupResult, type TermGroup } from "./dictionary";
 import SubtitleLines from "./overlay/SubtitleLines";
 import { hoverOffset, useLookup, type Hover } from "./overlay/useLookup";
 import type { Cue } from "./overlay/types";
@@ -260,6 +260,7 @@ export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) 
             reload();
           }}
           onError={onError}
+          onNotice={onNotice}
         />
       )}
     </>
@@ -285,7 +286,17 @@ const DOUBLE_TAP_PX = 30;
 type Zoom = { scale: number; x: number; y: number };
 const NO_ZOOM: Zoom = { scale: 1, x: 0, y: 0 };
 
-function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void; onError: (message: string) => void }) {
+function MangaReader({
+  id,
+  onClose,
+  onError,
+  onNotice,
+}: {
+  id: string;
+  onClose: () => void;
+  onError: (message: string) => void;
+  onNotice: (message: string) => void;
+}) {
   const [volume, setVolume] = useState<OpenVolume | null>(null);
   const [page, setPage] = useState(0);
   /** Image sizes learned on load, for pages mokuro didn't measure. */
@@ -601,6 +612,50 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
     ai.ask(key, { kind: "manga", title: volume.series, part: volume.title, text, context: context.slice(-60) }, focus);
   }
 
+  /** Words mined from this volume (their Mine buttons show done), and the
+   * one being mined. */
+  const [mined, setMined] = useState<Set<string>>(new Set());
+  const [miningWord, setMiningWord] = useState<string | null>(null);
+
+  /** Mine in the dictionary: a card with the word, the box's text as its
+   * sentence, its translation, and a picture of the panel. */
+  async function mineWord(group: TermGroup) {
+    if (!hover || !active) return;
+    const [pageIndex, blockIndex] = active.split("-").map(Number);
+    const word = hover;
+    setMiningWord(`${group.expression}|${group.reading}`);
+    try {
+      const text = word.cue.text;
+      let translation: string | null = translations[active]?.text ?? null;
+      if (!translation) {
+        translation = await invoke<{ translations: string[] }>("manga_translate", { lines: [text.replace(/\n/g, "")] })
+          .then((result) => result.translations[0] ?? null)
+          .catch(() => null);
+      }
+      const outcome = await invoke<{ warnings: string[] }>("manga_mine", {
+        id,
+        page: pageIndex,
+        block: blockIndex,
+        line: {
+          text,
+          start: 0,
+          end: 0,
+          time: 0,
+          translation,
+          // The backend keeps the whole entry: all dictionaries, frequency, pitch, kanji.
+          target: { word: group.expression, reading: group.reading, entry: group, start: hoverOffset(word), length: group.source_len },
+        },
+      });
+      setMined((current) => new Set(current).add(group.expression));
+      if (outcome.warnings.length) onError(`Mined with gaps: ${outcome.warnings.join("; ")}`);
+      else onNotice(`Mined 「${group.expression}」`);
+    } catch (err) {
+      onError(String(err));
+    } finally {
+      setMiningWord(null);
+    }
+  }
+
   /** "Ask AI about …" in the dictionary: the word's part of the box,
    * explained in the AI bubble. */
   function askAboutWord(word: Hover) {
@@ -785,7 +840,7 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
           onPointerUp={(event) => event.stopPropagation()}
           onWheel={(event) => event.stopPropagation()}
         >
-          <DictionaryPopup result={hover.result} coverage={coverage} mined={new Set()} miningWord={null} />
+          <DictionaryPopup result={hover.result} coverage={coverage} mined={mined} miningWord={miningWord} onMine={mineWord} />
           {aiReady && active && hover.result && hover.result.groups.length > 0 && (
             // The looked-up word explained by the AI, in the context of the
             // whole sentence: at the bottom, as in the player (the top right

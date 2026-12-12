@@ -17,6 +17,7 @@ pub mod japan_catalog;
 pub mod manga;
 pub mod manga_sources;
 pub mod manga_info;
+pub mod panel;
 pub mod media;
 pub mod mining;
 pub mod release;

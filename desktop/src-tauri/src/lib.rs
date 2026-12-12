@@ -2185,6 +2185,56 @@ async fn mine_captured_line<R: tauri::Runtime>(
     Ok(outcome)
 }
 
+/// Mine a manga text box: the word (or just the sentence), with a picture
+/// of the panel it's in (`jp_tv_core::panel`); no audio.
+#[tauri::command]
+async fn manga_mine(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    id: String,
+    page: usize,
+    block: usize,
+    mut line: LineSelection,
+) -> Result<MineOutcome, String> {
+    let text_box = state.manga.text_box(&id, page, block).map_err(|err| format!("{err:#}"))?;
+    with_word_details(&state, &mut line).await?;
+    // Where it's from: the series (the volume's title when imported alone),
+    // then the chapter or volume.
+    let series = if text_box.series.trim().is_empty() { text_box.title.clone() } else { text_box.series.clone() };
+    let chapter = (series != text_box.title).then(|| text_box.title.clone());
+    line.show = Some(jp_tv_core::mining::ShowRef {
+        title: series.clone(),
+        season: None,
+        episode: None,
+        episode_title: chapter.clone(),
+        movie: false,
+    });
+    let source = match &chapter {
+        Some(chapter) => format!("{series} · {chapter} · p. {}", page + 1),
+        None => format!("{series} · p. {}", page + 1),
+    };
+    let (file, size, bbox) = (text_box.file, text_box.page_size, text_box.bbox);
+    let picture = tauri::async_runtime::spawn_blocking(move || jp_tv_core::panel::card_picture(&file, size, bbox))
+        .await
+        .map_err(blocking_err)?;
+    let (image, picture_warning) = match picture {
+        Ok(bytes) => (Some(mining::Captured { bytes, extension: "jpg".into() }), None),
+        Err(err) => (None, Some(format!("picture: {err:#}"))),
+    };
+    let mut outcome = mining::mine_captured(line, image, None, &state.media_dir(), Some(source))
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+    outcome.warnings.extend(picture_warning);
+    // No time in a video.
+    outcome.card.start = None;
+    outcome.card.end = None;
+    let mut store = state.mining.lock().await;
+    store.cards.push(outcome.card.clone());
+    store.save(&state.cards_path()).map_err(|err| format!("saving card: {err:#}"))?;
+    let _ = app.emit("mined-card", &outcome);
+    Ok(outcome)
+}
+
 /// Subtitle file text (ASS, SRT, WebVTT, TTML) → timed lines, for pages
 /// that fetch subtitles themselves (streaming sites).
 #[tauri::command]
@@ -3105,6 +3155,7 @@ pub fn run() {
             manga_set_page,
             manga_delete,
             manga_jobs,
+            manga_mine,
             ai_explain,
             ai_presets,
             ai_check,
