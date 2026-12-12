@@ -1465,7 +1465,7 @@ export default function Player({
           {ai.ready && !aiFor && (paused || controls) && (
             // The line explained by the AI (the panel on the right).
             <button
-              className="sub-ask-ai"
+              className="ai-round-btn sub-ask-ai"
               onClick={() => askLine(active[active.length - 1])}
               title="Ask AI about this line"
               aria-label="Ask AI about this line"
@@ -1522,16 +1522,15 @@ export default function Player({
             miningWord={miningWord}
             onMine={mineWord}
           />
+          {ai.ready && hover.result && hover.result.groups.length > 0 && (
           <div className="dict-popup-foot">
             {ai.ready && hover.result && hover.result.groups.length > 0 && (
-              <button className="ghost" onClick={() => askAboutWord(hover)}>
-                Ask AI
+              <button className="dict-ask-ai" onClick={() => askAboutWord(hover)}>
+                ✦ Ask AI
               </button>
             )}
-            <button className="ghost" disabled={mining} onClick={() => mine(hover.cue)}>
-              ✎ Mine sentence only
-            </button>
           </div>
+          )}
         </div>
       )}
 

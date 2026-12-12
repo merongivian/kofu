@@ -749,11 +749,13 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
           )}
           {/* On the left, away from ✕ (on the right). */}
           <button
-            className={`manga-translate-btn${bubbleFor === active ? " on" : ""}`}
+            className={`ai-round-btn manga-translate-btn${bubbleFor === active ? " on" : ""}`}
             onClick={showTranslation}
             disabled={translating}
+            title="Ask AI"
+            aria-label="Ask AI"
           >
-            {translating ? <ProgressRing done={0} total={0} size={16} /> : "Ask AI"}
+            {translating ? <ProgressRing done={0} total={0} size={16} /> : "AI"}
           </button>
           <div className="manga-text-lines">
             {/* No dictionary while a bubble (AI or translation) is open: the
@@ -783,18 +785,17 @@ function MangaReader({ id, onClose, onError }: { id: string; onClose: () => void
           onPointerUp={(event) => event.stopPropagation()}
           onWheel={(event) => event.stopPropagation()}
         >
-          {aiReady && active && hover.result && hover.result.groups.length > 0 && (
-            // The looked-up word explained by the AI, as when picking it in
-            // the AI bubble: in the context of the whole sentence.
-            <button
-              className="dict-ask-ai"
-              onClick={() => askAboutWord(hover)}
-              title={`Ask AI about ${[...hover.cue.text.split("\n")[hover.line]].slice(hover.start, hover.start + hover.length).join("")}`}
-            >
-              Ask AI
-            </button>
-          )}
           <DictionaryPopup result={hover.result} coverage={coverage} mined={new Set()} miningWord={null} />
+          {aiReady && active && hover.result && hover.result.groups.length > 0 && (
+            // The looked-up word explained by the AI, in the context of the
+            // whole sentence: at the bottom, as in the player (the top right
+            // is for Mine buttons).
+            <div className="dict-popup-foot">
+              <button className="dict-ask-ai" onClick={() => askAboutWord(hover)}>
+                ✦ Ask AI
+              </button>
+            </div>
+          )}
         </div>
       )}
 
