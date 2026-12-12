@@ -58,6 +58,17 @@ pub struct TextBox {
     pub text: String,
 }
 
+/// ONNX Runtime's environment: started once and kept (it allows only one
+/// per process, so models loaded again later reuse it).
+fn environment() -> Result<ort::environment::Environment> {
+    static ENVIRONMENT: std::sync::OnceLock<ort::environment::Environment> = std::sync::OnceLock::new();
+    if let Some(env) = ENVIRONMENT.get() {
+        return Ok(env.clone());
+    }
+    let env = ort::init().with_name("kotoba-ocr").build().context("starting ONNX Runtime")?;
+    Ok(ENVIRONMENT.get_or_init(|| env).clone())
+}
+
 pub struct MangaOcr {
     detector: Session,
     encoder: Session,
@@ -73,7 +84,7 @@ impl MangaOcr {
                 bail!("text reading isn't installed ({file} missing)");
             }
         }
-        let env = ort::init().with_name("kotoba-ocr").build().context("starting ONNX Runtime")?;
+        let env = environment()?;
         let session = |file: &str| -> Result<Session> {
             #[allow(unused_mut)]
             let mut builder = Session::builder(&env).map_err(|e| anyhow::anyhow!("{e}"))?;
@@ -97,14 +108,25 @@ impl MangaOcr {
 
     /// A page image file: its size and text boxes.
     pub fn read_file(&mut self, path: &Path) -> Result<(u32, u32, Vec<TextBox>)> {
+        self.read_file_with(path, |_, _| {})
+    }
+
+    /// `read_file`, telling `progress` how many of the page's text boxes
+    /// are read, of how many (0 of n once they're found).
+    pub fn read_file_with(&mut self, path: &Path, progress: impl FnMut(usize, usize)) -> Result<(u32, u32, Vec<TextBox>)> {
         let page = image::open(path).with_context(|| format!("opening {}", path.display()))?;
         let (width, height) = page.dimensions();
-        Ok((width, height, self.read_page(&page)?))
+        Ok((width, height, self.read_page_with(&page, progress)?))
     }
 
     /// Every text box on a page, read, in reading order (right to left,
     /// top to bottom).
     pub fn read_page(&mut self, page: &DynamicImage) -> Result<Vec<TextBox>> {
+        self.read_page_with(page, |_, _| {})
+    }
+
+    /// `read_page`, telling `progress` how many boxes are read, of how many.
+    pub fn read_page_with(&mut self, page: &DynamicImage, mut progress: impl FnMut(usize, usize)) -> Result<Vec<TextBox>> {
         let mut boxes = self.detect(page)?;
         // Right to left by column, then top to bottom.
         boxes.sort_by(|a, b| {
@@ -112,8 +134,11 @@ impl MangaOcr {
             column(a).partial_cmp(&column(b)).unwrap_or(std::cmp::Ordering::Equal).then(a[1].total_cmp(&b[1]))
         });
         let mut read = Vec::new();
-        for bbox in boxes {
+        let total = boxes.len();
+        progress(0, total);
+        for (n, bbox) in boxes.into_iter().enumerate() {
             let text = self.read_box(page, bbox)?;
+            progress(n + 1, total);
             if text.trim().is_empty() {
                 continue;
             }

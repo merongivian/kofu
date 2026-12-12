@@ -1,26 +1,14 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
-import { open } from "@tauri-apps/plugin-dialog";
+import { listen } from "@tauri-apps/api/event";
 import { DictionaryPopup, type Coverage, type LookupResult, type TermGroup } from "./dictionary";
 import SubtitleLines from "./overlay/SubtitleLines";
 import { hoverOffset, useLookup, type Hover } from "./overlay/useLookup";
 import type { Cue } from "./overlay/types";
-import MangaBrowse from "./MangaBrowse";
+import MangaBrowse, { nextChapter, progressShare, type ChapterProgress, type ReadTarget, type SourceChapter, type SourceManga } from "./MangaBrowse";
 import ProgressRing from "./ProgressRing";
 import { AiExplanation, BubbleHead, EMPTY_EXPLANATION, useAiExplain, type Focus } from "./AiExplain";
-import { dismissDownload, generateText, onDownloadFinished, onTextFinished, retryDownload, useDownloads, useTextJobs } from "./mangaDownloads";
-
-/** A volume as the library lists it (see `manga_list`). */
-type VolumeSummary = {
-  id: string;
-  title: string;
-  series: string;
-  page_count: number;
-  page: number;
-  added: number;
-  cover: string | null;
-  has_text: boolean;
-};
+import { chapterName } from "./mangaDownloads";
 
 /** A text box on a page: mokuro's block, in the image's pixels. */
 type Block = { bbox: [number, number, number, number]; vertical: boolean; font_size: number; lines: string[] };
@@ -34,22 +22,17 @@ type Props = {
   onOpenSettings: () => void;
 };
 
-/** A volume's text being read (see `manga_read_text`). */
+/** A series in Continue reading: its chapter read last, and its picture
+ * (that chapter's first page). */
+type ContinueItem = ChapterProgress & { picture: string | null };
 
-/** The Manga section: the library, and the reader over it. */
+/** The Manga section (Netflix-style): what's being read, then the sources
+ * to browse; a chapter picked is fetched to read, and not kept. */
 export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) {
-  const [volumes, setVolumes] = useState<VolumeSummary[] | null>(null);
-  const [reading, setReading] = useState<string | null>(null);
-  const [importing, setImporting] = useState(false);
-  /** A volume asked to be removed: a second tap removes it. */
-  const [removing, setRemoving] = useState<string | null>(null);
-  const [tab, setTab] = useState<"library" | "browse">("library");
-  const downloads = useDownloads();
-  const active = downloads.filter((d) => d.status !== "failed").length;
-  /** Text reading (OCR) installed: downloads get their text read. */
+  /** Text reading (OCR) installed: chapters get their text read. */
   const [ocrInstalled, setOcrInstalled] = useState<boolean | null>(null);
-  /** Volumes having their text generated (or waiting, or failed), by id. */
-  const textJobs = useTextJobs();
+  const [reading, setReading] = useState<ReadTarget | null>(null);
+  const [continueItems, setContinueItems] = useState<ContinueItem[]>([]);
 
   useEffect(() => {
     invoke<{ installed: boolean }>("ocr_status")
@@ -57,87 +40,26 @@ export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) 
       .catch(() => setOcrInstalled(false));
   }, []);
 
-  const reload = useCallback(async () => {
-    try {
-      setVolumes(await invoke<VolumeSummary[]>("manga_list"));
-    } catch (err) {
-      onError(String(err));
-    }
-  }, [onError]);
-
-  useEffect(() => {
-    reload();
-  }, [reload]);
-
-  // A download finished: it's a volume now (its card replaces the progress one).
-  useEffect(() => onDownloadFinished(() => reload()), [reload]);
-  // A volume's text was generated: it has its text now.
-  useEffect(() => onTextFinished(() => reload()), [reload]);
-
-  async function importVolumes() {
-    // No file-type filter: the iPad's picker greys out types it doesn't know
-    // (".mokuro"); the app checks what was picked.
-    const picked = await open({ multiple: true, title: "Import manga (.mokuro with its images, or zip/cbz)" });
-    const paths = Array.isArray(picked) ? picked : picked ? [picked] : [];
-    if (!paths.length) return;
-    setImporting(true);
-    try {
-      const added = await invoke<VolumeSummary[]>("manga_import", { paths });
-      onNotice(added.length === 1 ? `Imported ${added[0].title}` : `Imported ${added.length} volumes`);
-    } catch (err) {
-      onError(String(err));
-    } finally {
-      setImporting(false);
-      reload();
-    }
-  }
-
-  async function remove(volume: VolumeSummary) {
-    if (removing !== volume.id) {
-      setRemoving(volume.id);
-      window.setTimeout(() => setRemoving((current) => (current === volume.id ? null : current)), 3000);
-      return;
-    }
-    setRemoving(null);
-    try {
-      await invoke("manga_delete", { id: volume.id });
-      onNotice(`Removed ${volume.title}`);
-    } catch (err) {
-      onError(String(err));
-    }
-    reload();
-  }
+  const refreshContinue = useCallback(() => {
+    invoke<ContinueItem[]>("manga_continue")
+      .then(setContinueItems)
+      .catch(() => {});
+  }, []);
+  useEffect(() => refreshContinue(), [refreshContinue]);
 
   return (
     <>
       <section className="hero compact manga-hero">
         <div>
           <p className="eyebrow">Manga</p>
-          <h2>{tab === "library" ? "Your manga" : "Browse sources"}</h2>
-          <div className="chip-row manga-tabs" role="tablist">
-            <button role="tab" className={`view-chip${tab === "library" ? " on" : ""}`} onClick={() => setTab("library")}>
-              Library{active > 0 ? ` · ${active}↓` : ""}
-            </button>
-            <button role="tab" className={`view-chip${tab === "browse" ? " on" : ""}`} onClick={() => setTab("browse")}>
-              Browse
-            </button>
-          </div>
+          <h2>Read in Japanese</h2>
         </div>
-        {tab === "library" && (
-          <button className="play" onClick={importVolumes} disabled={importing}>
-            {importing ? "Importing…" : "＋ Import file"}
-          </button>
-        )}
       </section>
-
-      {tab === "browse" && (
-        <MangaBrowse onError={onError} onNotice={onNotice} onRead={(id) => setReading(id)} onLibraryChanged={reload} />
-      )}
 
       {ocrInstalled === false && (
         <div className="manga-ocr-hint">
           <span>
-            Install <strong>text reading</strong> to get each chapter's text, to tap and look up, when it downloads.
+            Install <strong>text reading</strong> to get each chapter's text, to tap and look up.
           </span>
           <button className="ghost" onClick={onOpenSettings}>
             Open Settings
@@ -145,125 +67,257 @@ export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) 
         </div>
       )}
 
-      {tab === "library" && volumes && volumes.length === 0 && downloads.length === 0 && (
-        <div className="empty">
-          <div className="empty-mark">本</div>
-          <h3>No manga yet</h3>
-          <p>
-            Import a <code>.cbz</code> or <code>.zip</code> of pages (with its <code>.mokuro</code> file for tap-to-look-up), or
-            download chapters from your sources in Browse.
-          </p>
-        </div>
-      )}
-
-      {tab === "library" && volumes && (volumes.length > 0 || downloads.length > 0) && (
-        <section className="poster-grid manga-grid">
-          {/* Chapters downloading (or waiting, or failed): their cover dimmed,
-              progress in the middle; they become volumes when done. */}
-          {downloads.map((d) => (
-            <div key={d.key} className="manga-card downloading">
-              <div className="poster" aria-busy={d.status !== "failed"}>
-                <div className="poster-art">
-                  {d.manga.cover ? <img src={d.manga.cover} alt="" referrerPolicy="no-referrer" /> : "本"}
-                  <div className={`download-overlay${d.status === "failed" ? " failed" : ""}`}>
-                    {d.status === "failed" ? (
-                      <>
-                        <span className="download-failed" title={d.error ?? undefined}>
-                          !
-                        </span>
-                        <button className="ghost" onClick={() => retryDownload(d)}>
-                          Retry
-                        </button>
-                      </>
-                    ) : d.status === "queued" ? (
-                      <span className="download-label">Queued</span>
-                    ) : (
-                      <>
-                        <ProgressRing done={d.done} total={d.total} size={54} />
-                        <span className="download-label">
-                          {d.total ? `${d.done} / ${d.total}` : "Starting…"}
-                        </span>
-                      </>
-                    )}
-                  </div>
-                </div>
-                <div className="poster-meta">
-                  <strong>{d.name}</strong>
-                  <span>{d.manga.title}</span>
-                </div>
-              </div>
-              {d.status === "failed" && (
-                <button className="ghost danger manga-remove" onClick={() => dismissDownload(d)}>
-                  Remove
-                </button>
-              )}
-            </div>
-          ))}
-          {volumes.map((volume) => {
-            const job = textJobs[volume.id];
-            const text = job && job.status !== "failed" ? job : null;
-            return (
-            <div key={volume.id} className={`manga-card${text ? " downloading" : ""}`}>
-              <button className="poster" onClick={() => setReading(volume.id)} title={volume.title}>
-                <div className="poster-art">
-                  {volume.cover ? <img src={convertFileSrc(volume.cover)} alt="" loading="lazy" /> : "本"}
-                  {text && (
-                    <div className="download-overlay">
-                      {text.status === "queued" ? (
-                        <span className="download-label">Waiting to generate text</span>
-                      ) : (
-                        <>
-                          <ProgressRing done={text.done} total={text.total} size={54} />
-                          <span className="download-label">
-                            {text.total ? `Generating text ${text.done} / ${text.total}` : "Starting…"}
-                          </span>
-                        </>
-                      )}
-                    </div>
-                  )}
-                </div>
-                {!volume.has_text && !text && (
-                  <span className="seed-badge none" title={job?.error ?? undefined}>
-                    {job?.status === "failed" ? "Text failed" : "No text"}
-                  </span>
-                )}
-                <div className="poster-meta">
-                  <strong>{volume.title}</strong>
-                  <span>
-                    {volume.series ? `${volume.series} · ` : ""}
-                    {volume.page > 0 ? `p. ${volume.page + 1} / ${volume.page_count}` : `${volume.page_count} pages`}
-                  </span>
-                </div>
-              </button>
-              <div className="manga-card-actions">
-                {!volume.has_text && ocrInstalled && !text && (
-                  <button className="ghost" onClick={() => generateText(volume.id)}>
-                    Generate text
-                  </button>
-                )}
-                <button className="ghost danger manga-remove" onClick={() => remove(volume)}>
-                  {removing === volume.id ? "Tap again to remove" : "Remove"}
-                </button>
-              </div>
-            </div>
-            );
-          })}
+      {continueItems.length > 0 && (
+        <section className="continue-reading">
+          <h3>Continue reading</h3>
+          <div className="continue-cards">
+            {continueItems.map((item) => (
+              <ContinueCard key={`${item.source}|${item.manga.key}`} item={item} onRead={setReading} />
+            ))}
+          </div>
         </section>
       )}
 
+      <MangaBrowse onError={onError} onRead={setReading} />
+
       {reading && (
-        <MangaReader
-          key={reading}
-          id={reading}
-          onClose={() => {
-            setReading(null);
-            reload();
-          }}
+        <ChapterSession
+          key={`${reading.source}|${reading.manga.key}|${reading.chapter.key}`}
+          target={reading}
+          ocrInstalled={ocrInstalled !== false}
           onError={onError}
           onNotice={onNotice}
+          onNext={setReading}
+          onClose={() => {
+            setReading(null);
+            refreshContinue();
+          }}
         />
       )}
     </>
+  );
+}
+
+/** A series being read: the chapter's first page (finished: the series'
+ * cover, and the chapter after it), its name and chapter, how far. */
+function ContinueCard({ item, onRead }: { item: ContinueItem; onRead: (target: ReadTarget) => void }) {
+  const upNext = item.finished ? item.next : null;
+  const caughtUp = item.finished && !item.next;
+  const share = upNext ? 0 : progressShare(item);
+  const picture = item.finished ? item.manga.cover : item.picture ? convertFileSrc(item.picture) : item.manga.cover;
+  const open = () =>
+    onRead(
+      upNext
+        ? { source: item.source, manga: item.manga, chapter: upNext }
+        : { source: item.source, manga: item.manga, chapter: item.chapter, next: item.next },
+    );
+  return (
+    <button className="continue-card" onClick={open} title={item.manga.title}>
+      <div className="continue-art">
+        {picture ? <img src={picture} alt="" loading="lazy" referrerPolicy="no-referrer" /> : <span>本</span>}
+        {upNext && <span className="continue-badge">Up next</span>}
+        {/* How far (Netflix-style): a bar along the bottom. */}
+        {share > 0 && !caughtUp && (
+          <span className="continue-bar">
+            <span style={{ width: `${share * 100}%` }} />
+          </span>
+        )}
+      </div>
+      <div className="continue-meta">
+        <strong>{item.manga.title}</strong>
+        <span>
+          {upNext ? chapterName(upNext) : chapterName(item.chapter)}
+          {caughtUp ? " ✓" : !upNext && share > 0 ? ` · ${Math.round(share * 100)}%` : ""}
+        </span>
+      </div>
+    </button>
+  );
+}
+
+
+type DownloadEvent = { source: string; manga: string; chapter: string; done: number; total: number; error: string | null; finished: boolean; volume?: string | null };
+type TextEvent = { volume: string; done: number; total: number; page?: number | null; error: string | null; finished: boolean };
+type TextStep = { volume: string; step: "models" | "boxes"; page?: number; done?: number; total?: number };
+
+/**
+ * A chapter picked to read: its pages fetched and all its text read (so
+ * turning a page never waits), with progress; then the reader. Closing
+ * deletes what was fetched (it's not kept).
+ */
+function ChapterSession({
+  target,
+  ocrInstalled,
+  onError,
+  onNotice,
+  onNext,
+  onClose,
+}: {
+  target: ReadTarget;
+  ocrInstalled: boolean;
+  onError: (message: string) => void;
+  onNotice: (message: string) => void;
+  onNext: (target: ReadTarget) => void;
+  onClose: () => void;
+}) {
+  const { source, manga, chapter } = target;
+  const [volume, setVolume] = useState<string | null>(null);
+  const [pages, setPages] = useState<{ done: number; total: number } | null>(null);
+  const [text, setText] = useState<{ done: number; total: number } | null>(null);
+  const [ready, setReady] = useState(false);
+  const [failed, setFailed] = useState<string | null>(null);
+  const [next, setNext] = useState<SourceChapter | null | undefined>(target.next);
+  const volumeRef = useRef<string | null>(null);
+  /** Text pages done, by volume (its events may come before its id is known). */
+  const textDone = useRef(new Map<string, { done: number; total: number; finished: boolean }>());
+  /** What the text reader is doing for the first page: getting ready, or
+   * reading its sentences (how many of how many), by volume. */
+  const steps = useRef(new Map<string, TextStep>());
+  const [step, setStep] = useState<TextStep | null>(null);
+  const closed = useRef(false);
+
+  // The chapter after this one, when it wasn't known (for Next chapter).
+  useEffect(() => {
+    if (target.next !== undefined) return;
+    let alive = true;
+    invoke<SourceManga>("manga_details", { id: source, manga })
+      .then((full) => {
+        if (alive) setNext(nextChapter(full.chapters ?? [], chapter));
+      })
+      .catch(() => {
+        if (alive) setNext(null);
+      });
+    return () => {
+      alive = false;
+    };
+  }, [chapter, manga, source, target.next]);
+
+  /** Enough text to open (or none to wait for). */
+  const check = useCallback(
+    (id: string) => {
+      const t = textDone.current.get(id);
+      if (!ocrInstalled || !t) return;
+      setText({ done: t.done, total: t.total });
+      // All of it before opening: reading then never waits.
+      if (t.finished) setReady(true);
+    },
+    [ocrInstalled],
+  );
+
+  const arrived = useCallback(
+    (id: string) => {
+      volumeRef.current = id;
+      setVolume(id);
+      if (!ocrInstalled) setReady(true);
+      else {
+        setStep(steps.current.get(id) ?? null);
+        check(id);
+      }
+    },
+    [check, ocrInstalled],
+  );
+
+  useEffect(() => {
+    let alive = true;
+    const stops = [
+      listen<TextStep>("manga-text-step", ({ payload: e }) => {
+        steps.current.set(e.volume, e);
+        if (e.volume === volumeRef.current) setStep(e);
+      }),
+      listen<DownloadEvent>("manga-download", ({ payload: e }) => {
+        if (e.source !== source || e.manga !== manga.key || e.chapter !== chapter.key) return;
+        if (e.finished && e.error) setFailed(e.error);
+        else if (e.finished && e.volume) arrived(e.volume);
+        else setPages({ done: e.done, total: e.total });
+      }),
+      listen<TextEvent>("manga-text", ({ payload: e }) => {
+        if (e.finished && e.error && e.volume === volumeRef.current) {
+          // No text (it failed): read without it.
+          setReady(true);
+          return;
+        }
+        textDone.current.set(e.volume, { done: e.done, total: e.total, finished: e.finished });
+        if (e.volume === volumeRef.current) check(e.volume);
+      }),
+    ];
+    Promise.all(stops).then(() =>
+      invoke<{ volume: string | null; page: number; text: boolean }>("manga_read", { id: source, manga, chapter, next: target.next ?? null })
+        .then((start) => {
+          if (!alive || !start.volume) return;
+          // Here already (kept, or still from before): read now, or once its
+          // first page's text is in when it has none yet.
+          if (start.text) arrived(start.volume);
+          else {
+            volumeRef.current = start.volume;
+            setVolume(start.volume);
+            setReady(true);
+          }
+        })
+        .catch((err) => {
+          if (alive) setFailed(String(err));
+        }),
+    );
+    return () => {
+      alive = false;
+      stops.forEach((stop) => stop.then((unlisten) => unlisten()));
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const close = useCallback(
+    async (then?: () => void) => {
+      if (closed.current) return;
+      closed.current = true;
+      await invoke("manga_read_close", { volume: volumeRef.current, source, manga: manga.key, chapter: chapter.key }).catch(() => {});
+      (then ?? onClose)();
+    },
+    [chapter.key, manga.key, onClose, source],
+  );
+
+  if (ready && volume) {
+    return (
+      <MangaReader
+        id={volume}
+        reading={{ source, manga, chapter }}
+        next={next ?? null}
+        onNext={(chapterAfter) => close(() => onNext({ source, manga, chapter: chapterAfter }))}
+        onClose={() => close()}
+        onError={onError}
+        onNotice={onNotice}
+      />
+    );
+  }
+
+  // Getting it ready: the series' cover, the chapter, how far.
+  const stage = failed
+    ? null
+    : volume || text
+      ? step?.step === "models"
+        ? { label: "Getting the text reader ready…", done: 0, total: 0 }
+        : text && text.total > 0
+          ? { label: `Reading the text · ${text.done} / ${text.total} pages`, done: text.done, total: text.total }
+          : { label: "Reading the text…", done: 0, total: 0 }
+        : pages && pages.total > 0
+          ? { label: `Getting the pages · ${pages.done} / ${pages.total}`, done: pages.done, total: pages.total }
+          : { label: "Getting the chapter…", done: 0, total: 0 };
+  return (
+    <div className="chapter-loading">
+      {manga.cover && <img className="chapter-loading-art" src={manga.cover} alt="" referrerPolicy="no-referrer" />}
+      <div className="chapter-loading-body">
+        <strong>{manga.title}</strong>
+        <span>{chapterName(chapter)}</span>
+        {stage ? (
+          <div className="chapter-loading-progress">
+            <ProgressRing done={stage.done} total={stage.total} size={22} />
+            <span>{stage.label}</span>
+          </div>
+        ) : (
+          <p className="chapter-loading-error">Couldn't get it: {failed}</p>
+        )}
+        <button className="ghost" onClick={() => close()}>
+          {failed ? "Back" : "Cancel"}
+        </button>
+      </div>
+    </div>
   );
 }
 
@@ -288,11 +342,19 @@ const NO_ZOOM: Zoom = { scale: 1, x: 0, y: 0 };
 
 function MangaReader({
   id,
+  reading,
+  next,
+  onNext,
   onClose,
   onError,
   onNotice,
 }: {
   id: string;
+  /** Where the chapter is from: its progress is kept (Continue reading). */
+  reading?: { source: string; manga: SourceManga; chapter: SourceChapter };
+  /** The chapter after it (Next chapter, on its last page). */
+  next?: SourceChapter | null;
+  onNext?: (chapter: SourceChapter) => void;
   onClose: () => void;
   onError: (message: string) => void;
   onNotice: (message: string) => void;
@@ -336,6 +398,7 @@ function MangaReader({
   }, [id, onClose, onError]);
 
 
+
   // The stage's size: pages are fitted to it.
   useLayoutEffect(() => {
     const stage = stageRef.current;
@@ -355,12 +418,37 @@ function MangaReader({
   const spread = box.width > box.height;
   const shown = useMemo(() => (volume ? spreadAt(page, count, spread) : []), [count, page, spread, volume]);
 
-  // Remember the page (a moment after turning, not on every flick).
+  // Remember the page (a moment after turning, not on every flick), and
+  // how far into the chapter (finished: its last page is showing).
+  const lastShown = volume ? spreadAt(page, volume.pages.length, box.width > box.height).slice(-1)[0] : 0;
+  const atEnd = !!volume && lastShown >= volume.pages.length - 1;
+  const saveProgress = useCallback(async () => {
+    if (!volume) return;
+    await Promise.all([
+      invoke("manga_set_page", { id, page }).catch(() => {}),
+      reading
+        ? invoke("manga_progress", {
+            volume: id,
+            source: reading.source,
+            manga: reading.manga.key,
+            chapter: reading.chapter.key,
+            page: lastShown,
+            pages: volume.pages.length,
+            finished: atEnd,
+          }).catch(() => {})
+        : null,
+    ]);
+  }, [atEnd, id, lastShown, page, reading, volume]);
   useEffect(() => {
     if (!volume) return;
-    const timer = window.setTimeout(() => invoke("manga_set_page", { id, page }).catch(() => {}), 600);
+    const timer = window.setTimeout(saveProgress, 600);
     return () => window.clearTimeout(timer);
-  }, [id, page, volume]);
+  }, [saveProgress, volume]);
+  /** Leaving: where it got to is saved first (not lost to the moment's wait). */
+  const leave = useCallback(async () => {
+    await saveProgress();
+    onClose();
+  }, [onClose, saveProgress]);
 
   // The next pages, ready before they're turned to.
   useEffect(() => {
@@ -391,13 +479,13 @@ function MangaReader({
     const onKey = (event: KeyboardEvent) => {
       if (event.key === "Escape") {
         if (hover) hide();
-        else onClose();
+        else leave();
       } else if (event.key === "ArrowLeft") go(1); // right to left: left is forward
       else if (event.key === "ArrowRight") go(-1);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
-  }, [go, hide, hover, onClose]);
+  }, [go, hide, hover, leave]);
 
   // Zoom: keep the stage's content inside it (no empty space dragged in).
   const clampZoom = useCallback(
@@ -856,11 +944,23 @@ function MangaReader({
 
     </div>
 
-      {/* Floating over the full-screen pages, always there: back to the
-          library and the page number. */}
-      <button className="manga-float library" onClick={onClose} title="Back to the library (Esc)">
-        ‹ Library
+      {/* Floating over the full-screen pages, always there: back, and the
+          page number. */}
+      <button className="manga-float library" onClick={leave} title="Back (Esc)">
+        ‹ Back
       </button>
+      {/* The last page: the next chapter (Netflix's Next episode). */}
+      {atEnd && next && onNext && (
+        <button
+          className="manga-float next-chapter"
+          onClick={async () => {
+            await saveProgress();
+            onNext(next);
+          }}
+        >
+          Next · {chapterName(next)} ›
+        </button>
+      )}
       <span className="manga-float page-number">
         {shown.map((i) => i + 1).join("–")} / {count}
       </span>

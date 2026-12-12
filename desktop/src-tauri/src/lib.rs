@@ -19,6 +19,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 mod manga_jobs;
+mod manga_reading;
 mod web_window;
 #[cfg(target_os = "macos")]
 mod web_audio;
@@ -40,6 +41,8 @@ struct AppState {
     manga_ocr: Arc<std::sync::Mutex<Option<manga_ocr::MangaOcr>>>,
     /// Chapter downloads and text generation, queued on disk (see `manga_jobs`).
     manga_jobs: manga_jobs::MangaJobs,
+    /// What's been read, chapter by chapter (see `manga_reading`).
+    manga_reading: Arc<manga_reading::MangaReading>,
     /// The OCR models being downloaded (one download at a time).
     ocr_installing: Arc<std::sync::atomic::AtomicBool>,
     /// Manga sources loaded so far (their programs, running), by id.
@@ -1406,10 +1409,126 @@ async fn manga_download(
     manga_engine(&state, &id)?;
     let jobs = chapters
         .into_iter()
-        .map(|chapter| manga_jobs::DownloadJob { source: id.clone(), manga: manga.clone(), chapter })
+        .map(|chapter| manga_jobs::DownloadJob { source: id.clone(), manga: manga.clone(), chapter, temporary: false, start_page: 0 })
         .collect();
     state.manga_jobs.add_downloads(&app, jobs);
     Ok(())
+}
+
+/// Reading a chapter (Netflix-style): it's fetched to read now, ahead of
+/// other downloads, its text from the page reached before; not kept (see
+/// `manga_read_close`). `volume`: it's here already (ready); else wait for
+/// its `manga-download` events. `page`: where to open.
+#[derive(Serialize)]
+struct ReadStart {
+    volume: Option<String>,
+    page: usize,
+    /// Its text is being read (pages without it yet show blurred).
+    text: bool,
+}
+
+#[tauri::command]
+async fn manga_read(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    id: String,
+    manga: manga_runtime::Manga,
+    chapter: manga_runtime::Chapter,
+    next: Option<manga_runtime::Chapter>,
+) -> Result<ReadStart, String> {
+    let page = state.manga_reading.start(&id, manga.clone(), chapter.clone(), next);
+    let here = state.manga.list().into_iter().find(|v| {
+        v.origin.as_ref().is_some_and(|o| o.source == id && o.manga == manga.key && o.chapter == chapter.key)
+    });
+    if let Some(volume) = here {
+        let _ = state.manga.set_page(&volume.id, page);
+        // Here but without its text (it failed, or text reading came
+        // later): read it now, from this page.
+        let text = !volume.has_text && manga_ocr::installed(&ocr_dir(&state));
+        if text {
+            state.manga_jobs.add_text_first(&app, &volume.id);
+        }
+        return Ok(ReadStart { volume: Some(volume.id), page, text });
+    }
+    // The source works (it's installed and loads) before queueing.
+    manga_engine(&state, &id)?;
+    state
+        .manga_jobs
+        .add_downloads(&app, vec![manga_jobs::DownloadJob { source: id, manga, chapter, temporary: true, start_page: page }]);
+    Ok(ReadStart { volume: None, page, text: manga_ocr::installed(&ocr_dir(&state)) })
+}
+
+/// The reader closed (or gave up waiting): a chapter fetched only to read
+/// is deleted, and not fetched or read any further.
+#[tauri::command]
+async fn manga_read_close(
+    state: tauri::State<'_, AppState>,
+    volume: Option<String>,
+    source: String,
+    manga: String,
+    chapter: String,
+) -> Result<(), String> {
+    state.manga_jobs.forget_download(&source, &manga, &chapter);
+    if let Some(volume) = volume {
+        let temporary = state.manga.open(&volume).map(|v| v.volume.temporary).unwrap_or(false);
+        if temporary {
+            state.manga_jobs.forget_text(&volume);
+            state.manga.delete(&volume).map_err(|err| format!("{err:#}"))?;
+        }
+    }
+    Ok(())
+}
+
+/// The page reached in a chapter being read (`finished`: its last page is
+/// showing).
+#[tauri::command]
+async fn manga_progress(
+    state: tauri::State<'_, AppState>,
+    volume: String,
+    source: String,
+    manga: String,
+    chapter: String,
+    page: usize,
+    pages: usize,
+    finished: bool,
+) -> Result<(), String> {
+    // Its first page: the series' picture (made once, off the main thread).
+    let first = state.manga.page_files(&volume).ok().and_then(|files| files.into_iter().next());
+    let reading = state.manga_reading.clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        reading.progress(&source, &manga, &chapter, page, pages, finished, first.as_deref());
+    })
+    .await
+    .map_err(blocking_err)
+}
+
+/// Continue reading: the series read last, newest first.
+#[derive(Serialize)]
+struct ContinueItem {
+    #[serde(flatten)]
+    progress: manga_reading::ChapterProgress,
+    /// The series' picture (the read chapter's first page), a file.
+    picture: Option<String>,
+}
+
+#[tauri::command]
+async fn manga_continue(state: tauri::State<'_, AppState>) -> Result<Vec<ContinueItem>, String> {
+    Ok(state
+        .manga_reading
+        .recent()
+        .into_iter()
+        .map(|(progress, picture)| ContinueItem { progress, picture })
+        .collect())
+}
+
+/// What's been read of a series, by chapter.
+#[tauri::command]
+async fn manga_series_progress(
+    state: tauri::State<'_, AppState>,
+    source: String,
+    manga: String,
+) -> Result<Vec<manga_reading::ChapterProgress>, String> {
+    Ok(state.manga_reading.of_series(&source, &manga))
 }
 
 /// The chapters downloading and the text being generated (or waiting),
@@ -3093,6 +3212,7 @@ pub fn run() {
                 .and_then(|bytes| serde_json::from_slice(&bytes).ok())
                 .unwrap_or_default();
             let manga_jobs = manga_jobs::MangaJobs::open(&data_dir);
+            let manga_reading = Arc::new(manga_reading::MangaReading::open(&data_dir));
             app.manage(AppState {
                 engine: OnceCell::new(),
                 data_dir,
@@ -3105,6 +3225,7 @@ pub fn run() {
                 manga_engines: Default::default(),
                 manga_ocr: Default::default(),
                 manga_jobs,
+                manga_reading,
                 ocr_installing: Default::default(),
                 japan,
                 anime,
@@ -3156,6 +3277,11 @@ pub fn run() {
             manga_delete,
             manga_jobs,
             manga_mine,
+            manga_read,
+            manga_read_close,
+            manga_progress,
+            manga_continue,
+            manga_series_progress,
             ai_explain,
             ai_presets,
             ai_check,

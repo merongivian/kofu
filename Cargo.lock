@@ -1926,6 +1926,7 @@ dependencies = [
  "base64 0.21.7",
  "flexaudio",
  "futures-util",
+ "image",
  "jp_tv_core",
  "manga_ocr",
  "manga_runtime",

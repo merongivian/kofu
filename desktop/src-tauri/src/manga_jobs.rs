@@ -23,6 +23,13 @@ pub struct DownloadJob {
     pub source: String,
     pub manga: manga_runtime::Manga,
     pub chapter: manga_runtime::Chapter,
+    /// Fetched to read now, not kept (deleted when the reader closes):
+    /// ahead of other chapters, its text from the page being read.
+    #[serde(default)]
+    pub temporary: bool,
+    /// The page the reader opens at (its text is read first).
+    #[serde(default)]
+    pub start_page: usize,
 }
 
 impl DownloadJob {
@@ -50,6 +57,8 @@ struct Inner {
     queue: Queue,
     /// A worker is going through each queue.
     downloading: bool,
+    /// Volumes whose text generation was stopped (closed, deleted).
+    stopped: std::collections::HashSet<String>,
     reading: bool,
     /// How far the first job of each queue is (pages done, of).
     download_progress: Option<(usize, usize)>,
@@ -97,12 +106,21 @@ impl MangaJobs {
         }
     }
 
-    /// The app opened: carry on with what was left.
+    /// The app opened: chapters fetched only to read are gone (the reader
+    /// isn't open any more); carry on with what was left.
     pub fn resume(&self, app: &AppHandle) {
+        let state = app.state::<AppState>();
+        let deleted = state.manga.delete_temporary();
         let (downloads, texts) = {
-            let inner = self.inner.lock().unwrap();
+            let mut inner = self.inner.lock().unwrap();
+            inner.queue.downloads.retain(|j| !j.temporary);
+            inner.queue.texts.retain(|v| !deleted.contains(v));
+            self.save(&inner.queue);
             (inner.queue.downloads.len(), inner.queue.texts.len())
         };
+        if !deleted.is_empty() {
+            self.log(&format!("app opened: deleted {} chapter(s) left from reading", deleted.len()));
+        }
         if downloads + texts == 0 {
             return;
         }
@@ -145,13 +163,21 @@ impl MangaJobs {
         {
             let mut inner = self.inner.lock().unwrap();
             for mut job in jobs {
-                if inner.queue.downloads.iter().any(|j| j.same(&job)) {
+                if let Some(queued) = inner.queue.downloads.iter_mut().find(|j| j.same(&job)) {
+                    // Wanted to keep now: not deleted after reading.
+                    queued.temporary &= job.temporary;
                     continue;
                 }
                 // The series' chapter list isn't needed to download one.
                 job.manga.chapters = None;
-                self.log(&format!("download queued: {}", job.describe()));
-                inner.queue.downloads.push(job);
+                self.log(&format!("{} queued: {}", if job.temporary { "reading" } else { "download" }, job.describe()));
+                if job.temporary {
+                    // To read now: next, after the one downloading.
+                    let at = if inner.downloading { 1.min(inner.queue.downloads.len()) } else { 0 };
+                    inner.queue.downloads.insert(at, job);
+                } else {
+                    inner.queue.downloads.push(job);
+                }
             }
             self.save(&inner.queue);
         }
@@ -159,10 +185,25 @@ impl MangaJobs {
     }
 
     pub fn add_text(&self, app: &AppHandle, volume: &str) {
+        self.queue_text(app, volume, false);
+    }
+
+    /// Text for a chapter being read: next, after the one being generated.
+    pub fn add_text_first(&self, app: &AppHandle, volume: &str) {
+        self.queue_text(app, volume, true);
+    }
+
+    fn queue_text(&self, app: &AppHandle, volume: &str, first: bool) {
         {
             let mut inner = self.inner.lock().unwrap();
+            inner.stopped.remove(volume);
             if !inner.queue.texts.iter().any(|v| v == volume) {
-                inner.queue.texts.push(volume.to_string());
+                if first {
+                    let at = if inner.reading { 1.min(inner.queue.texts.len()) } else { 0 };
+                    inner.queue.texts.insert(at, volume.to_string());
+                } else {
+                    inner.queue.texts.push(volume.to_string());
+                }
                 self.save(&inner.queue);
                 self.log(&format!("text queued: {volume}"));
             }
@@ -171,15 +212,36 @@ impl MangaJobs {
         self.start_workers(app);
     }
 
-    /// A volume was removed: its text isn't wanted any more (if it's being
-    /// generated, that stops when it can't save it).
+    /// A volume was removed (or closed, fetched only to read): its text
+    /// isn't wanted any more; if it's being generated, that stops after the
+    /// page being read.
     pub fn forget_text(&self, volume: &str) {
         let mut inner = self.inner.lock().unwrap();
         let working = inner.reading && inner.queue.texts.first().map(String::as_str) == Some(volume);
-        if !working {
+        if working {
+            inner.stopped.insert(volume.to_string());
+        } else {
             inner.queue.texts.retain(|v| v != volume);
             self.save(&inner.queue);
         }
+    }
+
+    /// A chapter fetched to read isn't wanted any more (the reader closed
+    /// before it was ready): not fetched.
+    pub fn forget_download(&self, source: &str, manga: &str, chapter: &str) {
+        let mut inner = self.inner.lock().unwrap();
+        let downloading = inner.downloading;
+        let mut index = 0;
+        inner.queue.downloads.retain(|j| {
+            let keep = !(j.temporary && j.source == source && j.manga.key == manga && j.chapter.key == chapter && !(downloading && index == 0));
+            index += 1;
+            keep
+        });
+        self.save(&inner.queue);
+    }
+
+    fn stopped(&self, volume: &str) -> bool {
+        self.inner.lock().unwrap().stopped.contains(volume)
     }
 
     fn start_workers(&self, app: &AppHandle) {
@@ -239,6 +301,7 @@ fn run_downloads(app: &AppHandle) {
                 }
             }
         };
+        let volume_id = std::cell::RefCell::new(None::<String>);
         let report = |done: usize, total: usize, error: Option<&str>, finished: bool| {
             if !finished {
                 jobs.inner.lock().unwrap().download_progress = Some((done, total));
@@ -248,6 +311,7 @@ fn run_downloads(app: &AppHandle) {
                 serde_json::json!({
                     "source": job.source, "manga": job.manga.key, "chapter": job.chapter.key,
                     "done": done, "total": total, "error": error, "finished": finished,
+                    "volume": volume_id.borrow().clone(),
                 }),
             );
         };
@@ -266,8 +330,16 @@ fn run_downloads(app: &AppHandle) {
         match outcome {
             Ok((volume, pages)) => {
                 jobs.log(&format!("downloaded {} as {volume}: {pages} pages in {} s", job.describe(), started.elapsed().as_secs()));
+                *volume_id.borrow_mut() = Some(volume.clone());
+                if job.start_page > 0 {
+                    let _ = state.manga.set_page(&volume, job.start_page);
+                }
                 if manga_ocr::installed(&crate::ocr_dir(&state)) {
-                    jobs.add_text(app, &volume);
+                    if job.temporary {
+                        jobs.add_text_first(app, &volume);
+                    } else {
+                        jobs.add_text(app, &volume);
+                    }
                 } else {
                     jobs.log("text reading isn't installed: no text generated");
                 }
@@ -315,7 +387,10 @@ fn download(state: &AppState, job: &DownloadJob, mut progress: impl FnMut(usize,
     let count = images.len();
     let title = crate::chapter_title(&job.chapter);
     let origin = jp_tv_core::manga::Origin { source: job.source.clone(), manga: job.manga.key.clone(), chapter: job.chapter.key.clone() };
-    let volume = state.manga.add_downloaded(&job.manga.title, &title, images, origin).map_err(|err| format!("{err:#}"))?;
+    let volume = state
+        .manga
+        .add_downloaded(&job.manga.title, &title, images, origin, job.temporary)
+        .map_err(|err| format!("{err:#}"))?;
     Ok((volume.id, count))
 }
 
@@ -337,19 +412,19 @@ fn run_texts(app: &AppHandle) {
                 }
             }
         };
-        let report = |done: usize, total: usize, error: Option<&str>, finished: bool| {
+        let report = |done: usize, total: usize, page: Option<usize>, error: Option<&str>, finished: bool| {
             if !finished {
                 jobs.inner.lock().unwrap().text_progress = Some((done, total));
             }
             let _ = app.emit(
                 "manga-text",
-                serde_json::json!({ "volume": volume, "queued": false, "done": done, "total": total, "error": error, "finished": finished }),
+                serde_json::json!({ "volume": volume, "queued": false, "done": done, "total": total, "page": page, "error": error, "finished": finished }),
             );
         };
         jobs.log(&format!("generating text: {volume}"));
         let started = Instant::now();
         let outcome = if manga_ocr::installed(&dir) {
-            generate_text(&state, &dir, &volume, |done, total| report(done, total, None, false))
+            generate_text(app, &state, &dir, &volume, |done, total, page| report(done, total, page, None, false))
         } else {
             Err("text reading isn't installed (Settings)".to_string())
         };
@@ -358,16 +433,17 @@ fn run_texts(app: &AppHandle) {
             if let Some(n) = inner.queue.texts.iter().position(|v| *v == volume) {
                 inner.queue.texts.remove(n);
             }
+            inner.stopped.remove(&volume);
             jobs.save(&inner.queue);
         }
         match outcome {
             Ok(summary) => {
                 jobs.log(&format!("text generated: {volume}: {summary} in {} s", started.elapsed().as_secs()));
-                report(0, 0, None, true);
+                report(0, 0, None, None, true);
             }
             Err(error) => {
                 jobs.log(&format!("text generation failed: {volume}: {error}"));
-                report(0, 0, Some(&error), true);
+                report(0, 0, None, Some(&error), true);
             }
         }
     }
@@ -376,23 +452,49 @@ fn run_texts(app: &AppHandle) {
     }
 }
 
-/// Read a volume's text, page by page, and save it with the volume. A
-/// page that fails is tried again a little later, then left without text.
-fn generate_text(state: &AppState, dir: &Path, id: &str, mut progress: impl FnMut(usize, usize)) -> Result<String, String> {
+/// Read a volume's text, page by page, each saved with the volume as it's
+/// read (the reader shows it at once). The next page is always the first
+/// not done from where the reader is (the page last open: a reader that
+/// skipped ahead gets that page next), going round. A page that fails is
+/// tried again a little later, then left without text. Stops when the
+/// volume isn't wanted any more (`forget_text`).
+fn generate_text(
+    app: &AppHandle,
+    state: &AppState,
+    dir: &Path,
+    id: &str,
+    mut progress: impl FnMut(usize, usize, Option<usize>),
+) -> Result<String, String> {
     let jobs = &state.manga_jobs;
+    let opened = state.manga.open(id).map_err(|err| format!("{err:#}"))?;
     let files = state.manga.page_files(id).map_err(|err| format!("{err:#}"))?;
     let mut guard = state.manga_ocr.lock().map_err(|_| "text reading stopped".to_string())?;
     if guard.is_none() {
+        // The reader waiting for it says what's happening.
+        let _ = app.emit("manga-text-step", serde_json::json!({ "volume": id, "step": "models" }));
         let started = Instant::now();
         *guard = Some(manga_ocr::MangaOcr::load(dir).map_err(|err| format!("loading the models: {err:#}"))?);
         jobs.log(&format!("models loaded in {} s", started.elapsed().as_secs()));
     }
     let reader = guard.as_mut().expect("loaded above");
     let total = files.len();
-    progress(0, total);
-    let mut pages = Vec::with_capacity(total);
+    progress(0, total, None);
+    let mut read = vec![false; total];
+    let mut at = opened.volume.page.min(total.saturating_sub(1));
     let (mut boxes, mut failed, mut first_error) = (0, 0, None);
-    for (n, file) in files.iter().enumerate() {
+    for done in 0..total {
+        if jobs.stopped(id) {
+            return Err("stopped: not wanted any more".into());
+        }
+        // Where the reader is now (it may have moved on).
+        if done > 0 {
+            if let Ok(now) = state.manga.open(id) {
+                at = now.volume.page.min(total - 1);
+            }
+        }
+        let n = (0..total).map(|k| (at + k) % total).find(|n| !read[*n]).unwrap_or(0);
+        read[n] = true;
+        let file = &files[n];
         let mut attempt = 0;
         let page = loop {
             match reader.read_file(file) {
@@ -409,28 +511,27 @@ fn generate_text(state: &AppState, dir: &Path, id: &str, mut progress: impl FnMu
                 }
             }
         };
-        pages.push(page.map(|(width, height, found)| {
+        if let Some((width, height, found)) = page {
             boxes += found.len();
-            (
-                width as f64,
-                height as f64,
-                found
-                    .into_iter()
-                    .map(|b| jp_tv_core::manga::Block {
-                        bbox: b.bbox.map(f64::from),
-                        vertical: b.vertical,
-                        font_size: b.font_size as f64,
-                        lines: vec![b.text],
-                    })
-                    .collect(),
-            )
-        }));
-        progress(n + 1, total);
+            let blocks = found
+                .into_iter()
+                .map(|b| jp_tv_core::manga::Block {
+                    bbox: b.bbox.map(f64::from),
+                    vertical: b.vertical,
+                    font_size: b.font_size as f64,
+                    lines: vec![b.text],
+                })
+                .collect();
+            state
+                .manga
+                .set_page_text(id, n, width as f64, height as f64, blocks)
+                .map_err(|err| format!("saving page {}: {err:#}", n + 1))?;
+        }
+        progress(done + 1, total, Some(n));
     }
     if total > 0 && failed == total {
         return Err(first_error.unwrap_or_default());
     }
-    state.manga.set_text(id, pages).map_err(|err| format!("saving it: {err:#}"))?;
     Ok(format!("{total} pages, {boxes} text boxes, {failed} page(s) failed"))
 }
 

@@ -54,9 +54,12 @@ pub struct Volume {
     /// Where it was downloaded from (none: imported).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub origin: Option<Origin>,
+    /// Fetched to read now, not kept: deleted when the reader closes (or
+    /// the next time the app opens).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub temporary: bool,
 }
 
-/// A downloaded chapter's source: which source, series and chapter.
 /// A text box being mined (see `MangaLibrary::text_box`).
 pub struct TextBox {
     pub file: PathBuf,
@@ -66,6 +69,7 @@ pub struct TextBox {
     pub title: String,
 }
 
+/// A downloaded chapter's source: which source, series and chapter.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Origin {
     pub source: String,
@@ -201,6 +205,31 @@ impl MangaLibrary {
         self.save(&volume)
     }
 
+    /// One page's text, read on the device (the reader shows it as soon as
+    /// it's there).
+    pub fn set_page_text(&self, id: &str, index: usize, width: f64, height: f64, blocks: Vec<Block>) -> Result<()> {
+        let mut volume = self.load(id)?;
+        let page = volume.pages.get_mut(index).context("no such page")?;
+        page.width = width;
+        page.height = height;
+        page.blocks = blocks;
+        self.save(&volume)
+    }
+
+    /// Delete the chapters fetched only to read (left by a reader that
+    /// didn't close: the app quit). Their ids.
+    pub fn delete_temporary(&self) -> Vec<String> {
+        let Ok(entries) = std::fs::read_dir(&self.dir) else { return Vec::new() };
+        let mut deleted = Vec::new();
+        for entry in entries.flatten() {
+            let id = entry.file_name().to_string_lossy().to_string();
+            if self.load(&id).is_ok_and(|v| v.temporary) && self.delete(&id).is_ok() {
+                deleted.push(id);
+            }
+        }
+        deleted
+    }
+
     pub fn delete(&self, id: &str) -> Result<()> {
         let dir = self.volume_dir(id)?;
         std::fs::remove_dir_all(&dir).with_context(|| format!("removing {}", dir.display()))
@@ -259,6 +288,7 @@ impl MangaLibrary {
         title: &str,
         pages: Vec<(Vec<u8>, String)>,
         origin: Origin,
+        temporary: bool,
     ) -> Result<VolumeSummary> {
         if pages.is_empty() {
             bail!("{title}: no pages");
@@ -290,6 +320,7 @@ impl MangaLibrary {
                 page: 0,
                 added: now.as_secs(),
                 origin: Some(origin),
+                temporary,
             };
             self.save(&volume)
         })();
@@ -362,7 +393,7 @@ impl MangaLibrary {
                 Some(data) => (data.title.clone(), if data.volume.is_empty() { name.to_string() } else { data.volume.clone() }),
                 None => (String::new(), name.to_string()),
             };
-            let volume = Volume { id: id.clone(), title, series, pages, page: 0, added: now.as_secs(), origin: None };
+            let volume = Volume { id: id.clone(), title, series, pages, page: 0, added: now.as_secs(), origin: None, temporary: false };
             self.save(&volume)?;
             Ok(volume)
         })();

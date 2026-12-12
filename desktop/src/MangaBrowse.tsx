@@ -1,8 +1,7 @@
 import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
-import ProgressRing from "./ProgressRing";
-import { chapterName, downloadKey, onDownloadFinished, retryDownload, startDownload, useDownloads } from "./mangaDownloads";
+import { chapterName } from "./mangaDownloads";
 
 /** A manga as sources describe it (Aidoku's `Manga`; passed back as is). */
 export type SourceManga = {
@@ -32,8 +31,43 @@ export type SourceChapter = {
 type InstalledSource = { id: string; name: string; version: number; url: string | null };
 type Listing = { id: string; name: string; kind: number };
 type PageResult = { entries: SourceManga[]; has_next_page: boolean };
-/** A downloaded chapter in the library (see `manga_list`). */
-type Downloaded = { id: string; page_count: number; origin?: { source: string; manga: string; chapter: string } | null };
+
+/** A chapter to read: where it's from, and the chapter after it (none:
+ * not known yet, looked up when it opens). */
+export type ReadTarget = { source: string; manga: SourceManga; chapter: SourceChapter; next?: SourceChapter | null };
+
+/** What's been read of a chapter (see `manga_reading`). */
+export type ChapterProgress = {
+  source: string;
+  manga: SourceManga;
+  chapter: SourceChapter;
+  next: SourceChapter | null;
+  page: number;
+  pages: number;
+  finished: boolean;
+  updated: number;
+};
+
+/** How far into a chapter (0–1): the page reached, counting it. */
+export const progressShare = (p: { page: number; pages: number; finished: boolean }) =>
+  p.finished ? 1 : p.pages > 0 ? Math.min(1, (p.page + 1) / p.pages) : 0;
+
+/** The chapter after `chapter` in the series: the next number up; without
+ * numbers, the next one in reading order (lists are newest first or last). */
+export function nextChapter(chapters: SourceChapter[], chapter: SourceChapter): SourceChapter | null {
+  const open = chapters.filter((c) => !c.locked);
+  const number = chapter.chapter_number;
+  if (number != null) {
+    const later = open.filter((c) => c.chapter_number != null && c.chapter_number > number);
+    if (later.length) return later.reduce((a, b) => (b.chapter_number! < a.chapter_number! ? b : a));
+  }
+  const index = chapters.findIndex((c) => c.key === chapter.key);
+  if (index < 0) return null;
+  const numbers = chapters.map((c) => c.chapter_number).filter((n): n is number => n != null);
+  const newestFirst = numbers.length >= 2 ? numbers[0] > numbers[numbers.length - 1] : true;
+  const candidate = chapters[newestFirst ? index - 1 : index + 1];
+  return candidate && !candidate.locked && (number == null || candidate.chapter_number == null) ? candidate : null;
+}
 /** A series on AniList (see `manga_series_info`): extra, by title. */
 type SeriesInfo = {
   anilist_id: number;
@@ -49,15 +83,12 @@ type SeriesInfo = {
 
 type Props = {
   onError: (message: string) => void;
-  onNotice: (message: string) => void;
-  /** Read a library volume. */
-  onRead: (volumeId: string) => void;
-  /** The library changed (a chapter downloaded). */
-  onLibraryChanged: () => void;
+  /** Read a chapter (fetched for it, not kept). */
+  onRead: (target: ReadTarget) => void;
 };
 
-/** Browse and search the installed manga sources; download chapters. */
-export default function MangaBrowse({ onError, onNotice, onRead, onLibraryChanged }: Props) {
+/** Browse and search the installed manga sources; pick a chapter to read. */
+export default function MangaBrowse({ onError, onRead }: Props) {
   const [sources, setSources] = useState<InstalledSource[] | null>(null);
   const [source, setSource] = useState<string | null>(null);
   const [listings, setListings] = useState<Listing[]>([]);
@@ -231,15 +262,7 @@ export default function MangaBrowse({ onError, onNotice, onRead, onLibraryChange
       )}
 
       {open && source && (
-        <MangaSheet
-          source={source}
-          manga={open}
-          onClose={() => setOpen(null)}
-          onError={onError}
-          onNotice={onNotice}
-          onRead={onRead}
-          onLibraryChanged={onLibraryChanged}
-        />
+        <MangaSheet source={source} manga={open} onClose={() => setOpen(null)} onError={onError} onRead={onRead} />
       )}
     </div>
   );
@@ -250,32 +273,18 @@ function MangaSheet({
   manga,
   onClose,
   onError,
-  onNotice,
   onRead,
-  onLibraryChanged,
 }: {
   source: string;
   manga: SourceManga;
   onClose: () => void;
   onError: (message: string) => void;
-  onNotice: (message: string) => void;
-  onRead: (volumeId: string) => void;
-  onLibraryChanged: () => void;
+  onRead: (target: ReadTarget) => void;
 }) {
   const [details, setDetails] = useState<SourceManga | null>(null);
-  /** Downloaded chapters (by key): their library volume and page count. */
-  const [downloaded, setDownloaded] = useState<Map<string, { id: string; pages: number }>>(new Map());
+  /** What's been read of this series, by chapter key. */
+  const [progress, setProgress] = useState<Map<string, ChapterProgress>>(new Map());
   const [series, setSeries] = useState<SeriesInfo | null>(null);
-  const downloads = useDownloads();
-
-  const refreshDownloaded = useCallback(async () => {
-    const volumes = await invoke<Downloaded[]>("manga_list").catch(() => []);
-    const mine = new Map<string, { id: string; pages: number }>();
-    for (const v of volumes) {
-      if (v.origin?.source === source && v.origin.manga === manga.key) mine.set(v.origin.chapter, { id: v.id, pages: v.page_count });
-    }
-    setDownloaded(mine);
-  }, [manga.key, source]);
 
   useEffect(() => {
     let alive = true;
@@ -286,7 +295,11 @@ function MangaSheet({
       .catch((err) => {
         if (alive) onError(String(err));
       });
-    refreshDownloaded();
+    invoke<ChapterProgress[]>("manga_series_progress", { source, manga: manga.key })
+      .then((read) => {
+        if (alive) setProgress(new Map(read.map((p) => [p.chapter.key, p])));
+      })
+      .catch(() => {});
     setSeries(null);
     invoke<SeriesInfo | null>("manga_series_info", { title: manga.title })
       .then((info) => {
@@ -296,18 +309,7 @@ function MangaSheet({
     return () => {
       alive = false;
     };
-  }, [manga, onError, refreshDownloaded, source]);
-
-  // A chapter of this series finished: it's in the library (Read).
-  useEffect(
-    () =>
-      onDownloadFinished((done) => {
-        if (done.source === source && done.manga.key === manga.key) refreshDownloaded();
-        onLibraryChanged();
-      }),
-    [manga.key, onLibraryChanged, refreshDownloaded, source],
-  );
-  const downloadOf = (chapter: SourceChapter) => downloads.find((d) => d.key === downloadKey(source, manga.key, chapter.key));
+  }, [manga, onError, source]);
 
   const shown = details ?? manga;
   const chapters = details?.chapters ?? [];
@@ -332,13 +334,31 @@ function MangaSheet({
   const currentPage = Math.min(chapterPage, pageCount - 1);
   const pageChapters = chapters.slice(currentPage * perPage, currentPage * perPage + perPage);
 
-  async function download(list: SourceChapter[]) {
-    const wanted = list.filter((c) => !c.locked && !downloaded.has(c.key) && downloadOf(c)?.status !== "downloading");
-    if (!wanted.length) return;
-    // The library lists them right away, with their progress.
-    await startDownload(source, details ?? manga, wanted, chapterName);
-    if (wanted.length > 1) onNotice(`Downloading ${wanted.length} chapters`);
-  }
+  const read = (chapter: SourceChapter) => {
+    if (chapter.locked) return;
+    // The source's details may lack what the listing had (its cover).
+    const full = details ? { ...manga, ...details, cover: details.cover ?? manga.cover } : manga;
+    onRead({ source, manga: full, chapter, next: details ? nextChapter(chapters, chapter) : undefined });
+    onClose();
+  };
+
+  // Where to carry on: the chapter read last (unfinished), else the one
+  // after it, else the first.
+  const last = [...progress.values()].sort((a, b) => b.updated - a.updated)[0];
+  const resume = (() => {
+    if (!details) return null;
+    if (last && !last.finished) {
+      const chapter = chapters.find((c) => c.key === last.chapter.key);
+      if (chapter) return { chapter, label: `Continue · ${chapterName(chapter)}` };
+    }
+    if (last) {
+      const done = chapters.find((c) => c.key === last.chapter.key);
+      const next = done ? nextChapter(chapters, done) : null;
+      if (next) return { chapter: next, label: `Up next · ${chapterName(next)}` };
+    }
+    const first = [...chapters].filter((c) => !c.locked).sort((a, b) => (a.chapter_number ?? 0) - (b.chapter_number ?? 0))[0];
+    return first && !last ? { chapter: first, label: `Read · ${chapterName(first)}` } : null;
+  })();
 
   return (
     <div className="sheet-backdrop" onClick={onClose}>
@@ -377,9 +397,9 @@ function MangaSheet({
 
         <div className="manga-chapters-head">
           <h3>{details ? `${chapters.length} chapters` : "Loading chapters…"}</h3>
-          {chapters.some((c) => !c.locked && !downloaded.has(c.key)) && (
-            <button className="ghost" onClick={() => download(chapters)}>
-              Download all
+          {resume && (
+            <button className="play small" onClick={() => read(resume.chapter)}>
+              ▶ {resume.label}
             </button>
           )}
         </div>
@@ -387,16 +407,20 @@ function MangaSheet({
         <div className="manga-chapters-area" ref={listRef}>
         <ol className={`manga-chapters${hasThumbs ? " with-thumbs" : ""}`}>
           {pageChapters.map((chapter) => {
-            const volume = downloaded.get(chapter.key);
-            const d = downloadOf(chapter);
+            const read_ = progress.get(chapter.key);
+            const share = read_ ? progressShare(read_) : 0;
             // Whatever this source tells about the chapter; nothing it doesn't.
             const meta = [
               chapter.date_uploaded ? new Date(chapter.date_uploaded * 1000).toLocaleDateString() : null,
               chapter.scanlators?.length ? chapter.scanlators.join(", ") : null,
-              volume ? `${volume.pages} pages` : null,
+              read_ && !read_.finished && read_.pages > 0 ? `p. ${read_.page + 1} / ${read_.pages}` : null,
             ].filter(Boolean);
             return (
-              <li key={chapter.key} className={chapter.locked ? "locked" : ""}>
+              <li
+                key={chapter.key}
+                className={`${chapter.locked ? "locked" : ""}${read_?.finished ? " finished" : ""}`}
+                onClick={() => read(chapter)}
+              >
                 {typeof chapter.thumbnail === "string" && chapter.thumbnail && (
                   <img className="manga-chapter-thumb" src={chapter.thumbnail} alt="" loading="lazy" referrerPolicy="no-referrer" />
                 )}
@@ -406,29 +430,25 @@ function MangaSheet({
                     {chapterName(chapter)}
                   </span>
                   {meta.length > 0 && <span className="manga-chapter-meta">{meta.join(" · ")}</span>}
+                  {/* How far it's been read (Netflix-style). */}
+                  {read_ && !read_.finished && share > 0 && (
+                    <span className="manga-chapter-bar">
+                      <span style={{ width: `${share * 100}%` }} />
+                    </span>
+                  )}
                 </span>
-                {volume ? (
-                  <button className="play small" onClick={() => onRead(volume.id)}>
-                    Read
-                  </button>
-                ) : d?.status === "failed" ? (
-                  <button className="ghost danger-text" onClick={() => retryDownload(d)} title={d.error ?? undefined}>
-                    Retry
-                  </button>
-                ) : d ? (
-                  <span className="manga-chapter-progress">
-                    {d.status !== "queued" && <ProgressRing done={d.done} total={d.total} size={18} />}
-                    {d.status === "queued"
-                      ? "Queued"
-                      : d.status === "starting"
-                        ? "Starting…"
-                        : `Downloading ${d.done} / ${d.total}`}
-                  </span>
-                ) : chapter.locked ? (
+                {chapter.locked ? (
                   <span className="muted">Locked</span>
+                ) : read_?.finished ? (
+                  <span className="manga-chapter-done" title="Read">
+                    ✓
+                  </span>
                 ) : (
-                  <button className="ghost" onClick={() => download([chapter])}>
-                    Download
+                  <button className="ghost" onClick={(event) => {
+                    event.stopPropagation();
+                    read(chapter);
+                  }}>
+                    {read_ ? "Continue" : "Read"}
                   </button>
                 )}
               </li>
