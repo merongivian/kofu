@@ -5187,3 +5187,61 @@ kbd {
   color: #aeb4c4;
   font-variant-numeric: tabular-nums;
 }
+
+/* Deck rows: swiped left, Rename and Delete behind them (Delete asks
+   first, with the system's alert). */
+.browser-row-wrap {
+  position: relative;
+  border-radius: var(--radius);
+  overflow: hidden;
+}
+
+.browser-row-wrap .browser-row {
+  position: relative;
+  z-index: 1;
+  transition: transform 0.2s ease;
+}
+
+.browser-row-wrap.swipeable .browser-row {
+  touch-action: pan-y;
+}
+
+.browser-row-wrap .browser-row.dragging {
+  transition: none;
+}
+
+.browser-row-actions {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  width: 168px;
+  display: flex;
+}
+
+.browser-action {
+  flex: 1;
+  border: 0;
+  color: #fff;
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+.browser-action.rename {
+  background: #5b6478;
+}
+
+.browser-action.delete {
+  background: #d9434b;
+}
+
+.browser-row-rename input {
+  flex: 1;
+  min-width: 0;
+  padding: 9px 12px;
+  border-radius: 10px;
+  border: 1px solid rgba(124, 108, 255, 0.6);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 15px;
+}

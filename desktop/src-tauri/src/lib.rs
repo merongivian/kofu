@@ -2787,6 +2787,36 @@ async fn update_mined_card(
     Ok(card)
 }
 
+/// A deck renamed (a show, manga, episode or chapter): its cards' show
+/// as given (their new name), by card id.
+#[tauri::command]
+async fn set_mined_shows(
+    state: tauri::State<'_, AppState>,
+    changes: Vec<(String, jp_tv_core::mining::ShowRef)>,
+) -> Result<(), String> {
+    let mut store = state.mining.lock().await;
+    for (id, show) in changes {
+        if let Some(card) = store.get_mut(&id) {
+            card.show = Some(show);
+        }
+    }
+    store.save(&state.cards_path()).map_err(|err| format!("{err:#}"))
+}
+
+/// A deck deleted: its cards, and their pictures and audio.
+#[tauri::command]
+async fn delete_mined_cards(state: tauri::State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
+    let mut store = state.mining.lock().await;
+    for id in ids {
+        if let Some(card) = store.remove(&id) {
+            for name in [card.image, card.audio, card.word_audio].into_iter().flatten() {
+                let _ = std::fs::remove_file(state.media_dir().join(name));
+            }
+        }
+    }
+    store.save(&state.cards_path()).map_err(|err| format!("{err:#}"))
+}
+
 #[tauri::command]
 async fn delete_mined_card(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
     let mut store = state.mining.lock().await;
@@ -3364,6 +3394,8 @@ pub fn run() {
             update_mined_card,
             delete_mined_card,
             mining_media,
+            set_mined_shows,
+            delete_mined_cards,
             export_mined_cards
         ])
         .build(tauri::generate_context!())

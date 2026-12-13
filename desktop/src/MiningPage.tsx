@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { revealItemInDir } from "@tauri-apps/plugin-opener";
+import { confirm } from "@tauri-apps/plugin-dialog";
 import { Glossary, KanjiList, PitchView, type Coverage, type WordDetails } from "./dictionary";
 import type { ShowRef } from "./overlay/types";
 
@@ -449,9 +450,50 @@ const isManga = (group: ShowGroup) => cardsOf(group).every((card) => card.start 
  * (when there are several); then episodes or chapters; then the cards.
  * Each level slides in over the last, with a back button and the path.
  */
-function CardBrowser({ groups: all, row }: { groups: ShowGroup[]; row: (card: MinedCard) => React.ReactNode }) {
+function CardBrowser({
+  groups: all,
+  row,
+  onChanged,
+  onError,
+}: {
+  groups: ShowGroup[];
+  row: (card: MinedCard) => React.ReactNode;
+  /** A deck was renamed or deleted: the cards again. */
+  onChanged: () => Promise<void>;
+  onError: (message: string) => void;
+}) {
   const [path, setPath] = useState<ListPath>({});
-  /** Which cards to list: all, from videos (series and films), or manga. */
+  /** The deck row swiped open (its actions showing): one at a time. */
+  const [swiped, setSwiped] = useState<string | null>(null);
+
+  /** Rename a deck: its cards' show (`field`: the show's name, or the
+   * episode's or chapter's). */
+  const rename = async (cards: MinedCard[], field: "title" | "episode_title", name: string) => {
+    try {
+      await invoke("set_mined_shows", { changes: cards.map((card) => [card.id, { ...showOf(card), [field]: name }]) });
+      await onChanged();
+    } catch (err) {
+      onError(String(err));
+    }
+  };
+  const removeDeck = async (cards: MinedCard[]) => {
+    try {
+      await invoke("delete_mined_cards", { ids: cards.map((card) => card.id) });
+      await onChanged();
+    } catch (err) {
+      onError(String(err));
+    }
+  };
+  /** A deck row's swipe actions. */
+  const actions = (key: string, name: string, cards: MinedCard[], field: "title" | "episode_title" | null) => ({
+    open: swiped === key,
+    onOpen: (open: boolean) => setSwiped(open ? key : null),
+    name,
+    count: cards.length,
+    onRename: field ? (newName: string) => rename(cards, field, newName) : undefined,
+    onDelete: () => removeDeck(cards),
+  });
+  /** Which decks to list: all, from videos (series and films), or manga. */
   const [kind, setKind] = useState<"all" | "video" | "manga">("all");
   // Alphabetical, like Anki's decks (numbers in order: "Vol. 2" before
   // "Vol. 10").
@@ -483,7 +525,8 @@ function CardBrowser({ groups: all, row }: { groups: ShowGroup[]; row: (card: Mi
 
   // What this level lists.
   let level: React.ReactNode;
-  let title = kind === "video" ? "Video" : kind === "manga" ? "Manga" : "All cards";
+  // Each show, manga, season, episode or chapter is a deck (as in Anki).
+  let title = kind === "video" ? "Video decks" : kind === "manga" ? "Manga decks" : "All decks";
   if (!group) {
     level = groups.map((g) => (
       <BrowserRow
@@ -493,6 +536,7 @@ function CardBrowser({ groups: all, row }: { groups: ShowGroup[]; row: (card: Mi
         count={g.count}
         picture={latestPicture(cardsOf(g))}
         onClick={() => go({ show: showKey(g) }, "in")}
+        actions={actions(`show|${showKey(g)}`, g.title, cardsOf(g), "title")}
       />
     ));
   } else if (group.movie) {
@@ -507,6 +551,7 @@ function CardBrowser({ groups: all, row }: { groups: ShowGroup[]; row: (card: Mi
         count={s.episodes.reduce((sum, e) => sum + e.cards.length, 0)}
         picture={latestPicture(s.episodes.flatMap((e) => e.cards))}
         onClick={() => go({ show: path.show, season: s.season }, "in")}
+        actions={actions(`season|${s.season}`, `Season ${s.season ?? "?"}`, s.episodes.flatMap((e) => e.cards), null)}
       />
     ));
   } else if (!episode) {
@@ -518,6 +563,7 @@ function CardBrowser({ groups: all, row }: { groups: ShowGroup[]; row: (card: Mi
         count={e.cards.length}
         picture={latestPicture(e.cards)}
         onClick={() => go({ show: path.show, ...(manySeasons ? { season: path.season } : {}), episode: e.key }, "in")}
+        actions={actions(`episode|${e.key}`, e.title ?? episodeLabel(season.season, e), e.cards, "episode_title")}
       />
     ));
   } else {
@@ -540,9 +586,9 @@ function CardBrowser({ groups: all, row }: { groups: ShowGroup[]; row: (card: Mi
             className="card-browser-kind"
             value={kind}
             onChange={(event) => setKind(event.target.value as typeof kind)}
-            aria-label="Which cards"
+            aria-label="Which decks"
           >
-            <option value="all">All cards</option>
+            <option value="all">All decks</option>
             <option value="video">Video</option>
             <option value="manga">Manga</option>
           </select>
@@ -555,19 +601,39 @@ function CardBrowser({ groups: all, row }: { groups: ShowGroup[]; row: (card: Mi
   );
 }
 
-/** A row to open: its picture (a card's), name, kind, how many cards. */
+/** How far a deck row slides to show its actions (px). */
+const ACTIONS_WIDTH = 168;
+
+type RowActions = {
+  open: boolean;
+  onOpen: (open: boolean) => void;
+  /** The deck's name (renaming starts from it). */
+  name: string;
+  count: number;
+  /** None: it can't be renamed (a season is just its number). */
+  onRename?: (name: string) => Promise<void>;
+  onDelete: () => Promise<void>;
+};
+
+/**
+ * A deck to open: its picture (its latest card's), name, kind, how many
+ * cards. Swiped left, it shows Rename and Delete (Delete asks first, with
+ * the system's own alert).
+ */
 function BrowserRow({
   title,
   detail,
   count,
   picture,
   onClick,
+  actions,
 }: {
   title: string;
   detail?: string;
   count: number;
   picture?: string | null;
   onClick: () => void;
+  actions?: RowActions;
 }) {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
@@ -577,18 +643,115 @@ function BrowserRow({
       alive = false;
     };
   }, [picture]);
+
+  // The swipe: following the finger, then open or closed.
+  const [drag, setDrag] = useState<number | null>(null);
+  const start = useRef<{ x: number; y: number; from: number; horizontal: boolean | null } | null>(null);
+  const moved = useRef(false);
+  const [renaming, setRenaming] = useState<string | null>(null);
+  const open = actions?.open ?? false;
+  useEffect(() => {
+    if (!open) setRenaming(null);
+  }, [open]);
+
+  /** Delete, once the system's own alert says so. */
+  const askDelete = async () => {
+    if (!actions) return;
+    const cards = `${actions.count} card${actions.count === 1 ? "" : "s"}`;
+    const sure = await confirm(`“${actions.name}” and its ${cards} will be deleted, with their pictures and audio. This can't be undone.`, {
+      title: "Delete deck?",
+      kind: "warning",
+      okLabel: "Delete",
+      cancelLabel: "Cancel",
+    }).catch(() => false);
+    if (sure) await actions.onDelete();
+    else actions.onOpen(false);
+  };
+  const offset = drag ?? (open ? -ACTIONS_WIDTH : 0);
+
+  const onPointerDown = (event: React.PointerEvent) => {
+    if (!actions) return;
+    start.current = { x: event.clientX, y: event.clientY, from: open ? -ACTIONS_WIDTH : 0, horizontal: null };
+    moved.current = false;
+  };
+  const onPointerMove = (event: React.PointerEvent) => {
+    const s = start.current;
+    if (!s) return;
+    const dx = event.clientX - s.x;
+    const dy = event.clientY - s.y;
+    if (s.horizontal === null && Math.hypot(dx, dy) > 8) s.horizontal = Math.abs(dx) > Math.abs(dy);
+    if (!s.horizontal) return;
+    moved.current = true;
+    setDrag(Math.max(-ACTIONS_WIDTH - 24, Math.min(0, s.from + dx)));
+  };
+  const onPointerUp = () => {
+    const s = start.current;
+    start.current = null;
+    if (!s || drag === null) return;
+    actions?.onOpen(drag < -ACTIONS_WIDTH / 2);
+    setDrag(null);
+  };
+
   return (
-    <button className="browser-row" onClick={onClick}>
-      {picture !== undefined && <span className="browser-row-art">{url && <img src={url} alt="" />}</span>}
-      <span className="browser-row-text">
-        <strong>{title}</strong>
-        {detail && <span>{detail}</span>}
-      </span>
-      <span className="browser-row-count">{count}</span>
-      <span className="browser-row-chevron" aria-hidden="true">
-        ›
-      </span>
-    </button>
+    <div className={`browser-row-wrap${actions ? " swipeable" : ""}`}>
+      {actions && (
+        <div className="browser-row-actions">
+          {actions.onRename && (
+            <button className="browser-action rename" onClick={() => setRenaming(actions.name)}>
+              Rename
+            </button>
+          )}
+          <button className="browser-action delete" onClick={askDelete}>
+            Delete
+          </button>
+        </div>
+      )}
+      {renaming !== null && actions?.onRename ? (
+        <form
+          className="browser-row browser-row-rename"
+          onSubmit={async (event) => {
+            event.preventDefault();
+            const name = renaming.trim();
+            if (name && name !== actions.name) await actions.onRename!(name);
+            setRenaming(null);
+            actions.onOpen(false);
+          }}
+        >
+          <input value={renaming} onChange={(event) => setRenaming(event.target.value)} autoFocus aria-label="New name" />
+          <button type="button" className="ghost" onClick={() => setRenaming(null)}>
+            Cancel
+          </button>
+          <button type="submit" className="play small">
+            Save
+          </button>
+        </form>
+      ) : (
+        <button
+          className={`browser-row${drag !== null ? " dragging" : ""}`}
+          style={{ transform: `translateX(${offset}px)` }}
+          onPointerDown={onPointerDown}
+          onPointerMove={onPointerMove}
+          onPointerUp={onPointerUp}
+          onPointerCancel={onPointerUp}
+          onClick={() => {
+            // A swipe isn't a tap; a tap on an open row closes it.
+            if (moved.current) return;
+            if (open) actions?.onOpen(false);
+            else onClick();
+          }}
+        >
+          {picture !== undefined && <span className="browser-row-art">{url && <img src={url} alt="" />}</span>}
+          <span className="browser-row-text">
+            <strong>{title}</strong>
+            {detail && <span>{detail}</span>}
+          </span>
+          <span className="browser-row-count">{count}</span>
+          <span className="browser-row-chevron" aria-hidden="true">
+            ›
+          </span>
+        </button>
+      )}
+    </div>
   );
 }
 
@@ -700,9 +863,16 @@ export default function MiningPage({ onError, onNotice }: Props) {
             </p>
           </div>
         )}
-        {cards.length > 0 && <CardBrowser groups={groups} row={(card) => (
-          <CardRow key={card.id} card={card} coverage={coverage} onSave={save} onDelete={remove} onError={onError} />
-        )} />}
+        {cards.length > 0 && (
+          <CardBrowser
+            groups={groups}
+            row={(card) => (
+              <CardRow key={card.id} card={card} coverage={coverage} onSave={save} onDelete={remove} onError={onError} />
+            )}
+            onChanged={loadCards}
+            onError={onError}
+          />
+        )}
       </section>
     </>
   );
