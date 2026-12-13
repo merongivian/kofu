@@ -2294,14 +2294,38 @@ async fn mine_captured_line<R: tauri::Runtime>(
     with_word_details(state, &mut line).await?;
     let image = image.map(CapturedFile::decode).transpose()?;
     let audio = audio.map(CapturedFile::decode).transpose()?;
-    let outcome = mining::mine_captured(line, image, audio, &state.media_dir(), title)
+    let mut outcome = mining::mine_captured(line, image, audio, &state.media_dir(), title)
         .await
         .map_err(|err| format!("{err:#}"))?;
+    with_word_audio(&state, &mut outcome.card).await;
     let mut store = state.mining.lock().await;
     store.cards.push(outcome.card.clone());
     store.save(&state.cards_path()).map_err(|err| format!("saving card: {err:#}"))?;
     let _ = app.emit("mined-card", &outcome);
     Ok(outcome)
+}
+
+/// A mined word's recording (`jp_tv_core::word_audio`), saved with its card
+/// as `<id>.word.mp3`; none when there's no recording or no connection (the
+/// card is kept without it).
+async fn with_word_audio(state: &AppState, card: &mut MinedCard) {
+    let Some(word) = card.word.clone() else { return };
+    let reading = card.reading.clone().unwrap_or_default();
+    if let Ok(Some(bytes)) = jp_tv_core::word_audio::recording(&word, &reading).await {
+        let name = format!("{}.word.mp3", card.id);
+        if std::fs::write(state.media_dir().join(&name), bytes).is_ok() {
+            card.word_audio = Some(name);
+        }
+    }
+}
+
+/// A word's recording by a native speaker, to play in the dictionary (a
+/// data URL); none when there isn't one (the app's own voice says it).
+#[tauri::command]
+async fn word_audio(expression: String, reading: String) -> Result<Option<String>, String> {
+    use base64::Engine;
+    let found = jp_tv_core::word_audio::recording(&expression, &reading).await.map_err(|err| format!("{err:#}"))?;
+    Ok(found.map(|bytes| format!("data:audio/mpeg;base64,{}", base64::engine::general_purpose::STANDARD.encode(bytes))))
 }
 
 /// Mine a manga text box: the word (or just the sentence), with a picture
@@ -2347,6 +2371,7 @@ async fn manga_mine(
     // No time in a video.
     outcome.card.start = None;
     outcome.card.end = None;
+    with_word_audio(&state, &mut outcome.card).await;
     let mut store = state.mining.lock().await;
     store.cards.push(outcome.card.clone());
     store.save(&state.cards_path()).map_err(|err| format!("saving card: {err:#}"))?;
@@ -2376,7 +2401,7 @@ async fn player_mine(
         .as_ref()
         .map(|track| track.index)
         .ok_or("no video track")?;
-    let outcome = mining::mine_line(
+    let mut outcome = mining::mine_line(
         &session.source(),
         video,
         session.current_audio().await,
@@ -2387,6 +2412,7 @@ async fn player_mine(
     .await
     .map_err(|err| format!("{err:#}"))?;
 
+    with_word_audio(&state, &mut outcome.card).await;
     let mut store = state.mining.lock().await;
     store.cards.push(outcome.card.clone());
     store
@@ -2765,7 +2791,7 @@ async fn update_mined_card(
 async fn delete_mined_card(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
     let mut store = state.mining.lock().await;
     if let Some(card) = store.remove(&id) {
-        for name in [card.image, card.audio].into_iter().flatten() {
+        for name in [card.image, card.audio, card.word_audio].into_iter().flatten() {
             let _ = std::fs::remove_file(state.media_dir().join(name));
         }
     }
@@ -3277,6 +3303,7 @@ pub fn run() {
             manga_delete,
             manga_jobs,
             manga_mine,
+            word_audio,
             manga_read,
             manga_read_close,
             manga_progress,

@@ -373,3 +373,20 @@ div.gloss {
   flex-direction: column;
   gap: 6px;
 }
+
+/* ▶ next to a word: hear it (a native speaker's recording, else the
+   device's voice). Right after the word; Mine stays at the end. */
+.term-play {
+  flex-shrink: 0;
+  align-self: center;
+  margin-right: auto;
+  width: 30px;
+  height: 30px;
+  border-radius: 50%;
+  border: 1px solid rgba(124, 108, 255, 0.45);
+  background: rgba(124, 108, 255, 0.14);
+  color: #d6d1ff;
+  font-size: 12px;
+  line-height: 1;
+  cursor: pointer;
+}

@@ -8,6 +8,7 @@ import type { Cue } from "./overlay/types";
 import MangaSearch from "./MangaSearch";
 import MangaBrowse, { nextChapter, progressShare, type ChapterProgress, type ReadTarget, type SourceChapter, type SourceManga } from "./MangaBrowse";
 import ProgressRing from "./ProgressRing";
+import { playWord } from "./wordAudio";
 import { AiExplanation, BubbleHead, EMPTY_EXPLANATION, useAiExplain, type Focus } from "./AiExplain";
 import { chapterName } from "./mangaDownloads";
 
@@ -940,7 +941,14 @@ function MangaReader({
           onPointerUp={(event) => event.stopPropagation()}
           onWheel={(event) => event.stopPropagation()}
         >
-          <DictionaryPopup result={hover.result} coverage={coverage} mined={mined} miningWord={miningWord} onMine={mineWord} />
+          <DictionaryPopup
+            result={hover.result}
+            coverage={coverage}
+            mined={mined}
+            miningWord={miningWord}
+            onMine={mineWord}
+            onPlay={(group) => playWord(group.expression, group.reading)}
+          />
           {aiReady && active && hover.result && hover.result.groups.length > 0 && (
             // The looked-up word explained by the AI, in the context of the
             // whole sentence: at the bottom, as in the player (the top right

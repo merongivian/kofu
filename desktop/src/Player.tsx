@@ -13,6 +13,7 @@ import {
 } from "./dictionary";
 import SubtitleLines from "./overlay/SubtitleLines";
 import { hoverOffset, useLookup, type Hover } from "./overlay/useLookup";
+import { playWord } from "./wordAudio";
 import { AiExplanation, EMPTY_EXPLANATION, useAiExplain, type Focus } from "./AiExplain";
 import { cueKey, type Cue, type MineOutcome, type RubyPart, type ShowRef } from "./overlay/types";
 
@@ -1521,6 +1522,7 @@ export default function Player({
             mined={mined}
             miningWord={miningWord}
             onMine={mineWord}
+            onPlay={(group) => playWord(group.expression, group.reading)}
           />
           {ai.ready && hover.result && hover.result.groups.length > 0 && (
           <div className="dict-popup-foot">

@@ -79,6 +79,10 @@ pub struct MinedCard {
     /// The second-subtitle line on screen when mined: the sentence's translation.
     #[serde(default)]
     pub translation: Option<String>,
+    /// The word said by a native speaker (see `word_audio`): a file name
+    /// inside the media directory, when there's a recording of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub word_audio: Option<String>,
 }
 
 /// The full lookup for a mined word, so the flashcard app can show any of it.
@@ -315,6 +319,7 @@ fn card(
         word_start: line.target.as_ref().and_then(|t| t.start),
         word_length: line.target.as_ref().and_then(|t| t.length),
         translation: line.translation.filter(|t| !t.trim().is_empty()),
+        word_audio: None,
         show: line.show,
         details: line.target.and_then(|t| t.details),
     }
@@ -473,7 +478,7 @@ pub fn export(cards: &[MinedCard], media_dir: &Path, parent: &Path) -> Result<Pa
 
     for name in cards
         .iter()
-        .flat_map(|card| [card.image.as_ref(), card.audio.as_ref()])
+        .flat_map(|card| [card.image.as_ref(), card.audio.as_ref(), card.word_audio.as_ref()])
         .flatten()
     {
         let from = media_dir.join(name);

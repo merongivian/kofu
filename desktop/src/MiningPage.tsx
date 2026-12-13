@@ -26,6 +26,8 @@ export type MinedCard = {
   word_length?: number | null;
   translation?: string | null;
   show?: ShowRef | null;
+  /** The word said by a native speaker (a media file). */
+  word_audio?: string | null;
 };
 
 /** A card's show, season and episode: recorded on newer cards, else read
@@ -288,6 +290,12 @@ function CardRow({
     setNote(card.note);
   }, [card.text, card.note]);
 
+  async function playWordAudio() {
+    if (!card.word_audio) return;
+    const clip = new Audio(await loadMedia(card.word_audio));
+    await clip.play().catch(() => {});
+  }
+
   async function playAudio() {
     if (!card.audio) return;
     if (!audioRef.current) {
@@ -391,6 +399,11 @@ function CardRow({
             <button className={`ghost${showStudy ? " on" : ""}`} onClick={() => setShowStudy((v) => !v)}>
               Study card
             </button>
+            {card.word_audio && (
+              <button className="ghost" onClick={playWordAudio} title="The word, said by a native speaker">
+                ▶ Word
+              </button>
+            )}
             {card.audio && (
               <button className="ghost" onClick={playAudio}>
                 ▶ Audio
