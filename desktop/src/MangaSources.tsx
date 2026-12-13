@@ -149,7 +149,7 @@ export default function MangaSources({ onError, onNotice }: Props) {
         <div className="empty">
           <div className="empty-mark">本</div>
           <h3>No manga sources</h3>
-          <p>Paste a source list address above. Kotoba comes with none.</p>
+          <p>Paste a source list address above. Kofu comes with none.</p>
         </div>
       )}
 

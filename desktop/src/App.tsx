@@ -162,10 +162,10 @@ function userCountry(): string {
 }
 
 const NAV = [
-  { key: "discover", label: "Discover", icon: "⌕" },
-  { key: "sources", label: "Sources", icon: "◈" },
-  { key: "manga", label: "Manga", icon: "本" },
   { key: "mining", label: "Mining", icon: "✎" },
+  { key: "discover", label: "Video", icon: "▶" },
+  { key: "manga", label: "Manga", icon: "本" },
+  { key: "sources", label: "Sources", icon: "◈" },
   { key: "settings", label: "Settings", icon: "⚙" },
 ];
 
@@ -266,7 +266,8 @@ export default function App() {
     const timer = window.setTimeout(() => setNotice(null), NOTICE_MS);
     return () => window.clearTimeout(timer);
   }, [notice]);
-  const [section, setSection] = useState("discover");
+  // The app opens on Mining (the first link).
+  const [section, setSection] = useState("mining");
   const inputRef = useRef<HTMLInputElement>(null);
 
   const [addons, setAddons] = useState<InstalledAddon[]>([]);
@@ -1066,7 +1067,7 @@ export default function App() {
             <>
               <strong>No sources yet</strong>
               <p>
-                Kotoba doesn't come with any sources. Add a stream add-on (by its manifest URL) in Sources to play
+                Kofu doesn't come with any sources. Add a stream add-on (by its manifest URL) in Sources to play
                 shows.
               </p>
             </>
@@ -1200,7 +1201,7 @@ export default function App() {
         <div className="brand">
           <div className="brand-mark">こ</div>
           <div>
-            <h1>Kotoba</h1>
+            <h1>Kofu</h1>
             <p>Japanese video, one app</p>
           </div>
         </div>
@@ -1218,7 +1219,7 @@ export default function App() {
           ))}
           {streaming && (
             // EXPERIMENTAL: opens Netflix in its own Kotoba window.
-            <button className="nav-item" onClick={() => openNetflix()} title="Netflix with Kotoba's subtitles (opens a window)">
+            <button className="nav-item" onClick={() => openNetflix()} title="Netflix with Kofu's subtitles (opens a window)">
               <span className="nav-icon">▶</span>
               Netflix
             </button>
@@ -1226,16 +1227,6 @@ export default function App() {
         </nav>
 
         <div className="sidebar-footer">
-          <div className="status-row">
-            <span className={info ? "dot ok" : "dot"} />
-            {info ? `stream :${info.port}` : "starting engine…"}
-          </div>
-          <div className="status-row">
-            <span className={addons.length ? "dot ok" : "dot"} />
-            {addons.length
-              ? `${addons.length} add-on${addons.length > 1 ? "s" : ""}`
-              : "no add-ons"}
-          </div>
           <div className="path" title={info?.download_dir}>
             {info?.download_dir ?? ""}
           </div>
@@ -1243,18 +1234,22 @@ export default function App() {
       </aside>
 
       <main className="main">
-        <header className="topbar">
-          <OmniSearch
-            inputRef={inputRef}
-            busy={busy}
-            onOpen={openMeta}
-            onAddTorrent={addTorrent}
-            onSeeAll={(query, groups) => {
-              setSearchPage({ query, groups });
-              setSection("search");
-            }}
-          />
-        </header>
+        {/* The video search: only in Video (and its results); Manga has
+            its own, in the same place. */}
+        {(section === "discover" || section === "search") && (
+          <header className="topbar">
+            <OmniSearch
+              inputRef={inputRef}
+              busy={busy}
+              onOpen={openMeta}
+              onAddTorrent={addTorrent}
+              onSeeAll={(query, groups) => {
+                setSearchPage({ query, groups });
+                setSection("search");
+              }}
+            />
+          </header>
+        )}
 
         {/* Float above sheets (the episode list) so they're never hidden. */}
         {(error || notice) && (
@@ -1284,7 +1279,7 @@ export default function App() {
               <section className="placeholder">
                 <h2>No catalogs yet</h2>
                 <p>
-                  Discover is driven entirely by add-ons you install yourself. Head to{" "}
+                  Video is driven entirely by add-ons you install yourself. Head to{" "}
                   <button className="link" onClick={() => setSection("sources")}>
                     Sources
                   </button>{" "}
@@ -1499,7 +1494,7 @@ export default function App() {
                 <p className="eyebrow">Add-on client</p>
                 <h2>Sources</h2>
                 <p className="hero-sub">
-                  Kotoba speaks the Stremio add-on protocol. Catalogs list shows and episodes;
+                  Kofu speaks the Stremio add-on protocol. Catalogs list shows and episodes;
                   stream add-ons, which you add by URL, provide the video.
                 </p>
               </div>

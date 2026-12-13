@@ -412,6 +412,173 @@ function CardRow({
   );
 }
 
+/** Where the card list is: a show (or manga, or film), a season in it,
+ * an episode (or chapter): deeper levels slide in, like a deck tree. */
+type ListPath = { show?: string; season?: number | null; episode?: string };
+
+const showKey = (group: ShowGroup) => `${group.title}|${group.movie}`;
+const episodeLabel = (season: number | null, episode: EpisodeGroup) =>
+  episode.episode != null
+    ? `${season != null ? `S${pad(season)}` : ""}E${pad(episode.episode)}${episode.title ? ` · ${episode.title}` : ""}`
+    : episode.title ?? "Episode ?";
+/** Every card of a show, in order (episode by episode; a film's own). */
+const cardsOf = (group: ShowGroup) =>
+  group.movie ? group.cards : group.seasons.flatMap((season) => season.episodes.flatMap((episode) => episode.cards));
+/** A group's picture: the one of its card added last (that has one). */
+const latestPicture = (cards: MinedCard[]) =>
+  cards.filter((card) => card.image).reduce<MinedCard | null>((latest, card) => (!latest || card.created_at > latest.created_at ? card : latest), null)
+    ?.image ?? null;
+/** A manga's cards: no video time and no audio. */
+const isManga = (group: ShowGroup) => cardsOf(group).every((card) => card.start == null && !card.audio);
+
+/**
+ * The cards as a list to drill into: shows, manga and films; then seasons
+ * (when there are several); then episodes or chapters; then the cards.
+ * Each level slides in over the last, with a back button and the path.
+ */
+function CardBrowser({ groups: all, row }: { groups: ShowGroup[]; row: (card: MinedCard) => React.ReactNode }) {
+  const [path, setPath] = useState<ListPath>({});
+  /** Which cards to list: all, from videos (series and films), or manga. */
+  const [kind, setKind] = useState<"all" | "video" | "manga">("all");
+  // Alphabetical, like Anki's decks (numbers in order: "Vol. 2" before
+  // "Vol. 10").
+  const groups = (kind === "all" ? all : all.filter((g) => (kind === "manga") === isManga(g)))
+    .slice()
+    .sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: "base" }));
+  /** Which way the last move went (the new level slides in from there). */
+  const [direction, setDirection] = useState<"in" | "out">("in");
+  const go = (next: ListPath, way: "in" | "out") => {
+    setDirection(way);
+    setPath(next);
+  };
+
+  const group = path.show ? groups.find((g) => showKey(g) === path.show) : undefined;
+  const manySeasons = !!group && group.seasons.length > 1;
+  const season = group && "season" in path ? group.seasons.find((s) => s.season === path.season) : group && !manySeasons ? group.seasons[0] : undefined;
+  const episode = season && path.episode ? season.episodes.find((e) => e.key === path.episode) : undefined;
+  // A level whose cards are gone (deleted): up to what's left.
+  useEffect(() => {
+    if (path.show && !group) setPath({});
+    else if (path.episode && !episode) setPath((p) => ({ show: p.show, ...("season" in p ? { season: p.season } : {}) }));
+  }, [episode, group, path]);
+
+  const up = () => {
+    if (path.episode) go({ show: path.show, ...(manySeasons ? { season: path.season } : {}) }, "out");
+    else if ("season" in path && manySeasons) go({ show: path.show }, "out");
+    else go({}, "out");
+  };
+
+  // What this level lists.
+  let level: React.ReactNode;
+  let title = kind === "video" ? "Video" : kind === "manga" ? "Manga" : "All cards";
+  if (!group) {
+    level = groups.map((g) => (
+      <BrowserRow
+        key={showKey(g)}
+        title={g.title}
+        detail={g.movie ? "Film" : isManga(g) ? "Manga" : "Series"}
+        count={g.count}
+        picture={latestPicture(cardsOf(g))}
+        onClick={() => go({ show: showKey(g) }, "in")}
+      />
+    ));
+  } else if (group.movie) {
+    title = group.title;
+    level = group.cards.map(row);
+  } else if (!season) {
+    title = group.title;
+    level = group.seasons.map((s) => (
+      <BrowserRow
+        key={s.season ?? "?"}
+        title={`Season ${s.season ?? "?"}`}
+        count={s.episodes.reduce((sum, e) => sum + e.cards.length, 0)}
+        picture={latestPicture(s.episodes.flatMap((e) => e.cards))}
+        onClick={() => go({ show: path.show, season: s.season }, "in")}
+      />
+    ));
+  } else if (!episode) {
+    title = manySeasons ? `${group.title} · Season ${season.season ?? "?"}` : group.title;
+    level = season.episodes.map((e) => (
+      <BrowserRow
+        key={e.key}
+        title={episodeLabel(season.season, e)}
+        count={e.cards.length}
+        picture={latestPicture(e.cards)}
+        onClick={() => go({ show: path.show, ...(manySeasons ? { season: path.season } : {}), episode: e.key }, "in")}
+      />
+    ));
+  } else {
+    title = `${group.title} · ${episodeLabel(season.season, episode)}`;
+    level = episode.cards.map(row);
+  }
+
+  const depth = (path.show ? 1 : 0) + ("season" in path ? 1 : 0) + (path.episode ? 1 : 0);
+  return (
+    <div className="card-browser">
+      <div className="card-browser-head">
+        {group && (
+          <button className="card-browser-back" onClick={up} aria-label="Back">
+            ‹
+          </button>
+        )}
+        <strong>{title}</strong>
+        {!group && (
+          <select
+            className="card-browser-kind"
+            value={kind}
+            onChange={(event) => setKind(event.target.value as typeof kind)}
+            aria-label="Which cards"
+          >
+            <option value="all">All cards</option>
+            <option value="video">Video</option>
+            <option value="manga">Manga</option>
+          </select>
+        )}
+      </div>
+      <div key={`${depth}|${path.show ?? ""}|${path.season ?? ""}|${path.episode ?? ""}`} className={`card-browser-level slide-${direction}`}>
+        {level}
+      </div>
+    </div>
+  );
+}
+
+/** A row to open: its picture (a card's), name, kind, how many cards. */
+function BrowserRow({
+  title,
+  detail,
+  count,
+  picture,
+  onClick,
+}: {
+  title: string;
+  detail?: string;
+  count: number;
+  picture?: string | null;
+  onClick: () => void;
+}) {
+  const [url, setUrl] = useState<string | null>(null);
+  useEffect(() => {
+    let alive = true;
+    if (picture) loadMedia(picture).then((value) => alive && setUrl(value)).catch(() => {});
+    return () => {
+      alive = false;
+    };
+  }, [picture]);
+  return (
+    <button className="browser-row" onClick={onClick}>
+      {picture !== undefined && <span className="browser-row-art">{url && <img src={url} alt="" />}</span>}
+      <span className="browser-row-text">
+        <strong>{title}</strong>
+        {detail && <span>{detail}</span>}
+      </span>
+      <span className="browser-row-count">{count}</span>
+      <span className="browser-row-chevron" aria-hidden="true">
+        ›
+      </span>
+    </button>
+  );
+}
+
 export default function MiningPage({ onError, onNotice }: Props) {
   const [cards, setCards] = useState<MinedCard[]>([]);
   const [exporting, setExporting] = useState(false);
@@ -520,43 +687,9 @@ export default function MiningPage({ onError, onNotice }: Props) {
             </p>
           </div>
         )}
-        {groups.map((group, index) => {
-          const row = (card: MinedCard) => (
-            <CardRow key={card.id} card={card} coverage={coverage} onSave={save} onDelete={remove} onError={onError} />
-          );
-          const manySeasons = group.seasons.length > 1;
-          return (
-            <details key={`${group.title}|${group.movie}`} className="mined-show" open={index === 0}>
-              <summary>
-                <span className="mined-show-title">{group.title}</span>
-                <span className="muted">{group.count}</span>
-              </summary>
-              {group.movie
-                ? group.cards.map(row)
-                : group.seasons.map((season) => (
-                    <div key={season.season ?? "?"} className={manySeasons ? "mined-season" : undefined}>
-                      {manySeasons && <h4 className="mined-season-title">Season {season.season ?? "?"}</h4>}
-                      {season.episodes.map((episode) => (
-                        <details key={episode.key} className="mined-episode" open>
-                          <summary>
-                            <span>
-                              {episode.episode != null
-                                ? `${season.season != null ? `S${pad(season.season)}` : ""}E${pad(episode.episode)}`
-                                : episode.title
-                                  ? null // A manga chapter: its name says it.
-                                  : "Episode ?"}
-                            </span>
-                            {episode.title && <span className="mined-episode-title">{episode.title}</span>}
-                            <span className="muted">{episode.cards.length}</span>
-                          </summary>
-                          {episode.cards.map(row)}
-                        </details>
-                      ))}
-                    </div>
-                  ))}
-            </details>
-          );
-        })}
+        {cards.length > 0 && <CardBrowser groups={groups} row={(card) => (
+          <CardRow key={card.id} card={card} coverage={coverage} onSave={save} onDelete={remove} onError={onError} />
+        )} />}
       </section>
     </>
   );

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useLayoutEffect, useRef, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { chapterName } from "./mangaDownloads";
@@ -85,21 +85,26 @@ type Props = {
   onError: (message: string) => void;
   /** Read a chapter (fetched for it, not kept). */
   onRead: (target: ReadTarget) => void;
+  /** A search typed in the Manga page's search bar (`n` counts searches,
+   * so the same words can be searched again). */
+  search: { text: string; n: number };
+  /** A manga picked in the search bar's box (any source): its sheet opens. */
+  pick: { source: string; manga: SourceManga; n: number } | null;
 };
 
 /** Browse and search the installed manga sources; pick a chapter to read. */
-export default function MangaBrowse({ onError, onRead }: Props) {
+export default function MangaBrowse({ onError, onRead, search, pick }: Props) {
   const [sources, setSources] = useState<InstalledSource[] | null>(null);
   const [source, setSource] = useState<string | null>(null);
   const [listings, setListings] = useState<Listing[]>([]);
   const [listing, setListing] = useState<Listing | null>(null);
-  const [query, setQuery] = useState("");
   const [searched, setSearched] = useState("");
   const [results, setResults] = useState<SourceManga[]>([]);
   const [hasNext, setHasNext] = useState(false);
   const [page, setPage] = useState(1);
   const [busy, setBusy] = useState(false);
-  const [open, setOpen] = useState<SourceManga | null>(null);
+  /** The series whose sheet is open, and its source. */
+  const [open, setOpen] = useState<{ source: string; manga: SourceManga } | null>(null);
   const request = useRef(0);
 
   useEffect(() => {
@@ -139,7 +144,6 @@ export default function MangaBrowse({ onError, onRead }: Props) {
   useEffect(() => {
     if (!source) return;
     setResults([]);
-    setQuery("");
     setSearched("");
     setListing(null);
     setListings([]);
@@ -159,12 +163,21 @@ export default function MangaBrowse({ onError, onRead }: Props) {
     };
   }, [load, onError, source]);
 
-  function search(event: FormEvent) {
-    event.preventDefault();
-    if (!source) return;
-    setSearched(query.trim());
-    load(source, query.trim(), query.trim() ? null : listing, 1);
-  }
+  // A manga picked in the search bar's box.
+  useEffect(() => {
+    if (pick) setOpen({ source: pick.source, manga: pick.manga });
+  }, [pick]);
+
+  // A search from the page's search bar: in the source shown (empty: back
+  // to its listing).
+  useEffect(() => {
+    if (!source || search.n === 0) return;
+    const q = search.text.trim();
+    setSearched(q);
+    load(source, q, q ? null : listing, 1);
+    // Only when a search is made.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [search.n]);
 
   if (sources && sources.length === 0) {
     return (
@@ -185,20 +198,6 @@ export default function MangaBrowse({ onError, onRead }: Props) {
           </button>
         ))}
       </div>
-
-      <form className="install-bar manga-search" onSubmit={search}>
-        <input
-          value={query}
-          onChange={(event) => setQuery(event.target.value)}
-          placeholder="Search this source (タイトル)"
-          spellCheck={false}
-          autoCapitalize="off"
-          autoCorrect="off"
-        />
-        <button type="submit" disabled={!source || busy}>
-          Search
-        </button>
-      </form>
 
       {listings.length > 0 && !searched && (
         <div className="chip-row">
@@ -240,7 +239,7 @@ export default function MangaBrowse({ onError, onRead }: Props) {
       {results.length > 0 && (
         <section className="poster-grid">
           {results.map((manga) => (
-            <button key={manga.key} className="poster" onClick={() => setOpen(manga)} title={manga.title}>
+            <button key={manga.key} className="poster" onClick={() => source && setOpen({ source, manga })} title={manga.title}>
               <div className="poster-art">
                 {manga.cover ? <img src={manga.cover} alt="" loading="lazy" referrerPolicy="no-referrer" /> : "本"}
               </div>
@@ -261,8 +260,8 @@ export default function MangaBrowse({ onError, onRead }: Props) {
         </div>
       )}
 
-      {open && source && (
-        <MangaSheet source={source} manga={open} onClose={() => setOpen(null)} onError={onError} onRead={onRead} />
+      {open && (
+        <MangaSheet source={open.source} manga={open.manga} onClose={() => setOpen(null)} onError={onError} onRead={onRead} />
       )}
     </div>
   );

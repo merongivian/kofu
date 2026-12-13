@@ -3,6 +3,6 @@
 <plist version="1.0">
 <dict>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>Kotoba records the sound of its Netflix window so cards you mine there get an audio clip.</string>
+	<string>Kofu records the sound of its Netflix window so cards you mine there get an audio clip.</string>
 </dict>
 </plist>

@@ -360,7 +360,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
           title={`TMDB API key${tmdbBuiltin ? " (optional)" : ""}`}
           description="Finds lesser-known Japanese dramas, variety shows and films, with their episode lists."
           saved={savedTmdbKey}
-          fallback={tmdbBuiltin ? "Kotoba has a key built in. Add your own only if you want to use it instead." : undefined}
+          fallback={tmdbBuiltin ? "Kofu has a key built in. Add your own only if you want to use it instead." : undefined}
           steps={[
             "Log in or sign up at themoviedb.org.",
             "Open Settings → API and request a free developer key.",
@@ -378,7 +378,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
           <p className="eyebrow">Settings</p>
           <h2>Dictionaries</h2>
           <p className="hero-sub">
-            Hover a subtitle to look words up. Kotoba reads Yomitan-format dictionaries: pick from
+            Hover a subtitle to look words up. Kofu reads Yomitan-format dictionaries: pick from
             the list, or import any Yomitan <code>.zip</code> you already have. Nothing is installed
             for you: the recommended ones below are a good start, and any others work just as well.
           </p>
@@ -397,7 +397,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
       <section className="kinds">
         <div className="kinds-head">
           <span>
-            <strong>What Kotoba needs</strong>
+            <strong>What Kofu needs</strong>
             <span className="muted"> · any dictionary of each kind works; the recommended one is a good default</span>
           </span>
           {missingSuggestions.length > 1 && (

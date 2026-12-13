@@ -10,6 +10,8 @@
 	<string>$(PRODUCT_BUNDLE_IDENTIFIER)</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
+	<key>CFBundleDisplayName</key>
+	<string>Kofu</string>
 	<key>CFBundleName</key>
 	<string>$(PRODUCT_NAME)</string>
 	<key>CFBundlePackageType</key>
@@ -45,6 +47,6 @@
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
 	<key>NSAudioCaptureUsageDescription</key>
-	<string>Kotoba records the sound of its Netflix window so cards you mine there get an audio clip.</string>
+	<string>Kofu records the sound of its Netflix window so cards you mine there get an audio clip.</string>
 </dict>
 </plist>

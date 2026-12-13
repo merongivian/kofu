@@ -113,7 +113,7 @@ export default function SubtitleOverlay({ source, backend }: Props) {
       const pick =
         japanese.find((track) => track.closedCaptions === preferCaptions) ?? japanese[0] ?? null;
       setTrackId(pick?.id ?? null);
-      if (!pick) showToast(`Kotoba: no Japanese subtitles on ${source.name} for this title`, true);
+      if (!pick) showToast(`Kofu: no Japanese subtitles on ${source.name} for this title`, true);
     };
     void check();
     const timer = window.setInterval(check, 2000);
@@ -147,9 +147,9 @@ export default function SubtitleOverlay({ source, backend }: Props) {
         setCues(parsed);
         setRubies(new Map());
         source.hideOwnSubtitles(true);
-        showToast(`Kotoba: ${parsed.length} Japanese lines`);
+        showToast(`Kofu: ${parsed.length} Japanese lines`);
       })
-      .catch((err) => alive && showToast(`Kotoba: ${err}`, true));
+      .catch((err) => alive && showToast(`Kofu: ${err}`, true));
     return () => {
       alive = false;
     };

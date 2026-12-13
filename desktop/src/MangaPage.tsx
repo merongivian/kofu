@@ -5,6 +5,7 @@ import { DictionaryPopup, type Coverage, type LookupResult, type TermGroup } fro
 import SubtitleLines from "./overlay/SubtitleLines";
 import { hoverOffset, useLookup, type Hover } from "./overlay/useLookup";
 import type { Cue } from "./overlay/types";
+import MangaSearch from "./MangaSearch";
 import MangaBrowse, { nextChapter, progressShare, type ChapterProgress, type ReadTarget, type SourceChapter, type SourceManga } from "./MangaBrowse";
 import ProgressRing from "./ProgressRing";
 import { AiExplanation, BubbleHead, EMPTY_EXPLANATION, useAiExplain, type Focus } from "./AiExplain";
@@ -33,6 +34,10 @@ export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) 
   const [ocrInstalled, setOcrInstalled] = useState<boolean | null>(null);
   const [reading, setReading] = useState<ReadTarget | null>(null);
   const [continueItems, setContinueItems] = useState<ContinueItem[]>([]);
+  /** The manga search bar (where the video search is in Video): a search
+   * shown in the page, or a result picked in its box. */
+  const [search, setSearch] = useState({ text: "", n: 0 });
+  const [pick, setPick] = useState<{ source: string; manga: SourceManga; n: number } | null>(null);
 
   useEffect(() => {
     invoke<{ installed: boolean }>("ocr_status")
@@ -49,6 +54,13 @@ export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) 
 
   return (
     <>
+      <header className="topbar">
+        <MangaSearch
+          onOpen={(source, manga) => setPick((current) => ({ source, manga, n: (current?.n ?? 0) + 1 }))}
+          onSeeAll={(text) => setSearch((current) => ({ text, n: current.n + 1 }))}
+        />
+      </header>
+
       <section className="hero compact manga-hero">
         <div>
           <p className="eyebrow">Manga</p>
@@ -78,7 +90,7 @@ export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) 
         </section>
       )}
 
-      <MangaBrowse onError={onError} onRead={setReading} />
+      <MangaBrowse onError={onError} onRead={setReading} search={search} pick={pick} />
 
       {reading && (
         <ChapterSession

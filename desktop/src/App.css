@@ -5020,3 +5020,163 @@ kbd {
   background: rgba(124, 108, 255, 0.92);
   font-weight: 700;
 }
+
+/* Manga search box: a series' cover as its thumbnail. */
+.omni-thumb > img {
+  display: block;
+  width: 34px;
+  aspect-ratio: 2 / 3;
+  object-fit: cover;
+  border-radius: 5px;
+  background: var(--panel);
+}
+
+/* Mining: the cards as a list to drill into (show → season → episode or
+   chapter → cards), each level sliding in over the last. */
+.card-browser {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  overflow: hidden;
+}
+
+.card-browser-head {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  min-height: 36px;
+  font-size: 15px;
+}
+
+.card-browser-head strong {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.card-browser-back {
+  flex-shrink: 0;
+  width: 36px;
+  height: 36px;
+  border-radius: 50%;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font-size: 22px;
+  line-height: 1;
+}
+
+.card-browser-level {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.card-browser-level.slide-in {
+  animation: browser-in 0.22s ease-out;
+}
+
+.card-browser-level.slide-out {
+  animation: browser-out 0.22s ease-out;
+}
+
+@keyframes browser-in {
+  from {
+    transform: translateX(40px);
+    opacity: 0;
+  }
+}
+
+@keyframes browser-out {
+  from {
+    transform: translateX(-40px);
+    opacity: 0;
+  }
+}
+
+.browser-row {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  width: 100%;
+  padding: 10px 14px;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  text-align: left;
+}
+
+.browser-row:hover {
+  border-color: rgba(124, 108, 255, 0.5);
+}
+
+.browser-row-art {
+  position: relative;
+  flex-shrink: 0;
+  width: 96px;
+  aspect-ratio: 16 / 9;
+  border-radius: 8px;
+  overflow: hidden;
+  background: #0b0e14;
+}
+
+.browser-row-art img {
+  /* Pinned to the box (Safari doesn't hold it to the box's height). */
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+.browser-row-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.browser-row-text strong {
+  font-size: 15px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browser-row-text span {
+  font-size: 12.5px;
+  color: var(--muted);
+}
+
+.browser-row-count {
+  flex-shrink: 0;
+  min-width: 28px;
+  padding: 2px 9px;
+  border-radius: 999px;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 12.5px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.browser-row-chevron {
+  flex-shrink: 0;
+  color: var(--muted);
+  font-size: 22px;
+}
+
+/* Which cards the list shows: all, video, manga. */
+.card-browser-kind {
+  margin-left: auto;
+  padding: 7px 12px;
+  border-radius: 10px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font-size: 13.5px;
+}

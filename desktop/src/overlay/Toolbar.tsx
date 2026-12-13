@@ -76,8 +76,8 @@ export default function Toolbar(props: Props) {
     <div className={`kotoba-toolbar${awake ? "" : " asleep"}`} onClick={(event) => event.stopPropagation()}>
       <div className="kotoba-toolbar-row">
         {onShowApp && (
-          <button className="kotoba-tool" onClick={onShowApp} title="Back to Kotoba (this window stays open)">
-            ⌂ Kotoba
+          <button className="kotoba-tool" onClick={onShowApp} title="Back to Kofu (this window stays open)">
+            ⌂ Kofu
           </button>
         )}
         <button className="kotoba-tool" onClick={onMine} title="Mine current line (B)">
