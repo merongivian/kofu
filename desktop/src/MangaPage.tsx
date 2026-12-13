@@ -150,7 +150,40 @@ function ContinueCard({ item, onRead }: { item: ContinueItem; onRead: (target: R
 
 type DownloadEvent = { source: string; manga: string; chapter: string; done: number; total: number; error: string | null; finished: boolean; volume?: string | null };
 type TextEvent = { volume: string; done: number; total: number; page?: number | null; error: string | null; finished: boolean };
-type TextStep = { volume: string; step: "models" | "boxes"; page?: number; done?: number; total?: number };
+type TextStep = {
+  volume: string;
+  step: "models" | "boxes";
+  page?: number;
+  /** Pages already read before this one, of how many. */
+  pages_done?: number;
+  pages?: number;
+  /** This page's sentences read, of how many. */
+  done?: number;
+  total?: number;
+};
+
+/** The loading screen while the text is read: overall %, and the page and
+ * its sentences being read. */
+function textStage(step: TextStep | null, text: { done: number; total: number } | null) {
+  if (step?.step === "boxes" && step.pages) {
+    const pages = step.pages;
+    const share = ((step.pages_done ?? 0) + (step.total ? (step.done ?? 0) / step.total : 0)) / pages;
+    const percent = Math.min(100, Math.round(share * 100));
+    const sentences = step.total ? ` · ${step.done} / ${step.total} sentences` : "";
+    return {
+      label: `Reading the text · ${percent}%`,
+      sub: `Page ${(step.pages_done ?? 0) + 1} of ${pages}${sentences}`,
+      done: percent,
+      total: 100,
+    };
+  }
+  if (step?.step === "models") return { label: "Getting the text reader ready…", done: 0, total: 0 };
+  if (text && text.total > 0) {
+    const percent = Math.round((text.done / text.total) * 100);
+    return { label: `Reading the text · ${percent}%`, sub: `${text.done} / ${text.total} pages`, done: percent, total: 100 };
+  }
+  return { label: "Reading the text…", done: 0, total: 0 };
+}
 
 /**
  * A chapter picked to read: its pages fetched and all its text read (so
@@ -304,11 +337,7 @@ function ChapterSession({
   const stage = failed
     ? null
     : volume || text
-      ? step?.step === "models"
-        ? { label: "Getting the text reader ready…", done: 0, total: 0 }
-        : text && text.total > 0
-          ? { label: `Reading the text · ${text.done} / ${text.total} pages`, done: text.done, total: text.total }
-          : { label: "Reading the text…", done: 0, total: 0 }
+      ? textStage(step, text)
         : pages && pages.total > 0
           ? { label: `Getting the pages · ${pages.done} / ${pages.total}`, done: pages.done, total: pages.total }
           : { label: "Getting the chapter…", done: 0, total: 0 };
@@ -319,10 +348,13 @@ function ChapterSession({
         <strong>{manga.title}</strong>
         <span>{chapterName(chapter)}</span>
         {stage ? (
-          <div className="chapter-loading-progress">
-            <ProgressRing done={stage.done} total={stage.total} size={22} />
-            <span>{stage.label}</span>
-          </div>
+          <>
+            <div className="chapter-loading-progress">
+              <ProgressRing done={stage.done} total={stage.total} size={22} />
+              <span>{stage.label}</span>
+            </div>
+            {"sub" in stage && stage.sub && <span className="chapter-loading-sub">{stage.sub}</span>}
+          </>
         ) : (
           <p className="chapter-loading-error">Couldn't get it: {failed}</p>
         )}

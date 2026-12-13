@@ -497,7 +497,15 @@ fn generate_text(
         let file = &files[n];
         let mut attempt = 0;
         let page = loop {
-            match reader.read_file(file) {
+            // How many of the page's sentences (text boxes) are read, for
+            // the loading screen.
+            let step = |boxes_done: usize, boxes: usize| {
+                let _ = app.emit(
+                    "manga-text-step",
+                    serde_json::json!({ "volume": id, "step": "boxes", "page": n, "pages_done": done, "pages": total, "done": boxes_done, "total": boxes }),
+                );
+            };
+            match reader.read_file_with(file, step) {
                 Ok(page) => break Some(page),
                 Err(err) => {
                     jobs.log(&format!("page {} of {id} failed (try {}): {err:#}", n + 1, attempt + 1));
