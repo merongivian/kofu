@@ -83,6 +83,24 @@ pub struct MinedCard {
     /// inside the media directory, when there's a recording of it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub word_audio: Option<String>,
+    /// Spaced-repetition schedule (FSRS), set by the study screen. Absent
+    /// until the card is studied for the first time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub review: Option<Value>,
+    /// Every answer given in the study screen, oldest first. FSRS uses it to
+    /// fit its parameters to this user's memory (the review itself keeps only
+    /// the latest state).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub history: Vec<CardReview>,
+}
+
+/// One answer in a card's study history.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CardReview {
+    /// When the answer was given, in Unix seconds.
+    pub at: u64,
+    /// 1 again, 2 hard, 3 good, 4 easy (as FSRS names them).
+    pub rating: u8,
 }
 
 /// The full lookup for a mined word, so the flashcard app can show any of it.
@@ -320,6 +338,8 @@ fn card(
         word_length: line.target.as_ref().and_then(|t| t.length),
         translation: line.translation.filter(|t| !t.trim().is_empty()),
         word_audio: None,
+        review: None,
+        history: Vec::new(),
         show: line.show,
         details: line.target.and_then(|t| t.details),
     }

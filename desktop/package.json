@@ -16,7 +16,8 @@
     "@tauri-apps/plugin-opener": "^2",
     "hls.js": "^1.5.20",
     "react": "^19.1.0",
-    "react-dom": "^19.1.0"
+    "react-dom": "^19.1.0",
+    "ts-fsrs": "^6.0.1"
   },
   "devDependencies": {
     "@tauri-apps/cli": "^2",

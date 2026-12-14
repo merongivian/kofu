@@ -4,6 +4,8 @@ import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { Glossary, KanjiList, PitchView, type Coverage, type WordDetails } from "./dictionary";
 import type { ShowRef } from "./overlay/types";
+import { loadMedia } from "./miningMedia";
+import { StudyDeck, deckCounts, type StudyCardView } from "./StudyMode";
 
 export type MinedCard = {
   id: string;
@@ -29,7 +31,25 @@ export type MinedCard = {
   show?: ShowRef | null;
   /** The word said by a native speaker (a media file). */
   word_audio?: string | null;
+  /** Spaced-repetition schedule set by the study screen (see StudyMode.tsx). */
+  review?: unknown;
 };
+
+/** A mined card as the study screen shows it: short dictionary info only. */
+function studyView(card: MinedCard): StudyCardView {
+  return {
+    id: card.id,
+    front: card.word ?? card.text,
+    hint: card.word ? (card.reading ?? null) : null,
+    say: card.word,
+    audio: card.audio,
+    image: card.image,
+    sentence: card.word ? card.text : null,
+    translation: card.translation,
+    meaning: card.details?.definitions[0]?.text ?? card.definition ?? null,
+    review: card.review,
+  };
+}
 
 /** A card's show, season and episode: recorded on newer cards, else read
  * from its title ("Show - S01E02 - Title.mkv", "Show S02E01 Title"). */
@@ -239,18 +259,6 @@ function formatTime(seconds?: number | null): string {
   return `${h ? `${h}:` : ""}${mm}:${String(s).padStart(2, "0")}`;
 }
 
-// Media comes back as data URLs; cache them so re-renders don't re-read disk.
-const mediaCache = new Map<string, Promise<string>>();
-function loadMedia(name: string): Promise<string> {
-  let pending = mediaCache.get(name);
-  if (!pending) {
-    pending = invoke<string>("mining_media", { name });
-    pending.catch(() => mediaCache.delete(name));
-    mediaCache.set(name, pending);
-  }
-  return pending;
-}
-
 function useMedia(name?: string | null): string | null {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
@@ -455,16 +463,22 @@ function CardBrowser({
   row,
   onChanged,
   onError,
+  onNotice,
 }: {
   groups: ShowGroup[];
   row: (card: MinedCard) => React.ReactNode;
   /** A deck was renamed or deleted: the cards again. */
   onChanged: () => Promise<void>;
   onError: (message: string) => void;
+  onNotice: (message: string) => void;
 }) {
   const [path, setPath] = useState<ListPath>({});
   /** The deck row swiped open (its actions showing): one at a time. */
   const [swiped, setSwiped] = useState<string | null>(null);
+  /** The deck being studied, full screen (its card list is behind Edit). */
+  const [study, setStudy] = useState<{ cards: MinedCard[]; title: string; path: ListPath } | null>(null);
+  /** Study a deck's cards; `path` is where Edit shows them as a list. */
+  const startStudy = (cards: MinedCard[], name: string, path: ListPath) => setStudy({ cards, title: name, path });
 
   /** Rename a deck: its cards' show (`field`: the show's name, or the
    * episode's or chapter's). */
@@ -493,6 +507,19 @@ function CardBrowser({
     onRename: field ? (newName: string) => rename(cards, field, newName) : undefined,
     onDelete: () => removeDeck(cards),
   });
+  /** Fitting FSRS to this user's answers is running (it takes a moment). */
+  const [training, setTraining] = useState(false);
+  const train = async () => {
+    setTraining(true);
+    try {
+      const result = await invoke<{ weights: number[]; reviews: number }>("optimize_fsrs");
+      onNotice(`Trained on ${result.reviews} answers. The next study session uses them.`);
+    } catch (err) {
+      onError(String(err));
+    } finally {
+      setTraining(false);
+    }
+  };
   /** Which decks to list: all, from videos (series and films), or manga. */
   const [kind, setKind] = useState<"all" | "video" | "manga">("all");
   // Alphabetical, like Anki's decks (numbers in order: "Vol. 2" before
@@ -533,9 +560,13 @@ function CardBrowser({
         key={showKey(g)}
         title={g.title}
         detail={g.movie ? "Film" : isManga(g) ? "Manga" : "Series"}
-        count={g.count}
+        {...(g.movie
+          ? { counts: deckCounts(g.cards) }
+          : { count: g.seasons.reduce((sum, s) => sum + s.episodes.length, 0) })}
         picture={latestPicture(cardsOf(g))}
-        onClick={() => go({ show: showKey(g) }, "in")}
+        onClick={() =>
+          g.movie ? startStudy(g.cards, g.title, { show: showKey(g) }) : go({ show: showKey(g) }, "in")
+        }
         actions={actions(`show|${showKey(g)}`, g.title, cardsOf(g), "title")}
       />
     ));
@@ -548,7 +579,7 @@ function CardBrowser({
       <BrowserRow
         key={s.season ?? "?"}
         title={`Season ${s.season ?? "?"}`}
-        count={s.episodes.reduce((sum, e) => sum + e.cards.length, 0)}
+        count={s.episodes.length}
         picture={latestPicture(s.episodes.flatMap((e) => e.cards))}
         onClick={() => go({ show: path.show, season: s.season }, "in")}
         actions={actions(`season|${s.season}`, `Season ${s.season ?? "?"}`, s.episodes.flatMap((e) => e.cards), null)}
@@ -560,9 +591,15 @@ function CardBrowser({
       <BrowserRow
         key={e.key}
         title={episodeLabel(season.season, e)}
-        count={e.cards.length}
+        counts={deckCounts(e.cards)}
         picture={latestPicture(e.cards)}
-        onClick={() => go({ show: path.show, ...(manySeasons ? { season: path.season } : {}), episode: e.key }, "in")}
+        onClick={() =>
+          startStudy(
+            e.cards,
+            `${group.title} · ${episodeLabel(season.season, e)}`,
+            { show: path.show, ...(manySeasons ? { season: path.season } : {}), episode: e.key },
+          )
+        }
         actions={actions(`episode|${e.key}`, e.title ?? episodeLabel(season.season, e), e.cards, "episode_title")}
       />
     ));
@@ -573,6 +610,7 @@ function CardBrowser({
 
   const depth = (path.show ? 1 : 0) + ("season" in path ? 1 : 0) + (path.episode ? 1 : 0);
   return (
+    <>
     <div className="card-browser">
       <div className="card-browser-head">
         {group && (
@@ -593,11 +631,35 @@ function CardBrowser({
             <option value="manga">Manga</option>
           </select>
         )}
+        {!group && (
+          <button className="ghost" onClick={() => void train()} disabled={training}>
+            {training ? "Training…" : "Train"}
+          </button>
+        )}
       </div>
       <div key={`${depth}|${path.show ?? ""}|${path.season ?? ""}|${path.episode ?? ""}`} className={`card-browser-level slide-${direction}`}>
         {level}
       </div>
     </div>
+    {study && (
+      <StudyDeck
+        title={study.title}
+        cards={study.cards.map(studyView)}
+        onGrade={(id, rating, review) => {
+          invoke("set_mined_review", { id, rating, review }).catch((err) => onError(String(err)));
+        }}
+        onEdit={() => {
+          go(study.path, "in");
+          setStudy(null);
+        }}
+        onBack={() => {
+          setStudy(null);
+          void onChanged();
+        }}
+        onError={onError}
+      />
+    )}
+    </>
   );
 }
 
@@ -616,21 +678,25 @@ type RowActions = {
 };
 
 /**
- * A deck to open: its picture (its latest card's), name, kind, how many
- * cards. Swiped left, it shows Rename and Delete (Delete asks first, with
- * the system's own alert).
+ * A deck to open: its picture (its latest card's), name, kind, and how many
+ * of its cards are new, learning and to review. Swiped left, it shows Rename
+ * and Delete (Delete asks first, with the system's own alert).
  */
 function BrowserRow({
   title,
   detail,
   count,
+  counts,
   picture,
   onClick,
   actions,
 }: {
   title: string;
   detail?: string;
-  count: number;
+  /** A grouping (a show, a season): how many items are inside it. */
+  count?: number;
+  /** A deck: how many of its cards are new, learning and to review. */
+  counts?: { new: number; learning: number; review: number };
   picture?: string | null;
   onClick: () => void;
   actions?: RowActions;
@@ -745,7 +811,24 @@ function BrowserRow({
             <strong>{title}</strong>
             {detail && <span>{detail}</span>}
           </span>
-          <span className="browser-row-count">{count}</span>
+          {counts ? (
+            <span className="browser-row-counts">
+              <span className={`browser-row-count new${counts.new === 0 ? " zero" : ""}`}>
+                <small>New</small>
+                <b>{counts.new}</b>
+              </span>
+              <span className={`browser-row-count learning${counts.learning === 0 ? " zero" : ""}`}>
+                <small>Learning</small>
+                <b>{counts.learning}</b>
+              </span>
+              <span className={`browser-row-count review${counts.review === 0 ? " zero" : ""}`}>
+                <small>Review</small>
+                <b>{counts.review}</b>
+              </span>
+            </span>
+          ) : (
+            count != null && <span className="browser-row-count-total">{count}</span>
+          )}
           <span className="browser-row-chevron" aria-hidden="true">
             ›
           </span>
@@ -871,6 +954,7 @@ export default function MiningPage({ onError, onNotice }: Props) {
             )}
             onChanged={loadCards}
             onError={onError}
+            onNotice={onNotice}
           />
         )}
       </section>

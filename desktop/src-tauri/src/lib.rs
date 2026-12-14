@@ -2787,6 +2787,122 @@ async fn update_mined_card(
     Ok(card)
 }
 
+/// Sentence translations for study cards mined without one, in the
+/// language chosen for second subtitles (the same service; cached on disk).
+#[tauri::command]
+async fn translate_texts(
+    state: tauri::State<'_, AppState>,
+    lines: Vec<String>,
+) -> Result<Vec<String>, String> {
+    use jp_tv_core::secondary;
+    let settings = state.settings.read().await.clone();
+    let Some(language) = settings.secondary_language.as_deref().and_then(secondary::language) else {
+        return Ok(vec![String::new(); lines.len()]);
+    };
+    let deepl_key = settings.deepl_api_key.as_deref().filter(|k| !k.trim().is_empty());
+    state
+        .translator
+        .translate(&lines, language.code, deepl_key, language.deepl)
+        .await
+        .map(|(translated, _)| translated)
+        .map_err(|err| format!("{err:#}"))
+}
+
+/// A card studied: its new spaced-repetition schedule (FSRS, computed by the
+/// study screen), and the answer that made it (kept as history, so the
+/// parameters can be fitted to this user later).
+#[tauri::command]
+async fn set_mined_review(
+    state: tauri::State<'_, AppState>,
+    id: String,
+    rating: u8,
+    review: serde_json::Value,
+) -> Result<(), String> {
+    let mut store = state.mining.lock().await;
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_secs())
+        .unwrap_or(0);
+    if let Some(card) = store.get_mut(&id) {
+        card.history.push(jp_tv_core::mining::CardReview { at: now, rating });
+        card.review = Some(review);
+    }
+    store.save(&state.cards_path()).map_err(|err| format!("{err:#}"))
+}
+
+/// The FSRS weights fitted to this user's answers, when they were trained
+/// (empty: the library's defaults).
+#[tauri::command]
+async fn fsrs_weights(state: tauri::State<'_, AppState>) -> Result<Vec<f32>, String> {
+    let Ok(bytes) = std::fs::read(state.mining_dir().join("fsrs.json")) else {
+        return Ok(Vec::new());
+    };
+    let saved: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| format!("{err:#}"))?;
+    Ok(saved
+        .get("weights")
+        .and_then(|weights| serde_json::from_value(weights.clone()).ok())
+        .unwrap_or_default())
+}
+
+/// What training found.
+#[derive(serde::Serialize)]
+struct TrainedFsrs {
+    weights: Vec<f32>,
+    reviews: usize,
+}
+
+/// Train the FSRS weights on this user's answers, as Anki's Optimize does,
+/// and keep them for the study screen.
+#[tauri::command]
+async fn optimize_fsrs(state: tauri::State<'_, AppState>) -> Result<TrainedFsrs, String> {
+    // Every prefix of every card's answers is one training item, as FSRS
+    // expects; an answer's `delta_t` is the days since the answer before it.
+    let (items, reviews) = {
+        let store = state.mining.lock().await;
+        let mut items = Vec::new();
+        let mut reviews = 0usize;
+        for card in store.cards.iter().filter(|card| !card.history.is_empty()) {
+            let mut last = card.history[0].at;
+            let mut accumulated = Vec::new();
+            for (index, answer) in card.history.iter().enumerate() {
+                let days = if index == 0 { 0.0 } else { answer.at.saturating_sub(last) as f32 / 86_400.0 };
+                accumulated.push(fsrs::FSRSReview {
+                    rating: answer.rating.clamp(1, 4) as u32,
+                    delta_t: days,
+                });
+                items.push(fsrs::FSRSItem { reviews: accumulated.clone() });
+                last = answer.at;
+                reviews += 1;
+            }
+        }
+        (items, reviews)
+    };
+    // A few hundred answers are needed before the fit says more than the
+    // defaults (Anki asks for about 400).
+    if reviews < 30 {
+        return Err(format!(
+            "Not enough answers yet: {reviews}. Study a few hundred cards, then train again."
+        ));
+    }
+    let weights = tauri::async_runtime::spawn_blocking(move || {
+        fsrs::compute_parameters(fsrs::ComputeParametersInput {
+            train_set: items,
+            enable_short_term: true,
+            ..Default::default()
+        })
+    })
+    .await
+    .map_err(|err| format!("{err:#}"))?
+    .map_err(|err| format!("{err:#}"))?;
+    let path = state.mining_dir().join("fsrs.json");
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|err| format!("{err:#}"))?;
+    }
+    std::fs::write(&path, serde_json::to_vec_pretty(&serde_json::json!({ "weights": weights })).map_err(|err| format!("{err:#}"))?)
+        .map_err(|err| format!("{err:#}"))?;
+    Ok(TrainedFsrs { weights, reviews })
+}
+
 /// A deck renamed (a show, manga, episode or chapter): its cards' show
 /// as given (their new name), by card id.
 #[tauri::command]
@@ -3392,6 +3508,10 @@ pub fn run() {
             dictionary_lookup,
             list_mined_cards,
             update_mined_card,
+            set_mined_review,
+            fsrs_weights,
+            optimize_fsrs,
+            translate_texts,
             delete_mined_card,
             mining_media,
             set_mined_shows,

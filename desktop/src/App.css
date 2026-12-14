@@ -5152,7 +5152,60 @@ kbd {
   color: var(--muted);
 }
 
+.browser-row-counts {
+  flex-shrink: 0;
+  display: flex;
+  gap: 10px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+/* A deck's counts: the word above the number. */
 .browser-row-count {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 1px;
+  min-width: 26px;
+}
+
+.browser-row-count small {
+  font-size: 9.5px;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+
+.browser-row-count b {
+  font-size: 13.5px;
+  font-weight: 700;
+}
+
+/* Same colours as the study screen: new blue, learning red, review green.
+   The word and the number share the colour. */
+.browser-row-count.new small,
+.browser-row-count.new b {
+  color: #5b9cff;
+}
+
+.browser-row-count.learning small,
+.browser-row-count.learning b {
+  color: #ff6b6b;
+}
+
+.browser-row-count.review small,
+.browser-row-count.review b {
+  color: #3fd58f;
+}
+
+/* A count of zero: the word and the number both go gray. */
+.browser-row-count.zero small,
+.browser-row-count.zero b {
+  color: var(--muted);
+  font-weight: 700;
+}
+
+/* A grouping's total (cards or decks inside). */
+.browser-row-count-total {
   flex-shrink: 0;
   min-width: 28px;
   padding: 2px 9px;
@@ -5244,4 +5297,222 @@ kbd {
   background: var(--panel);
   color: var(--text);
   font-size: 15px;
+}
+
+/* ------------------------------------------------------------ study mode --- */
+/* Full screen, as in Anki: word on the front, the answer on tap, then the
+   four grades. The counters sit at the bottom, coloured like Anki's. */
+
+.study-screen {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  padding-top: env(safe-area-inset-top);
+  padding-bottom: env(safe-area-inset-bottom);
+}
+
+.study-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.study-head strong {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 15px;
+}
+
+.study-back {
+  width: 40px;
+  height: 40px;
+  border: 1px solid var(--border);
+  border-radius: 50%;
+  background: var(--card);
+  color: var(--text);
+  font-size: 22px;
+  line-height: 1;
+  cursor: pointer;
+}
+
+.study-stage {
+  flex: 1;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 18px;
+  padding: 14vh 24px 28px;
+  text-align: center;
+}
+
+
+.study-term {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+}
+
+.study-word {
+  font-size: clamp(2.4rem, 9vw, 4rem);
+  font-weight: 600;
+  line-height: 1.15;
+  letter-spacing: 0.01em;
+}
+
+.study-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: center;
+  gap: 10px;
+  max-width: 720px;
+}
+
+.study-reading {
+  color: var(--muted);
+  font-size: 1.15rem;
+}
+
+.study-meaning {
+  color: var(--text);
+  font-size: 1.05rem;
+  line-height: 1.45;
+}
+
+.study-shot img {
+  max-width: min(100%, 560px);
+  max-height: 42vh;
+  border-radius: var(--radius);
+  border: 1px solid var(--border);
+  object-fit: contain;
+}
+
+.study-answer {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 12px;
+  max-width: 720px;
+  margin-top: auto;
+}
+
+.study-sentence {
+  margin: 0;
+  font-size: 1.25rem;
+  line-height: 1.75;
+}
+
+.study-translation {
+  margin: 0;
+  color: var(--muted);
+  font-size: 1rem;
+  line-height: 1.5;
+}
+
+.study-back-text {
+  margin: 0;
+  font-size: 1.05rem;
+  white-space: pre-wrap;
+}
+
+.study-foot {
+  border-top: 1px solid var(--border);
+  background: var(--panel);
+  padding: 12px 16px 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.study-counts {
+  display: flex;
+  justify-content: center;
+  gap: 20px;
+  font-size: 0.9rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.study-count {
+  color: var(--muted);
+}
+
+.study-count b {
+  font-weight: 700;
+}
+
+.study-count.new b {
+  color: #5b9cff;
+}
+
+.study-count.learning b {
+  color: #ff6b6b;
+}
+
+.study-count.review b {
+  color: #3fd58f;
+}
+
+.study-grades {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+  gap: 8px;
+  max-width: 720px;
+  width: 100%;
+  margin: 0 auto;
+}
+
+.study-grade {
+  padding: 14px 8px;
+  border-radius: 12px;
+  border: 1px solid transparent;
+  font-size: 0.98rem;
+  font-weight: 700;
+  color: #0a0c11;
+  cursor: pointer;
+}
+
+.study-grade.again {
+  background: #ff6b6b;
+}
+
+.study-grade.hard {
+  background: #e7b23c;
+}
+
+.study-grade.good {
+  background: #3fd58f;
+}
+
+.study-grade.easy {
+  background: #5b9cff;
+}
+
+.study-done {
+  gap: 10px;
+}
+
+.study-done-mark {
+  width: 64px;
+  height: 64px;
+  border-radius: 50%;
+  display: grid;
+  place-items: center;
+  font-size: 30px;
+  background: rgba(63, 213, 143, 0.14);
+  color: #3fd58f;
+}
+
+.study-done h2 {
+  margin: 0;
 }
