@@ -2386,6 +2386,45 @@ fn subtitles_parse(content: String) -> Vec<Cue> {
     subtitles::parse(&content)
 }
 
+/// iOS: hide the status bar (clock, signal, battery) and the home indicator,
+/// as video apps do while playing (status_bar_bridge.m). Nothing elsewhere.
+#[tauri::command]
+fn set_status_bar_hidden(hidden: bool) {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe extern "C" {
+            fn kotoba_set_status_bar_hidden(hidden: bool);
+        }
+        unsafe { kotoba_set_status_bar_hidden(hidden) };
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = hidden;
+}
+
+/// iPhone: which way the app may face (status_bar_bridge.m). "portrait":
+/// upright only, turning back now; "free": as the phone is held (the
+/// player); "landscape" / "upright": turn now, still free after (the
+/// player's rotate button). Nothing on iPad or elsewhere.
+#[tauri::command]
+fn set_orientation(mode: String) {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe extern "C" {
+            fn kotoba_set_orientation(mode: i32);
+        }
+        let mode = match mode.as_str() {
+            "portrait" => 0,
+            "free" => 1,
+            "landscape" => 2,
+            "upright" => 3,
+            _ => return,
+        };
+        unsafe { kotoba_set_orientation(mode) };
+    }
+    #[cfg(not(target_os = "ios"))]
+    let _ = mode;
+}
+
 #[tauri::command]
 async fn player_mine(
     app: AppHandle,
@@ -3479,6 +3518,8 @@ pub fn run() {
             player_view,
             player_load_subtitles,
             player_mine,
+            set_status_bar_hidden,
+            set_orientation,
             close_player,
             study_card,
             secondary_languages,

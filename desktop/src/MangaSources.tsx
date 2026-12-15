@@ -132,7 +132,7 @@ export default function MangaSources({ onError, onNotice }: Props) {
                 <span className="muted">
                   {list.error ? ` · couldn't read it: ${list.error}` : ` · ${list.sources.length} Japanese`}
                 </span>
-                <p className="addon-url">{list.url}</p>
+                <p className="addon-url" title={list.url}>{list.url}</p>
               </div>
               <button
                 className="ghost"

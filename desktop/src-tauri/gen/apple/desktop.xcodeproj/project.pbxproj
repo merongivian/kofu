@@ -12,6 +12,7 @@
 		3F261A433C4A9FC231AE1B86 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 23E1972A7910727CF7C54324 /* Metal.framework */; };
 		453463D8A33F2C1835E8E179 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 7A35E7E59E2418667E34196C /* LaunchScreen.storyboard */; };
 		4EB31719E5BA4F1D7D05E3F5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5D9B1A5350D90F61AD5C52B0 /* Assets.xcassets */; };
+		75C353A0CFD597495977C2D2 /* status_bar_bridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 3C4770C52AF3F31EFBF3D041 /* status_bar_bridge.m */; };
 		7E0E52D89107A801AD87E261 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1884EE328BA41280C18F605 /* UIKit.framework */; };
 		896EF8EF42FC1C873E11B011 /* libapp.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 74836CA5EB5832243D76DD9D /* libapp.a */; };
 		918CCBABFB7A6C821AC481AF /* FFmpegKit in Frameworks */ = {isa = PBXBuildFile; productRef = E0787FF9CDE0D914FEEAB461 /* FFmpegKit */; };
@@ -26,8 +27,10 @@
 /* Begin PBXFileReference section */
 		008D178D81064449D53DCB06 /* bindings.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = bindings.h; sourceTree = "<group>"; };
 		1BBFD9FE6D758EEDD87896C2 /* ffmpeg_bridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ffmpeg_bridge.m; sourceTree = "<group>"; };
+		23379866EC08F8F16197A926 /* manga_reading.rs */ = {isa = PBXFileReference; path = manga_reading.rs; sourceTree = "<group>"; };
 		23E1972A7910727CF7C54324 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		3232A2624228243131761D2F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		3C4770C52AF3F31EFBF3D041 /* status_bar_bridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = status_bar_bridge.m; sourceTree = "<group>"; };
 		3F38D13C8F6223C6A627F2F0 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		5D9B1A5350D90F61AD5C52B0 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		65481B087FA394D32BF00396 /* web_audio.rs */ = {isa = PBXFileReference; path = web_audio.rs; sourceTree = "<group>"; };
@@ -37,6 +40,7 @@
 		93E9AA452B776C93B2E558EB /* desktop_iOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = desktop_iOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		94E8CA94E8B2A7BC7F1B7394 /* main.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = main.mm; sourceTree = "<group>"; };
 		952D4EC409C47B42CE34C260 /* desktop_iOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = desktop_iOS.entitlements; sourceTree = "<group>"; };
+		A68DFAD4D17B3E284C9B980C /* manga_jobs.rs */ = {isa = PBXFileReference; path = manga_jobs.rs; sourceTree = "<group>"; };
 		A7C57ACD09B24C3F2EC238B5 /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
 		B5A564FE39B13DCF7BBDE23A /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
 		B62BC3012357D04BFD6A9DF7 /* assets */ = {isa = PBXFileReference; lastKnownFileType = folder; path = assets; sourceTree = SOURCE_ROOT; };
@@ -119,6 +123,8 @@
 			children = (
 				DBCA5DEB8224D47F9498CB69 /* lib.rs */,
 				D7D3B6FC6F4841F28339C9C0 /* main.rs */,
+				A68DFAD4D17B3E284C9B980C /* manga_jobs.rs */,
+				23379866EC08F8F16197A926 /* manga_reading.rs */,
 				65481B087FA394D32BF00396 /* web_audio.rs */,
 				D88B76D606230E27BD004A81 /* web_window.rs */,
 			);
@@ -154,19 +160,20 @@
 			children = (
 				1BBFD9FE6D758EEDD87896C2 /* ffmpeg_bridge.m */,
 				94E8CA94E8B2A7BC7F1B7394 /* main.mm */,
+				3C4770C52AF3F31EFBF3D041 /* status_bar_bridge.m */,
 				609601DF1C93CF5931ED567F /* bindings */,
 			);
 			path = desktop;
 			sourceTree = "<group>";
 		};
-		"TEMP_B4A4250C-C944-45B7-90F0-BA624F3A8E45" /* arm64 */ = {
+		"TEMP_9E85AD44-FBFB-45CA-9D16-C93721F1E452" /* arm64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
 			path = arm64;
 			sourceTree = "<group>";
 		};
-		"TEMP_E841CB88-2A17-40B1-BCE4-2609ABA5E561" /* x86_64 */ = {
+		"TEMP_D20C4165-F2F8-453E-8C59-1A63360B994C" /* x86_64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
@@ -278,6 +285,7 @@
 			files = (
 				CA10D7B37D75EC5EE7FAEA91 /* ffmpeg_bridge.m in Sources */,
 				AE054C7456CE7E64E7DB79EC /* main.mm in Sources */,
+				75C353A0CFD597495977C2D2 /* status_bar_bridge.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};

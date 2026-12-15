@@ -45,6 +45,14 @@ export type SessionView = {
 
 
 const MINE_KEY = "b";
+/** Phone-sized screens (iPhone portrait): the video on top, the subtitles as
+ * a list under it. Wider screens (iPad, desktop) keep them over the video. */
+const PHONE_QUERY = "(max-width: 600px)";
+/** A phone on its side: subtitles over the video (Japanese, the translation
+ * under it), a word's definitions or the AI in a panel on the right. */
+const PHONE_LANDSCAPE_QUERY = "(max-height: 500px) and (orientation: landscape)";
+/** On an iPhone (the rotate button; iPad turns by itself). */
+const IPHONE = /iPhone/.test(navigator.userAgent);
 /** Half the seek thumb's width: where the seek bar's track starts and ends. */
 const SEEK_INSET = 7;
 const FURIGANA_KEY = "r";
@@ -233,7 +241,53 @@ export default function Player({
   const [hasJimakuKey, setHasJimakuKey] = useState(true);
   const [toast, setToast] = useState<{ text: string; error?: boolean } | null>(null);
   const [dragOver, setDragOver] = useState(false);
-  const [mining, setMining] = useState(false);
+  const [phone, setPhone] = useState(() => window.matchMedia(PHONE_QUERY).matches);
+  useEffect(() => {
+    const query = window.matchMedia(PHONE_QUERY);
+    const update = () => setPhone(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  const [phoneLand, setPhoneLand] = useState(() => window.matchMedia(PHONE_LANDSCAPE_QUERY).matches);
+  useEffect(() => {
+    const query = window.matchMedia(PHONE_LANDSCAPE_QUERY);
+    const update = () => setPhoneLand(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  /** iPhone on its side with the camera cut-out on the right (turned
+   * clockwise): the lookup panel opens on the left, away from it. */
+  const [notchRight, setNotchRight] = useState(false);
+  useEffect(() => {
+    const update = () => {
+      // iOS: window.orientation is -90 when turned clockwise (top on the right).
+      const legacy = (window as unknown as { orientation?: number }).orientation;
+      const angle = typeof legacy === "number" ? (legacy + 360) % 360 : screen.orientation?.angle ?? 0;
+      setNotchRight(angle === 270);
+    };
+    update();
+    window.addEventListener("orientationchange", update);
+    screen.orientation?.addEventListener?.("change", update);
+    return () => {
+      window.removeEventListener("orientationchange", update);
+      screen.orientation?.removeEventListener?.("change", update);
+    };
+  }, []);
+  /** iPhone on its side (not the portrait list layout). */
+  const land = phoneLand && !phone;
+  /** Any iPhone layout: options in the ⚙ sheet, lookups beside the video. */
+  const compact = phone || land;
+  /** iPhone: the ⚙ sheet with the player's options. */
+  const [gearOpen, setGearOpen] = useState(false);
+  /** The ⚙ sheet's page: its list, or one option opened from it. */
+  const [gearPage, setGearPage] = useState<"main" | "search" | "translation" | "timing">("main");
+  /** Back on the sheet's list from an option (it slides back in). */
+  const [gearBack, setGearBack] = useState(false);
+  const sheetTouch = useRef<number | null>(null);
+  /** iPhone: the subtitle list keeps the current line in view (off once
+   * scrolled by hand, back with "Back to now" or on play). */
+  const [follow, setFollow] = useState(true);
+  const listRef = useRef<HTMLDivElement>(null);
 
   const videoRef = useRef<HTMLVideoElement>(null);
   const stageRef = useRef<HTMLDivElement>(null);
@@ -972,6 +1026,66 @@ export default function Player({
     }
   }, []);
 
+  // iPhone: the subtitle list follows playback.
+  const nowCue = currentLine();
+  const nowIndex = nowCue ? dialogue.indexOf(nowCue) : -1;
+  useEffect(() => {
+    if (!phone || !follow || hover || aiFor || nowIndex < 0) return;
+    const list = listRef.current;
+    const row = list?.querySelector<HTMLElement>(`[data-index="${nowIndex}"]`);
+    if (!list || !row) return;
+    list.scrollTo({ top: Math.max(0, row.offsetTop - 6), behavior: "smooth" });
+  }, [phone, follow, hover, aiFor, nowIndex]);
+
+  /** iPhone: a tapped word pauses the video while its definitions show. */
+  const phoneScan = useCallback(
+    (...args: Parameters<typeof scan>) => {
+      videoRef.current?.pause();
+      scan(...args);
+    },
+    [scan],
+  );
+
+  // iPhone: the panels open as pages of the ⚙ sheet (whatever opened them).
+  useEffect(() => {
+    if (!compact) return;
+    const page = subsPanel ? "search" : secondaryPanel ? "translation" : syncPanel ? "timing" : null;
+    if (!page) return;
+    setSubsPanel(false);
+    setSecondaryPanel(false);
+    setSyncPanel(false);
+    setGearPage(page);
+    setGearOpen(true);
+  }, [compact, subsPanel, secondaryPanel, syncPanel]);
+
+  // iPhone: the status bar and home indicator hide like in video apps: all
+  // the time on its side (they'd sit on the top bar), upright while playing
+  // with the controls away. Back when the player closes.
+  const barsHidden = land || (phone && !paused && !controls);
+  useEffect(() => {
+    invoke("set_status_bar_hidden", { hidden: barsHidden }).catch(() => {});
+  }, [barsHidden]);
+  useEffect(() => () => void invoke("set_status_bar_hidden", { hidden: false }).catch(() => {}), []);
+
+  // iPhone: the rest of the app stays upright; the player turns with the
+  // phone, or with its rotate button (like YouTube's), and turns back on close.
+  useEffect(() => {
+    invoke("set_orientation", { mode: "free" }).catch(() => {});
+    return () => void invoke("set_orientation", { mode: "portrait" }).catch(() => {});
+  }, []);
+  const rotate = useCallback(() => {
+    invoke("set_orientation", { mode: land ? "upright" : "landscape" }).catch(() => {});
+  }, [land]);
+
+  /** iPhone: back from the dictionary or the AI to the subtitle list. */
+  const backToList = useCallback(() => {
+    hideLookup();
+    aiResume.current = false;
+    setAiFor(null);
+    // iPhone (either way): going back plays on (as the ▶ would).
+    videoRef.current?.play().catch(() => {});
+  }, [hideLookup]);
+
   /** The Japanese line said at `at` seconds (for the seek preview). */
   const lineAt = useCallback(
     (at: number): string | null => {
@@ -988,7 +1102,6 @@ export default function Player({
         showToast("No subtitle line to mine yet", true);
         return;
       }
-      setMining(true);
       playbackLog(`mine line ${(cue.start * scale + offset).toFixed(2)}–${(cue.end * scale + offset).toFixed(2)} at ${video.currentTime.toFixed(2)}`);
       try {
         const outcome = await invoke<MineOutcome>("player_mine", {
@@ -1018,8 +1131,6 @@ export default function Player({
         );
       } catch (err) {
         showToast(String(err), true);
-      } finally {
-        setMining(false);
       }
     },
     [offset, playbackLog, scale, secondaryPairs, session.id, showToast],
@@ -1248,8 +1359,11 @@ export default function Player({
       window.clearTimeout(singleTap.current);
       singleTap.current = window.setTimeout(
         () => {
-          if (hover) hideLookup();
-          else if (aiFor) closeAi();
+          // iPhone (either way): a tap on the video plays or pauses (playing
+          // closes the definitions or the AI); pausing shows the controls.
+          if (compact) togglePlay();
+          else if (hover && !compact) hideLookup();
+          else if (aiFor && !compact) closeAi();
           else if (controls && !videoRef.current?.paused) {
             window.clearTimeout(hideTimer.current);
             setControls(false);
@@ -1258,7 +1372,7 @@ export default function Player({
         side === "middle" ? 0 : 320,
       );
     },
-    [aiFor, closeAi, controls, hideLookup, hover, skip, wake],
+    [aiFor, closeAi, compact, controls, hideLookup, hover, land, skip, togglePlay, wake],
   );
 
   const mineWord = useCallback(
@@ -1363,197 +1477,49 @@ export default function Player({
       ? String(session.subtitle)
       : "off";
 
-  const noSubtitles =
-    !session.external_subtitles && session.subtitle == null && subsBusy === null && !subsPanel;
-
-  return (
-    <div
-      className={`player${controls || paused ? "" : " idle"}${aiFor ? " ai-open" : ""}`}
-      ref={stageRef}
-      onMouseMove={() => wake()}
+  const audioSelect = (className: string) => (
+    <select
+      className={className}
+      value={session.audio ?? ""}
+      onChange={(event) => setTracks(Number(event.target.value), session.subtitle ?? null)}
+      title="Audio track"
     >
-      <video
-        ref={videoRef}
-        className="player-video"
-        playsInline
-        onPointerUp={onVideoTap}
-        onClick={() => {
-          // A finger's tap was handled on release (see `onVideoTap`).
-          if (touched.current) {
-            touched.current = false;
-            return;
-          }
-          if (hover) hideLookup();
-          else if (aiFor) closeAi();
-          else togglePlay();
-        }}
-        onDoubleClick={() => {
-          if (!touched.current) toggleFullscreen();
-        }}
-        onPlay={() => {
-          setPaused(false);
-          // Playing: the controls fade after a moment (a tap brings them back).
-          wake(3000);
-          // Resumed after the end (a seek back): the torrent may need more pieces.
-          if (finished.current) {
-            finished.current = false;
-            invoke("player_torrent_active", { active: true }).catch(() => {});
-          }
-        }}
-        onEnded={() => {
-          // Watched: stop sharing now; files go when the player closes.
-          finished.current = true;
-          invoke("player_torrent_active", { active: false }).catch(() => {});
-        }}
-        onPause={() => setPaused(true)}
-        onWaiting={() => setBuffering(true)}
-        onSeeking={() => setBuffering(true)}
-        onSeeked={(event) => {
-          if (event.currentTarget.readyState >= 3) setBuffering(false);
-        }}
-        onPlaying={() => setBuffering(false)}
-        onCanPlay={() => setBuffering(false)}
-      />
+      {session.info.audio.map((track) => (
+        <option key={track.index} value={track.index}>
+          🔊 {trackLabel(track)}
+        </option>
+      ))}
+    </select>
+  );
 
-      {buffering && <div className="player-spinner" role="status" aria-label="Loading" />}
-
-      {/* A big play/pause button in the middle: while paused, and on touch
-          screens whenever the controls are up (skipping is a double tap on
-          either side). Hidden while a word is looked up (the popup has the
-          stage). */}
-      {(controls || paused) && !buffering && !hover && (
-        <div className={`player-center${paused ? " paused" : ""}`}>
-          <button
-            className="center-btn play"
-            onClick={(event) => {
-              event.stopPropagation();
-              togglePlay();
-              wake(4000);
-            }}
-            aria-label={paused ? "Play" : "Pause"}
-          >
-            {paused ? <PlayIcon /> : <PauseIcon />}
-          </button>
-        </div>
+  const subtitleSelect = (className: string) => (
+    <select
+      className={className}
+      value={subtitleChoice}
+      onChange={(event) =>
+        event.target.value !== "external" &&
+        setTracks(session.audio ?? null, event.target.value === "off" ? null : Number(event.target.value))
+      }
+      title="Subtitles — or drop a file onto the player"
+    >
+      <option value="off">💬 Off</option>
+      {session.info.subtitles.map((track) => (
+        <option key={track.index} value={track.index}>
+          💬 {trackLabel(track)}
+        </option>
+      ))}
+      {session.external_subtitles && (
+        <option value="external" title={externalName ?? undefined}>
+          💬 {shortName(externalName)}
+        </option>
       )}
+    </select>
+  );
 
-      {skipFlash && (
-        <div key={skipFlash.key} className={`skip-flash ${skipFlash.side}`} aria-live="polite">
-          <span className="skip-flash-arrows">{skipFlash.side === "back" ? "«" : "»"}</span>
-          {skipFlash.seconds} s
-        </div>
-      )}
-
-      {active.length > 0 && (
-        <div
-          className={`subtitle-box${furigana ? " furigana" : ""}${dual ? ` dual${swapped ? " swapped" : ""}` : ""}`}
-          lang="ja"
-          onMouseEnter={() => {
-            keepOpen();
-            if (pauseOnHover && videoRef.current && !videoRef.current.paused) {
-              pausedByHover.current = true;
-              videoRef.current.pause();
-            }
-          }}
-          onMouseLeave={scheduleHide}
-        >
-          <SubtitleLines
-            cues={active}
-            rubies={furigana ? rubies : null}
-            lit={hover}
-            onScan={scan}
-          />
-          {ai.ready && !aiFor && (paused || controls) && (
-            // The line explained by the AI (the panel on the right).
-            <button
-              className="ai-round-btn sub-ask-ai"
-              onClick={() => askLine(active[active.length - 1])}
-              title="Ask AI about this line"
-              aria-label="Ask AI about this line"
-            >
-              AI
-            </button>
-          )}
-        </div>
-      )}
-
-      {aiFor && (
-        <AiExplanation
-          className="player-ai-panel"
-          explanation={ai.explanations[aiFor.key] ?? EMPTY_EXPLANATION}
-          translation={aiTranslation?.key === aiFor.key ? aiTranslation : undefined}
-          onClose={closeAi}
-          choices={ai.choices}
-          onPick={(index) => ai.pick(index, aiFor.key)}
-          text={aiFor.cue.text.replace(/\n/g, "")}
-          onAsk={(focus) => ai.ask(aiFor.key, undefined, focus)}
-        />
-      )}
-
-      {dual && secondaryActive.length > 0 && (
-        <div
-          className={`subtitle-box secondary-box${swapped ? " swapped" : ""}`}
-          title={secondary?.label}
-        >
-          {secondaryActive.map((cue) => (
-            <div key={cueKey(cue)} className="subtitle-cue">
-              {cue.text.split("\n").map((line, index) => (
-                <div key={index} className="subtitle-line secondary-line">
-                  {line}
-                </div>
-              ))}
-            </div>
-          ))}
-        </div>
-      )}
-
-      {hover && (
-        <div
-          className={`dict-popup${hover.below ? " below" : ""}`}
-          style={{ left: hover.left, top: hover.top, maxHeight: hover.maxHeight }}
-          onMouseEnter={keepOpen}
-          onMouseLeave={scheduleHide}
-          onClick={(event) => event.stopPropagation()}
-          onWheel={(event) => event.stopPropagation()}
-        >
-          <DictionaryPopup
-            result={hover.result}
-            coverage={coverage}
-            mined={mined}
-            miningWord={miningWord}
-            onMine={mineWord}
-            onPlay={(group) => playWord(group.expression, group.reading)}
-          />
-          {ai.ready && hover.result && hover.result.groups.length > 0 && (
-          <div className="dict-popup-foot">
-            {ai.ready && hover.result && hover.result.groups.length > 0 && (
-              <button className="dict-ask-ai" onClick={() => askAboutWord(hover)}>
-                ✦ Ask AI
-              </button>
-            )}
-          </div>
-          )}
-        </div>
-      )}
-
-      {noSubtitles && (
-        <div className="player-hint">
-          No Japanese subtitles found.{" "}
-          <button className="link" onClick={() => setSubsPanel(true)}>
-            Search
-          </button>{" "}
-          or drop an .ass / .srt file here.
-        </div>
-      )}
-
-      {secondaryPanel && (
-        <div className="subs-panel secondary-panel" onClick={(event) => event.stopPropagation()}>
-          <header>
-            <strong>Second subtitles</strong>
-            <button className="player-btn" onClick={() => setSecondaryPanel(false)} aria-label="Close">
-              ✕
-            </button>
-          </header>
+  // The panels' contents: popovers on iPad and desktop, pages of the ⚙
+  // sheet on an iPhone.
+  const secondaryBody = (
+    <>
 
           <div className="panel-row">
             <label htmlFor="secondary-language">Language</label>
@@ -1590,7 +1556,7 @@ export default function Player({
             </div>
           )}
 
-          {showSecondary && (
+          {showSecondary && !phone && (
             <div className="panel-row">
               <span id="secondary-side">Show on</span>
               <div className="segmented" role="radiogroup" aria-labelledby="secondary-side">
@@ -1642,17 +1608,11 @@ export default function Player({
                 ))}
             </p>
           )}
-        </div>
-      )}
+    </>
+  );
 
-      {subsPanel && (
-        <div className="subs-panel" onClick={(event) => event.stopPropagation()}>
-          <header>
-            <strong>Subtitles</strong>
-            <button className="player-btn" onClick={() => setSubsPanel(false)}>
-              ✕
-            </button>
-          </header>
+  const searchBody = (
+    <>
           {(
             <>
               {matchLabel && <p className="subs-match">Matched: {matchLabel}</p>}
@@ -1722,30 +1682,11 @@ export default function Player({
               )}
             </>
           )}
-        </div>
-      )}
+    </>
+  );
 
-      {syncing && (
-        <div className="sync-status" role="status">
-          <span className="spinner" />
-          <span>
-            Syncing subtitles ·{" "}
-            {syncProgress < 1 ? `reading audio ${Math.round(syncProgress * 100)}%` : "matching…"}
-          </span>
-          <span className="sync-status-bar">
-            <span style={{ width: `${Math.max(4, syncProgress * 100)}%` }} />
-          </span>
-        </div>
-      )}
-
-      {syncPanel && (
-        <div className="subs-panel sync-panel" onClick={(event) => event.stopPropagation()}>
-          <header>
-            <strong>Subtitle timing</strong>
-            <button className="player-btn" onClick={() => setSyncPanel(false)}>
-              ✕
-            </button>
-          </header>
+  const syncBody = (
+    <>
           <div className="sync-value">
             <input
               type="number"
@@ -1789,6 +1730,340 @@ export default function Player({
             <kbd>Ctrl</kbd>+<kbd>←</kbd>/<kbd>→</kbd> when a line is spoken: snap previous/next line to now ·{" "}
             <kbd>[</kbd> <kbd>]</kbd> ±0.1s · positive = later
           </p>
+    </>
+  );
+
+  // iPhone: a word's definitions and the AI's explanation (over the list
+  // when upright, in a panel right of the video on its side).
+  const lookupViews = (
+    <>
+          {/* A word's definitions, over the list (which keeps its place). */}
+          {hover && !aiFor && (
+            <div className="phone-view">
+              <div className="phone-view-head">
+                <button className="phone-back" onClick={backToList}>
+                  {phone ? "‹ Subtitles" : "‹ Back"}
+                </button>
+              </div>
+              {/* The sentence stays in sight, the word marked; another word
+                  in it can be tapped too. */}
+              <div className="phone-sentence" lang="ja">
+                <SubtitleLines cues={[hover.cue]} rubies={furigana ? rubies : null} lit={hover} onScan={phoneScan} tapOnly />
+                {(() => {
+                  const pair = secondaryPairs?.byJapanese.get(hover.cue);
+                  return pair?.length ? (
+                    <div className="phone-line-translation" lang="en">
+                      {pair.map((line) => line.text.replace(/\n/g, " ")).join(" ")}
+                    </div>
+                  ) : null;
+                })()}
+                {ai.ready && hover.result && hover.result.groups.length > 0 && (
+                  <button className="phone-chip phone-sentence-ai" lang="en" onClick={() => askAboutWord(hover)}>
+                    ✦ Ask AI
+                  </button>
+                )}
+              </div>
+              <div className="phone-dict">
+                <DictionaryPopup
+                  result={hover.result}
+                  coverage={coverage}
+                  mined={mined}
+                  miningWord={miningWord}
+                  onMine={mineWord}
+                  onPlay={(group) => playWord(group.expression, group.reading)}
+                />
+              </div>
+            </div>
+          )}
+
+          {/* The AI's explanation, over the list; its sentence (with the part
+              asked about) stays at the top. */}
+          {aiFor && (
+            <div className="phone-view">
+              <div className="phone-view-head">
+                <button className="phone-back" onClick={backToList}>
+                  {phone ? "‹ Subtitles" : "‹ Back"}
+                </button>
+              </div>
+              <AiExplanation
+                className="phone-ai"
+                explanation={ai.explanations[aiFor.key] ?? EMPTY_EXPLANATION}
+                translation={aiTranslation?.key === aiFor.key ? aiTranslation : undefined}
+                onClose={backToList}
+                choices={ai.choices}
+                onPick={(index) => ai.pick(index, aiFor.key)}
+                text={aiFor.cue.text.replace(/\n/g, "")}
+                onAsk={(focus) => ai.ask(aiFor.key, undefined, focus)}
+              />
+            </div>
+          )}
+    </>
+  );
+
+  const noSubtitles =
+    !session.external_subtitles && session.subtitle == null && subsBusy === null && !subsPanel;
+
+  return (
+    <div
+      className={`player${controls || paused ? "" : " idle"}${aiFor ? " ai-open" : ""}${phone ? " phone" : ""}${land ? " phone-land" : ""}${land && (hover || aiFor) ? " side-open" : ""}${land && notchRight ? " side-left" : ""}`}
+      ref={stageRef}
+      // iPhone (either way): taps on the video bring the controls back. iOS
+      // fakes a mouse move on every tap, and showing the controls then drops
+      // that tap (a word would need two).
+      onMouseMove={compact ? undefined : () => wake()}
+    >
+      {/* The video and everything over it: the whole screen, except on an
+          iPhone, where it's the top and the subtitles are listed under it. */}
+      <div className="player-stage">
+      <video
+        ref={videoRef}
+        className="player-video"
+        playsInline
+        onPointerUp={onVideoTap}
+        onClick={() => {
+          // A finger's tap was handled on release (see `onVideoTap`).
+          if (touched.current) {
+            touched.current = false;
+            return;
+          }
+          if (hover) hideLookup();
+          else if (aiFor) closeAi();
+          else togglePlay();
+        }}
+        onDoubleClick={() => {
+          if (!touched.current) toggleFullscreen();
+        }}
+        onPlay={() => {
+          setPaused(false);
+          if (compact) {
+            // iPhone: playing again closes the definitions or the AI (and the
+            // list, when upright, follows the video again).
+            if (hover) hideLookup();
+            aiResume.current = false;
+            setAiFor(null);
+            setFollow(true);
+          }
+          // Playing: the controls fade after a moment (a tap brings them back).
+          wake(3000);
+          // Resumed after the end (a seek back): the torrent may need more pieces.
+          if (finished.current) {
+            finished.current = false;
+            invoke("player_torrent_active", { active: true }).catch(() => {});
+          }
+        }}
+        onEnded={() => {
+          // Watched: stop sharing now; files go when the player closes.
+          finished.current = true;
+          invoke("player_torrent_active", { active: false }).catch(() => {});
+        }}
+        onPause={() => setPaused(true)}
+        onWaiting={() => setBuffering(true)}
+        onSeeking={() => setBuffering(true)}
+        onSeeked={(event) => {
+          if (event.currentTarget.readyState >= 3) setBuffering(false);
+        }}
+        onPlaying={() => setBuffering(false)}
+        onCanPlay={() => setBuffering(false)}
+      />
+
+      {buffering && <div className="player-spinner" role="status" aria-label="Loading" />}
+
+      {/* A big play/pause button in the middle: while paused, and on touch
+          screens whenever the controls are up (skipping is a double tap on
+          either side). Hidden while a word is looked up (the popup has the
+          stage). */}
+      {/* Not on an iPhone on its side: it would sit on the subtitles (the
+          bar's small ▶ plays there). */}
+      {!land && (controls || paused) && !buffering && (!hover || phone) && (
+        <div className={`player-center${paused ? " paused" : ""}`}>
+          <button
+            className="center-btn play"
+            onClick={(event) => {
+              event.stopPropagation();
+              togglePlay();
+              wake(4000);
+            }}
+            aria-label={paused ? "Play" : "Pause"}
+          >
+            {paused ? <PlayIcon /> : <PauseIcon />}
+          </button>
+        </div>
+      )}
+
+      {skipFlash && (
+        <div key={skipFlash.key} className={`skip-flash ${skipFlash.side}`} aria-live="polite">
+          <span className="skip-flash-arrows">{skipFlash.side === "back" ? "«" : "»"}</span>
+          {skipFlash.seconds} s
+        </div>
+      )}
+
+      {!phone && !(land && (hover || aiFor)) && active.length > 0 && (
+        <div
+          className={`subtitle-box${furigana ? " furigana" : ""}${dual && !land ? ` dual${swapped ? " swapped" : ""}` : ""}`}
+          lang="ja"
+          // Not on an iPhone on its side: iOS fakes the hover on the first
+          // tap, and as it shows the controls, it drops that tap (a word
+          // would need two).
+          onMouseEnter={
+            land
+              ? undefined
+              : () => {
+                  keepOpen();
+                  if (pauseOnHover && videoRef.current && !videoRef.current.paused) {
+                    pausedByHover.current = true;
+                    videoRef.current.pause();
+                  }
+                }
+          }
+          onMouseLeave={land ? undefined : scheduleHide}
+        >
+          <SubtitleLines
+            cues={active}
+            rubies={furigana ? rubies : null}
+            lit={hover}
+            onScan={land ? phoneScan : scan}
+            // iPhone on its side: look up when the finger lifts, else the
+            // lift lands on the video (the subtitles hide for the panel) and
+            // closes it again.
+            tapOnly={land}
+          />
+          {/* iPhone on its side: the translation under the Japanese. */}
+          {land &&
+            dual &&
+            secondaryActive.map((cue) => (
+              <div key={cueKey(cue)} className="subtitle-line secondary-line" lang="en">
+                {cue.text.replace(/\n/g, " ")}
+              </div>
+            ))}
+          {ai.ready && !aiFor && !land && (paused || controls) && (
+            // The line explained by the AI (the panel on the right).
+            <button
+              className="ai-round-btn sub-ask-ai"
+              onClick={() => askLine(active[active.length - 1])}
+              title="Ask AI about this line"
+              aria-label="Ask AI about this line"
+            >
+              AI
+            </button>
+          )}
+        </div>
+      )}
+
+      {!compact && aiFor && (
+        <AiExplanation
+          className="player-ai-panel"
+          explanation={ai.explanations[aiFor.key] ?? EMPTY_EXPLANATION}
+          translation={aiTranslation?.key === aiFor.key ? aiTranslation : undefined}
+          onClose={closeAi}
+          choices={ai.choices}
+          onPick={(index) => ai.pick(index, aiFor.key)}
+          text={aiFor.cue.text.replace(/\n/g, "")}
+          onAsk={(focus) => ai.ask(aiFor.key, undefined, focus)}
+        />
+      )}
+
+      {!compact && dual && secondaryActive.length > 0 && (
+        <div
+          className={`subtitle-box secondary-box${swapped ? " swapped" : ""}`}
+          title={secondary?.label}
+        >
+          {secondaryActive.map((cue) => (
+            <div key={cueKey(cue)} className="subtitle-cue">
+              {cue.text.split("\n").map((line, index) => (
+                <div key={index} className="subtitle-line secondary-line">
+                  {line}
+                </div>
+              ))}
+            </div>
+          ))}
+        </div>
+      )}
+
+      {!compact && hover && (
+        <div
+          className={`dict-popup${hover.below ? " below" : ""}`}
+          style={{ left: hover.left, top: hover.top, maxHeight: hover.maxHeight }}
+          onMouseEnter={keepOpen}
+          onMouseLeave={scheduleHide}
+          onClick={(event) => event.stopPropagation()}
+          onWheel={(event) => event.stopPropagation()}
+        >
+          <DictionaryPopup
+            result={hover.result}
+            coverage={coverage}
+            mined={mined}
+            miningWord={miningWord}
+            onMine={mineWord}
+            onPlay={(group) => playWord(group.expression, group.reading)}
+          />
+          {ai.ready && hover.result && hover.result.groups.length > 0 && (
+          <div className="dict-popup-foot">
+            {ai.ready && hover.result && hover.result.groups.length > 0 && (
+              <button className="dict-ask-ai" onClick={() => askAboutWord(hover)}>
+                ✦ Ask AI
+              </button>
+            )}
+          </div>
+          )}
+        </div>
+      )}
+
+      {noSubtitles && !phone && (
+        <div className="player-hint">
+          No Japanese subtitles found.{" "}
+          <button className="link" onClick={() => setSubsPanel(true)}>
+            Search
+          </button>{" "}
+          or drop an .ass / .srt file here.
+        </div>
+      )}
+
+      {secondaryPanel && !compact && (
+        <div className="subs-panel secondary-panel" onClick={(event) => event.stopPropagation()}>
+          <header>
+            <strong>Second subtitles</strong>
+            <button className="player-btn" onClick={() => setSecondaryPanel(false)} aria-label="Close">
+              ✕
+            </button>
+          </header>
+          {secondaryBody}
+        </div>
+      )}
+
+      {subsPanel && !compact && (
+        <div className="subs-panel" onClick={(event) => event.stopPropagation()}>
+          <header>
+            <strong>Subtitles</strong>
+            <button className="player-btn" onClick={() => setSubsPanel(false)}>
+              ✕
+            </button>
+          </header>
+          {searchBody}
+        </div>
+      )}
+
+      {syncing && (
+        <div className="sync-status" role="status">
+          <span className="spinner" />
+          <span>
+            Syncing subtitles ·{" "}
+            {syncProgress < 1 ? `reading audio ${Math.round(syncProgress * 100)}%` : "matching…"}
+          </span>
+          <span className="sync-status-bar">
+            <span style={{ width: `${Math.max(4, syncProgress * 100)}%` }} />
+          </span>
+        </div>
+      )}
+
+      {syncPanel && !compact && (
+        <div className="subs-panel sync-panel" onClick={(event) => event.stopPropagation()}>
+          <header>
+            <strong>Subtitle timing</strong>
+            <button className="player-btn" onClick={() => setSyncPanel(false)}>
+              ✕
+            </button>
+          </header>
+          {syncBody}
         </div>
       )}
 
@@ -1805,6 +2080,11 @@ export default function Player({
         <span className="player-chip" title="Video encoder">
           {session.encoder.hardware ? "HW" : "CPU"} · {session.encoder.name}
         </span>
+        {compact && (
+          <button className="player-btn" onClick={() => setGearOpen(true)} aria-label="Player settings">
+            ⚙
+          </button>
+        )}
       </header>
 
       <footer className="player-bar" onClick={(event) => event.stopPropagation()}>
@@ -1908,14 +2188,6 @@ export default function Player({
           <span className="player-time">
             {formatTime(scrub ?? time)} / {formatTime(session.duration)}
           </span>
-          <button
-            className="player-btn mine"
-            disabled={mining}
-            onClick={() => mine(currentLine())}
-            title={`Mine current line (${MINE_KEY.toUpperCase()})`}
-          >
-            {mining ? "Mining…" : `✎ Mine line (${MINE_KEY.toUpperCase()})`}
-          </button>
 
           <span className="player-spacer" />
 
@@ -1938,42 +2210,8 @@ export default function Player({
             />
             hover pause
           </label>
-          <select
-            className="player-select"
-            value={session.audio ?? ""}
-            onChange={(event) => setTracks(Number(event.target.value), session.subtitle ?? null)}
-            title="Audio track"
-          >
-            {session.info.audio.map((track) => (
-              <option key={track.index} value={track.index}>
-                🔊 {trackLabel(track)}
-              </option>
-            ))}
-          </select>
-          <select
-            className="player-select"
-            value={subtitleChoice}
-            onChange={(event) =>
-              event.target.value !== "external" &&
-              setTracks(
-                session.audio ?? null,
-                event.target.value === "off" ? null : Number(event.target.value),
-              )
-            }
-            title="Subtitles — or drop a file onto the player"
-          >
-            <option value="off">💬 Off</option>
-            {session.info.subtitles.map((track) => (
-              <option key={track.index} value={track.index}>
-                💬 {trackLabel(track)}
-              </option>
-            ))}
-            {session.external_subtitles && (
-              <option value="external" title={externalName ?? undefined}>
-                💬 {shortName(externalName)}
-              </option>
-            )}
-          </select>
+          {audioSelect("player-select")}
+          {subtitleSelect("player-select")}
           <button
             className={`player-btn${subsPanel ? " on" : ""}`}
             onClick={() => setSubsPanel((open) => !open)}
@@ -1998,8 +2236,194 @@ export default function Player({
           <button className="player-btn" onClick={toggleFullscreen} title="Fullscreen (F)">
             {fullscreen ? "⤡" : "⤢"}
           </button>
+          {IPHONE && compact && (
+            <button
+              className="player-btn player-rotate"
+              onClick={rotate}
+              title={land ? "Upright" : "On its side"}
+              aria-label={land ? "Turn upright" : "Turn on its side"}
+            >
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round">
+                {land ? (
+                  <path d="M9 4v5H4M15 4v5h5M9 20v-5H4M15 20v-5h5" />
+                ) : (
+                  <path d="M4 9V4h5M20 9V4h-5M4 15v5h5M20 15v5h-5" />
+                )}
+              </svg>
+            </button>
+          )}
         </div>
       </footer>
+      </div>
+
+      {phone && (
+        <div className={`phone-panel${furigana ? " furigana" : ""}`}>
+          <div
+            ref={listRef}
+            className="phone-subs"
+            onTouchMove={() => setFollow(false)}
+            onWheel={() => setFollow(false)}
+          >
+            {dialogue.length === 0 && (
+              <p className="phone-empty">
+                {subsBusy === "search" ? (
+                  "Looking for subtitles…"
+                ) : (
+                  <>
+                    No Japanese subtitles.{" "}
+                    <button className="link" onClick={() => setSubsPanel(true)}>
+                      Search
+                    </button>
+                  </>
+                )}
+              </p>
+            )}
+            {dialogue.map((cue, index) => {
+              const now = index === nowIndex;
+              const translation = secondaryPairs?.byJapanese.get(cue);
+              return (
+                <div key={cueKey(cue)} data-index={index} className={`phone-line${now ? " now" : ""}`} lang="ja">
+                  {/* Jump here (playing on if it was playing); the words are for lookups. */}
+                  <button
+                    className="phone-line-time"
+                    lang="en"
+                    onClick={() => {
+                      const video = videoRef.current;
+                      if (video) video.currentTime = cue.start * scale + offset + 0.01;
+                      setFollow(true);
+                    }}
+                    aria-label={`Play from ${formatTime(Math.max(0, cue.start * scale + offset))}`}
+                  >
+                    {formatTime(Math.max(0, cue.start * scale + offset))}
+                  </button>
+                  <div className="phone-line-body">
+                  <SubtitleLines
+                    cues={[cue]}
+                    rubies={furigana ? rubies : null}
+                    lit={null}
+                    onScan={phoneScan}
+                    tapOnly
+                  />
+                  {translation?.length ? (
+                    <div className="phone-line-translation" lang="en">
+                      {translation.map((line) => line.text.replace(/\n/g, " ")).join(" ")}
+                    </div>
+                  ) : null}
+                  {now && ai.ready && (
+                    <div className="phone-line-actions" lang="en">
+                      {ai.ready && (
+                        <button className="phone-chip" onClick={() => askLine(cue)}>
+                          ✦ Ask AI
+                        </button>
+                      )}
+                    </div>
+                  )}
+                  </div>
+                </div>
+              );
+            })}
+          </div>
+
+          {!follow && !hover && !aiFor && nowIndex >= 0 && (
+            <button className="phone-now-btn" onClick={() => setFollow(true)}>
+              ↓ Back to now
+            </button>
+          )}
+
+          {lookupViews}
+        </div>
+      )}
+
+      {land && (hover || aiFor) && <div className={`phone-side${furigana ? " furigana" : ""}`}>{lookupViews}</div>}
+
+      {compact && gearOpen && (
+        <div
+          className="phone-sheet-backdrop"
+          onClick={() => {
+            setGearOpen(false);
+            setGearPage("main");
+            setGearBack(false);
+          }}
+        >
+          <div
+            className="phone-sheet"
+            onClick={(event) => event.stopPropagation()}
+            onTouchStart={(event) => (sheetTouch.current = event.touches[0].clientY)}
+            onTouchEnd={(event) => {
+              // Swiped down (not while scrolling a page's list): close.
+              const from = sheetTouch.current;
+              sheetTouch.current = null;
+              const scroller = (event.target as HTMLElement).closest(".phone-sheet-page");
+              if (scroller && scroller.scrollTop > 0) return;
+              if (from != null && event.changedTouches[0].clientY - from > 60) {
+                setGearOpen(false);
+                setGearPage("main");
+                setGearBack(false);
+              }
+            }}
+          >
+            <div className="phone-sheet-grip" />
+            {gearPage === "main" ? (
+              <div className={`phone-sheet-main${gearBack ? " back" : ""}`}>
+                <label className="phone-sheet-row">
+                  <span>Audio</span>
+                  {audioSelect("phone-sheet-select")}
+                </label>
+                <label className="phone-sheet-row">
+                  <span>Subtitles</span>
+                  {subtitleSelect("phone-sheet-select")}
+                </label>
+                <button className="phone-sheet-row" onClick={() => setGearPage("search")}>
+                  <span>Find subtitles online</span>
+                  <span className="phone-sheet-value">›</span>
+                </button>
+                {/* Dual subtitles: the translation under each Japanese line. */}
+                <button className="phone-sheet-row" onClick={toggleSecondary}>
+                  <span>Dual subtitles</span>
+                  <span className={`phone-switch${showSecondary ? " on" : ""}`} aria-hidden="true" />
+                </button>
+                <button className="phone-sheet-row" onClick={() => setGearPage("translation")}>
+                  <span>Translation language</span>
+                  <span className="phone-sheet-value">
+                    {(secondaryLanguage && languages.find((l) => l.code === secondaryLanguage)?.name) || "Off"} ›
+                  </span>
+                </button>
+                <button className="phone-sheet-row" onClick={toggleFurigana}>
+                  <span>Furigana</span>
+                  <span className={`phone-switch${furigana ? " on" : ""}`} aria-hidden="true" />
+                </button>
+                <button className="phone-sheet-row" onClick={() => setGearPage("timing")}>
+                  <span>Subtitle timing</span>
+                  <span className="phone-sheet-value">
+                    {offset !== 0 || scale !== 1 ? `${offset >= 0 ? "+" : ""}${offset.toFixed(2)}s` : ""} ›
+                  </span>
+                </button>
+              </div>
+            ) : (
+              // An option's own page, slid in over the list; ‹ goes back to it.
+              <div className="phone-sheet-sub" key={gearPage}>
+                <div className="phone-sheet-head">
+                  <button
+                    className="phone-back"
+                    onClick={() => {
+                      setGearPage("main");
+                      setGearBack(true);
+                    }}
+                  >
+                    ‹ Settings
+                  </button>
+                  <strong>
+                    {gearPage === "search" ? "Find subtitles" : gearPage === "translation" ? "Translation" : "Subtitle timing"}
+                  </strong>
+                </div>
+                <div className="phone-sheet-page">
+                  {gearPage === "search" ? searchBody : gearPage === "translation" ? secondaryBody : syncBody}
+                </div>
+              </div>
+            )}
+          </div>
+        </div>
+      )}
     </div>
   );
 }

@@ -10,11 +10,14 @@ type Props = {
   lit: Lit;
   /** The mouse entered a character: look up from there. */
   onScan: (cue: Cue, lineIndex: number, line: string, charIndex: number, element: HTMLElement) => void;
+  /** Look up on a tap (click) only, so scrolling a list of lines with a
+   * finger doesn't (the iPhone player's subtitle list). */
+  tapOnly?: boolean;
 };
 
 /** Subtitle cues as real text: one span per character (lookups scan from
  * the hovered one), with furigana when readings are given. */
-export default function SubtitleLines({ cues, rubies, lit, onScan }: Props) {
+export default function SubtitleLines({ cues, rubies, lit, onScan, tapOnly = false }: Props) {
   return (
     <>
       {cues.map((cue) => {
@@ -25,6 +28,17 @@ export default function SubtitleLines({ cues, rubies, lit, onScan }: Props) {
               const char = (value: string, index: number) => {
                 const on =
                   lit?.cueKey === key && lit.line === lineIndex && index >= lit.start && index < lit.start + lit.length;
+                if (tapOnly) {
+                  return (
+                    <span
+                      key={index}
+                      className={`sub-char${on ? " lit" : ""}`}
+                      onClick={(event) => onScan(cue, lineIndex, line, index, event.currentTarget)}
+                    >
+                      {value}
+                    </span>
+                  );
+                }
                 return (
                   <span
                     key={index}

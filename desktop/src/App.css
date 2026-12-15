@@ -36,6 +36,10 @@ body,
    app's own panels scroll, and their bounce stays inside them. */
 html,
 body {
+  /* iOS: no text resizing of its own (it grows some text when the phone
+     turns or a block is wide, so letters changed size). */
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
   position: fixed;
   inset: 0;
   overflow: hidden;
@@ -71,6 +75,16 @@ code {
   display: flex;
   height: 100%;
   overflow: hidden;
+  /* The page reaches under the status bar, notch and home indicator
+     (viewport-fit=cover); the app's own content stays clear of them. */
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) 0 env(safe-area-inset-left, 0px);
+}
+
+.menu-btn,
+.mobile-header,
+.sheet-topbar,
+.episodes-back {
+  display: none;
 }
 
 /* ---------- sidebar ---------- */
@@ -200,6 +214,7 @@ nav {
 
 .main {
   flex: 1;
+  min-width: 0;
   overflow-y: auto;
   padding: 22px 30px 40px;
 }
@@ -294,7 +309,7 @@ nav {
 /* Floating alerts, stacked at the top: errors and notices. */
 .app-alerts {
   position: fixed;
-  top: 16px;
+  top: calc(16px + env(safe-area-inset-top, 0px));
   left: 50%;
   transform: translateX(-50%);
   z-index: 60;
@@ -854,10 +869,28 @@ nav {
 }
 
 .addon {
+  min-width: 0;
   background: var(--card);
   border: 1px solid var(--border);
   border-radius: var(--radius);
   padding: 16px 18px;
+}
+
+/* Long names, ids and URLs end in "…" inside the card instead of widening it. */
+.addon-head > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.addon-head > button {
+  flex-shrink: 0;
+}
+
+.addon-head h3,
+.addon-head .muted {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .addon-head {
@@ -874,6 +907,7 @@ nav {
 }
 
 .addon-desc {
+  overflow-wrap: anywhere;
   margin: 10px 0 0;
   font-size: 12.5px;
   color: var(--muted);
@@ -915,6 +949,10 @@ nav {
 }
 
 .badge {
+  max-width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-size: 10.5px;
   padding: 3px 8px;
   border-radius: 6px;
@@ -942,7 +980,7 @@ nav {
   backdrop-filter: blur(3px);
   display: grid;
   place-items: center;
-  padding: 40px 24px;
+  padding: calc(40px + env(safe-area-inset-top, 0px)) 24px 40px;
   z-index: 20;
 }
 
@@ -1019,6 +1057,7 @@ nav {
 }
 
 .stream-meta {
+  flex: 1;
   min-width: 0;
   display: flex;
   flex-direction: column;
@@ -1490,6 +1529,208 @@ kbd {
   .mined-card {
     grid-template-columns: 1fr;
   }
+  .poster-grid {
+    grid-template-columns: repeat(2, 1fr);
+    gap: 12px;
+  }
+
+  /* ---------- iPhone menu: burger on the left; opening pushes the content
+     right and reveals the sidebar underneath (no overlap) ---------- */
+  .menu-btn {
+    display: grid;
+    place-items: center;
+    position: fixed;
+    top: calc(env(safe-area-inset-top, 0px) + 8px);
+    left: 10px;
+    width: 40px;
+    height: 40px;
+    border-radius: 10px;
+    background: var(--panel);
+    border: 1px solid var(--border);
+    color: var(--text);
+    font-size: 20px;
+    line-height: 1;
+    z-index: 80;
+    transition: transform 0.25s ease;
+  }
+
+  /* Transparent tap target over the pushed-aside content: tapping it closes. */
+  .menu-scrim {
+    position: fixed;
+    top: 0;
+    bottom: 0;
+    left: 250px;
+    right: 0;
+    background: transparent;
+    border: 0;
+    padding: 0;
+    z-index: 75;
+  }
+
+  .sidebar {
+    position: fixed;
+    top: 0;
+    left: 0;
+    height: 100%;
+    padding-top: calc(env(safe-area-inset-top, 0px) + 22px);
+    z-index: 1;
+    transform: translateX(-100%);
+    transition: transform 0.25s ease;
+  }
+
+  .sidebar.open {
+    transform: translateX(0);
+  }
+
+  .main {
+    width: 100%;
+    transition: transform 0.25s ease;
+  }
+
+  .menu-open .main {
+    transform: translateX(250px);
+  }
+
+  .menu-open .menu-btn {
+    transform: translateX(250px);
+  }
+
+  .main {
+    padding: 0 14px 32px;
+  }
+
+  /* ---------- iPhone show page: full screen, slides in from the right; tapping
+     an episode swaps the episode list for its sources ---------- */
+  .sheet-backdrop {
+    padding: 0;
+    background: var(--bg);
+    backdrop-filter: none;
+    -webkit-backdrop-filter: none;
+    place-items: stretch;
+    z-index: 90;
+    animation: page-in 0.28s ease;
+  }
+
+  .sheet,
+  .sheet.wide {
+    width: 100%;
+    height: 100%;
+    max-height: none;
+    border: 0;
+    border-radius: 0;
+    box-shadow: none;
+    background: var(--bg);
+    padding: 0 14px calc(env(safe-area-inset-bottom, 0px) + 32px);
+  }
+
+  .sheet-topbar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    position: sticky;
+    top: 0;
+    z-index: 3;
+    margin: 0 -14px;
+    padding: env(safe-area-inset-top, 0px) 14px 0 6px;
+    height: calc(env(safe-area-inset-top, 0px) + 56px);
+    background: color-mix(in srgb, var(--panel) 88%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+  }
+
+  .sheet-topbar span {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    font-size: 17px;
+    font-weight: 600;
+  }
+
+  .sheet-back {
+    width: 40px;
+    height: 40px;
+    flex-shrink: 0;
+    background: none;
+    border: 0;
+    color: var(--text);
+    font-size: 30px;
+    line-height: 1;
+  }
+
+  .sheet-head {
+    position: static;
+    margin: 0;
+    padding: 16px 0 12px;
+    background: none;
+    border-radius: 0;
+    flex-direction: column;
+  }
+
+  .sheet-close {
+    display: none;
+  }
+
+  .sheet-split {
+    grid-template-columns: minmax(0, 1fr);
+    /* Clear the pinned top bar when scrolled to. */
+    scroll-margin-top: calc(env(safe-area-inset-top, 0px) + 56px);
+  }
+
+  .sheet-split .stream-pane,
+  .sheet-split.picked .episode-pane {
+    display: none;
+  }
+
+  .sheet-split.picked .stream-pane {
+    display: flex;
+    animation: page-in 0.25s ease;
+  }
+
+  .episode-list,
+  .stream-pane .stream-list {
+    max-height: none;
+    overflow: visible;
+  }
+
+  .episodes-back {
+    display: inline-block;
+    margin: 0 0 10px;
+    padding: 6px 0;
+    background: none;
+    border: 0;
+    color: var(--accent, var(--text));
+    font-size: 15px;
+  }
+
+  /* Error / notice banners: just below the pinned header (and above the
+     show page, whose top bar is the same height). */
+  .app-alerts {
+    top: calc(env(safe-area-inset-top, 0px) + 56px + 8px);
+    z-index: 95;
+  }
+
+  /* Pinned section title; the fixed burger button sits over its left side. */
+  .mobile-header {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    position: sticky;
+    top: 0;
+    z-index: 50;
+    margin: 0 -14px 14px;
+    padding: env(safe-area-inset-top, 0px) 60px 0;
+    height: calc(env(safe-area-inset-top, 0px) + 56px);
+    background: color-mix(in srgb, var(--panel) 88%, transparent);
+    backdrop-filter: blur(12px);
+    -webkit-backdrop-filter: blur(12px);
+    border-bottom: 1px solid var(--border);
+    font-size: 17px;
+    font-weight: 600;
+    color: var(--text);
+  }
 }
 
 /* ---------------------------------------------------------------- player -- */
@@ -1682,7 +1923,8 @@ kbd {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 14px 18px 40px;
+  padding: calc(14px + env(safe-area-inset-top, 0px)) calc(18px + env(safe-area-inset-right, 0px)) 40px
+    calc(18px + env(safe-area-inset-left, 0px));
   background: linear-gradient(rgba(0, 0, 0, 0.7), transparent);
 }
 
@@ -1706,7 +1948,8 @@ kbd {
 
 .player-bar {
   bottom: 0;
-  padding: 40px 18px 14px;
+  padding: 40px calc(18px + env(safe-area-inset-right, 0px)) calc(14px + env(safe-area-inset-bottom, 0px))
+    calc(18px + env(safe-area-inset-left, 0px));
   background: linear-gradient(transparent, rgba(0, 0, 0, 0.8));
 }
 
@@ -3912,6 +4155,17 @@ kbd {
   margin: 4px 0 0;
 }
 
+/* Let the text column shrink so a long list URL ends in "…" instead of
+   widening the page. */
+.source-list-row > div {
+  flex: 1;
+  min-width: 0;
+}
+
+.source-list-row > button {
+  flex-shrink: 0;
+}
+
 .manga-source-grid {
   display: grid;
   grid-template-columns: repeat(auto-fill, minmax(280px, 1fr));
@@ -4771,8 +5025,8 @@ kbd {
    subtitles hide (the panel has the line's translation). */
 .player-ai-panel.manga-translation-bubble {
   position: absolute;
-  top: 16px;
-  right: 16px;
+  top: calc(16px + env(safe-area-inset-top, 0px));
+  right: calc(16px + env(safe-area-inset-right, 0px));
   bottom: 110px;
   left: auto;
   width: min(44%, 560px);
@@ -5515,4 +5769,680 @@ kbd {
 
 .study-done h2 {
   margin: 0;
+}
+
+@keyframes page-in {
+  from {
+    transform: translateX(100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+/* ------------------------------------------------- player: iPhone portrait --
+   The video and its controls on top (16:9), the subtitles as a list under
+   it that follows playback; a tapped word or Ask AI replaces the list (the
+   sentence stays at the top), and ⚙ opens the options as a bottom sheet.
+   Only with the `phone` class (Player.tsx, ≤600px wide): iPad and desktop
+   keep the subtitles over the video. */
+.player-stage {
+  position: absolute;
+  inset: 0;
+}
+
+.player.phone {
+  display: flex;
+  flex-direction: column;
+}
+
+.player.phone .player-stage {
+  position: relative;
+  flex: 0 0 auto;
+  width: 100%;
+  aspect-ratio: 16 / 9;
+  margin-top: env(safe-area-inset-top, 0px);
+}
+
+.player.phone .player-top {
+  padding: 6px 8px 28px;
+}
+
+.player.phone .player-chip {
+  display: none;
+}
+
+.player.phone .player-bar {
+  padding: 24px 10px 2px;
+}
+
+.player.phone .player-row > :not(.player-time) {
+  display: none;
+}
+
+.player.phone .player-time {
+  font-size: 12px;
+}
+
+.player.phone .center-btn.play {
+  width: 60px;
+  height: 60px;
+  padding: 16px;
+}
+
+.player.phone .player-toast {
+  top: auto;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
+  left: 16px;
+  right: 16px;
+  max-width: none;
+  position: fixed;
+}
+
+/* The player's panels (search, translation, timing) become bottom sheets. */
+.player.phone .subs-panel {
+  position: fixed;
+  left: 0;
+  right: 0;
+  top: auto;
+  bottom: 0;
+  width: auto;
+  max-height: 75vh;
+  border-radius: 16px 16px 0 0;
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 14px);
+  z-index: 30;
+  overflow-y: auto;
+}
+
+.phone-panel {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  color: var(--text);
+  border-top: 1px solid var(--border);
+}
+
+.phone-subs {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 6px 0 calc(env(safe-area-inset-bottom, 0px) + 72px);
+}
+
+.phone-empty {
+  margin: 24px 16px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.phone-line {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 16px 10px 9px;
+  border-left: 3px solid transparent;
+  border-bottom: 1px solid var(--border);
+  transition: background 0.2s ease;
+}
+
+/* The line's time: tap to play from there. */
+.phone-line-time {
+  flex-shrink: 0;
+  min-width: 46px;
+  margin-top: 3px;
+  padding: 4px 6px;
+  border: 0;
+  border-radius: 6px;
+  background: var(--card);
+  color: var(--accent);
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.phone-line-body {
+  flex: 1;
+  min-width: 0;
+}
+
+.phone-line.now {
+  background: var(--accent-soft);
+  border-left-color: var(--accent);
+}
+
+.phone-panel .subtitle-line,
+.phone-side .subtitle-line {
+  font-size: 19px;
+  font-weight: 500;
+  line-height: 1.55;
+  color: var(--text);
+  -webkit-text-stroke: 0;
+  text-shadow: none;
+  text-align: left;
+}
+
+.phone-panel.furigana .subtitle-line,
+.phone-side.furigana .subtitle-line {
+  line-height: 2.35;
+}
+
+/* Small and tight, so a reading clears the line above it. */
+.phone-panel .subtitle-line rt,
+.phone-side .subtitle-line rt {
+  -webkit-text-stroke: 0;
+  color: var(--muted);
+  font-size: 0.5em;
+  line-height: 1;
+}
+
+.phone-panel .sub-char.lit,
+.phone-side .sub-char.lit {
+  color: #fff;
+}
+
+/* The line's translation, under a thin rule so it's clearly this line's. */
+.phone-line-translation {
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px dashed rgba(255, 255, 255, 0.12);
+  font-size: 14px;
+  line-height: 1.45;
+  color: var(--muted);
+}
+
+.phone-line-actions {
+  display: flex;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.phone-chip {
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 13px;
+}
+
+.phone-chip:disabled {
+  opacity: 0.6;
+}
+
+.phone-now-btn {
+  position: absolute;
+  left: 50%;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
+  transform: translateX(-50%);
+  padding: 9px 16px;
+  border-radius: 999px;
+  border: 0;
+  background: var(--accent);
+  color: #fff;
+  font-size: 13px;
+  font-weight: 600;
+  box-shadow: 0 6px 20px rgba(0, 0, 0, 0.4);
+  z-index: 2;
+}
+
+/* A word's definitions or the AI, over the list (which keeps its place). */
+.phone-view {
+  position: absolute;
+  inset: 0;
+  z-index: 3;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  animation: page-in 0.25s ease;
+}
+
+.phone-view-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 6px 12px 6px 4px;
+  border-bottom: 1px solid var(--border);
+}
+
+.phone-back {
+  padding: 8px 10px;
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-size: 15px;
+}
+
+.phone-sentence {
+  padding: 12px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.phone-dict {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
+}
+
+.phone-dict .dict-results {
+  overflow: visible;
+}
+
+.phone-view .manga-translation-bubble.phone-ai {
+  position: static;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  border: 0;
+  border-radius: 0;
+  box-shadow: none;
+  background: var(--bg);
+  animation: none;
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 10px);
+}
+
+.phone-view .manga-translation-bubble.phone-ai::after {
+  display: none;
+}
+
+.phone-ai .manga-explain-scroll {
+  flex: 1;
+  min-height: 0;
+  max-height: none;
+}
+
+/* ⚙: the player's options as a bottom sheet (swipe down or tap out to close). */
+.phone-sheet-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 40;
+  background: rgba(0, 0, 0, 0.45);
+}
+
+.phone-sheet {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  /* Clear of the camera cut-out on either side when the phone is on its side. */
+  padding: 6px calc(16px + env(safe-area-inset-right, 0px)) calc(env(safe-area-inset-bottom, 0px) + 12px)
+    calc(16px + env(safe-area-inset-left, 0px));
+  border-radius: 16px 16px 0 0;
+  background: var(--panel);
+  color: var(--text);
+  animation: sheet-up 0.22s ease;
+}
+
+.phone-sheet-grip {
+  width: 36px;
+  height: 5px;
+  margin: 2px auto 8px;
+  border-radius: 999px;
+  background: var(--border);
+}
+
+.phone-sheet-row {
+  width: 100%;
+  min-height: 50px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 0;
+  border: 0;
+  border-bottom: 1px solid var(--border);
+  background: none;
+  color: var(--text);
+  font-size: 15px;
+  text-align: left;
+}
+
+.phone-sheet-row:last-child {
+  border-bottom: 0;
+}
+
+.phone-sheet-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.phone-sheet-select {
+  max-width: 60%;
+  padding: 6px 8px;
+  border-radius: 8px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font-size: 14px;
+}
+
+.phone-switch {
+  position: relative;
+  width: 44px;
+  height: 26px;
+  flex-shrink: 0;
+  border-radius: 999px;
+  background: var(--border);
+  transition: background 0.2s ease;
+}
+
+.phone-switch::after {
+  content: "";
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 20px;
+  height: 20px;
+  border-radius: 50%;
+  background: #fff;
+  transition: transform 0.2s ease;
+}
+
+.phone-switch.on {
+  background: var(--accent);
+}
+
+.phone-switch.on::after {
+  transform: translateX(18px);
+}
+
+@keyframes sheet-up {
+  from {
+    transform: translateY(100%);
+  }
+  to {
+    transform: translateY(0);
+  }
+}
+
+/* ⚙ sheet pages: an option opened from the list slides in, with ‹ back. */
+.phone-sheet {
+  max-height: 82vh;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.phone-sheet-main,
+.phone-sheet-sub {
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+
+.phone-sheet-sub {
+  animation: page-in 0.22s ease;
+}
+
+.phone-sheet-main.back {
+  animation: page-back 0.22s ease;
+}
+
+.phone-sheet-head {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 44px;
+  border-bottom: 1px solid var(--border);
+}
+
+.phone-sheet-head .phone-back {
+  position: absolute;
+  left: -10px;
+}
+
+.phone-sheet-head strong {
+  font-size: 15px;
+}
+
+.phone-sheet-page {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 12px 0 4px;
+  user-select: text;
+}
+
+.phone-sheet-page p {
+  margin: 0;
+  font-size: 13px;
+}
+
+.phone-sheet-page p.secondary-status {
+  padding-top: 10px;
+  border-top: 1px solid var(--border);
+  color: var(--muted);
+}
+
+.phone-sheet-page p.secondary-status.missing {
+  color: #e8b4b4;
+}
+
+/* Inputs at 16px so iOS doesn't zoom in when one is focused. */
+.phone-sheet-page input,
+.phone-sheet-page select {
+  font-size: 16px;
+}
+
+@keyframes page-back {
+  from {
+    transform: translateX(-30%);
+    opacity: 0;
+  }
+  to {
+    transform: translateX(0);
+    opacity: 1;
+  }
+}
+
+/* Mobile: the header, sidebar and pages keep clear of the status bar themselves. */
+@media (max-width: 760px) {
+  .app {
+    padding-top: 0;
+  }
+}
+
+/* ------------------------------------------------- player: iPhone on its side --
+   Full-screen video, the subtitles over it (Japanese, the translation under
+   it), options in the ⚙ sheet; a word's definitions or the AI open in a
+   panel on the right (the subtitles hide meanwhile, the video moves left). */
+.player.phone-land .player-chip {
+  display: none;
+}
+
+.player.phone-land .player-row > :not(.player-time):not(:first-child) {
+  display: none;
+}
+
+/* Its small ▶ (the big middle one is off here). */
+.player.phone-land .player-row > .player-btn:first-child {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.player.phone-land .player-top {
+  padding: 8px calc(12px + env(safe-area-inset-right, 0px)) 24px calc(12px + env(safe-area-inset-left, 0px));
+}
+
+/* One row: ▶, the time, then the seek bar, so the subtitles sit low. */
+.player.phone-land .player-bar {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  /* Near the edge, as video apps do: the home indicator is hidden here, so
+     its inset isn't kept free. */
+  padding: 20px calc(14px + env(safe-area-inset-right, 0px)) 6px calc(14px + env(safe-area-inset-left, 0px));
+}
+
+.player.phone-land .player-row {
+  display: contents;
+}
+
+.player.phone-land .player-row > * {
+  order: 1;
+}
+
+.player.phone-land .player-seek {
+  order: 2;
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+.player.phone-land .subtitle-box {
+  /* One place, controls or not (as on iPad). */
+  bottom: 50px;
+  max-width: 80%;
+}
+
+
+.player.phone-land .subtitle-line {
+  font-size: 22px;
+}
+
+.player.phone-land .subtitle-line.secondary-line {
+  margin-top: 2px;
+  font-size: 15px;
+}
+
+.player.phone-land .center-btn.play {
+  width: 64px;
+  height: 64px;
+  padding: 17px;
+}
+
+/* The video shrinks into the room beside the panel, smoothly both ways. */
+.player.phone-land .player-video {
+  transition: left 0.28s ease, width 0.28s ease;
+}
+
+.player.phone-land.side-open .player-video {
+  width: calc(100% - min(44%, 420px));
+}
+
+.player.phone-land.side-open.side-left .player-video {
+  left: min(44%, 420px);
+}
+
+.phone-side {
+  position: absolute;
+  top: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 7;
+  width: min(44%, 420px);
+  padding-right: env(safe-area-inset-right, 0px);
+  background: var(--bg);
+  color: var(--text);
+  border-left: 1px solid var(--border);
+  animation: page-in 0.28s ease;
+}
+
+/* Camera cut-out on the right: the panel opens on the left, from the left. */
+.side-left .phone-side {
+  right: auto;
+  left: 0;
+  padding-right: 0;
+  padding-left: env(safe-area-inset-left, 0px);
+  border-left: 0;
+  border-right: 1px solid var(--border);
+  animation: page-in-left 0.28s ease;
+}
+
+/* Inside the side panel the panel itself slides; its page doesn't again. */
+.phone-side .phone-view {
+  animation: none;
+}
+
+@keyframes page-in-left {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(0);
+  }
+}
+
+/* Ask AI under the sentence in the dictionary view. */
+.phone-sentence-ai {
+  margin-top: 10px;
+}
+
+/* iPhone: the rotate button (like YouTube's), bottom right in both ways. */
+.player.phone .player-row > .player-btn.player-rotate,
+.player.phone-land .player-row > .player-btn.player-rotate {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-left: auto;
+  padding: 0 6px;
+  background: transparent;
+}
+
+.player.phone-land .player-row > .player-btn.player-rotate {
+  order: 3;
+  margin-left: 0;
+}
+
+/* iPhone upright: one row too (time, seek bar, rotate), so the bar sits at
+   the video's bottom edge. */
+.player.phone .player-bar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 20px 8px 2px 12px;
+}
+
+.player.phone .player-row {
+  display: contents;
+}
+
+.player.phone .player-row > * {
+  order: 1;
+}
+
+.player.phone .player-seek {
+  order: 2;
+  flex: 1;
+  min-width: 0;
+  margin: 0;
+}
+
+.player.phone .player-row > .player-btn.player-rotate {
+  order: 3;
+  margin-left: 0;
+}
+
+/* iPhone (either way): the syncing bubble at the very top of the video,
+   moving under the title while the controls show. */
+.player.phone .sync-status,
+.player.phone-land .sync-status {
+  top: 48px;
+  max-width: calc(100% - 24px);
+  overflow: hidden;
+  transition: top 0.25s ease;
+}
+
+.player.phone.idle .sync-status,
+.player.phone-land.idle .sync-status {
+  top: 8px;
 }

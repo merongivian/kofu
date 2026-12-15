@@ -29,7 +29,7 @@ async function check(provider: AiProvider): Promise<Status> {
 }
 
 /**
- * Settings: the AI services that explain manga text (the reader's Ask AI button),
+ * Settings: the AI services that explain subtitle lines and manga text (Ask AI),
  * in the order they're tried: when one fails (key, limits, busy), the next.
  * Keys aren't shown again once saved. Checking asks the service a tiny
  * question, so it's only done when saving or asked (not on every visit).
@@ -96,7 +96,7 @@ export default function AiSettings({ providers, onSave }: Props) {
         <div>
           <strong>AI explanations (optional)</strong>
           <span className="catalog-desc">
-            In the reader, Ask AI explains the bubble piece by piece, with its grammar, then translates it. Add one
+            On a subtitle line or a manga bubble, Ask AI explains it piece by piece, with its grammar, then translates it. Add one
             or more services; if the first doesn't answer, the next is tried. Without one, Ask AI shows Google
             Translate (or DeepL).
           </span>

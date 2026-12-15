@@ -306,6 +306,10 @@ export default function SettingsPage({ onError, onNotice }: Props) {
           onSave={saveJimakuKey}
         />
 
+      </section>
+
+      <section className="settings-block">
+        <h2>Translation &amp; AI</h2>
         <div className="settings-field">
           <label className="settings-check">
             <input
@@ -320,7 +324,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
               }
             />
             <span>
-              <strong>Machine-translate when no second subtitles exist</strong>
+              <strong>Machine-translate subtitles when no second subtitles exist</strong>
               <span className="catalog-desc">
                 When there are no real subtitles in the language picked in the player's Translation panel, the Japanese is
                 translated with Google Translate's free web service (unofficial, may stop working). A DeepL key below
@@ -334,7 +338,7 @@ export default function SettingsPage({ onError, onNotice }: Props) {
           id="deepl-key"
           service="deepl"
           title="DeepL API key (optional)"
-          description="Used for machine translation when Google Translate doesn't work."
+          description="Used for machine translation of subtitles and manga when Google Translate doesn't work."
           saved={savedDeeplKey}
           steps={[
             "Sign up for the free DeepL API plan (500,000 characters a month).",
@@ -344,12 +348,12 @@ export default function SettingsPage({ onError, onNotice }: Props) {
           site={{ url: "https://www.deepl.com/pro-api", label: "Open DeepL API sign-up" }}
           onSave={saveDeeplKey}
         />
+        <AiSettings providers={settings?.ai_providers ?? []} onSave={(list, notice) => saveSettings({ ai_providers: list }, notice)} />
       </section>
 
       <section className="settings-block">
         <h2>Manga</h2>
         <OcrSettings onError={onError} onNotice={onNotice} />
-        <AiSettings providers={settings?.ai_providers ?? []} onSave={(list, notice) => saveSettings({ ai_providers: list }, notice)} />
       </section>
 
       <section className="settings-block">

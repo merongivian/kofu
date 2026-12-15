@@ -50,6 +50,7 @@ targets:
     info:
       path: desktop_iOS/Info.plist
       properties:
+        CFBundleDisplayName: Kofu
         LSRequiresIPhoneOS: true
         # Exported cards (Documents) show up in the Files app.
         UIFileSharingEnabled: true

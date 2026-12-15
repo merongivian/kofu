@@ -260,6 +260,8 @@ export default function App() {
   const [seedsPending, setSeedsPending] = useState<Set<string>>(new Set());
   /** Next titles being checked before they're shown (placeholder posters). */
   const [notice, setNotice] = useState<string | null>(null);
+  // iPhone: the app stays upright; only the player turns on its side.
+  useEffect(() => void invoke("set_orientation", { mode: "portrait" }).catch(() => {}), []);
   // Green notices go by themselves (errors stay until dismissed).
   useEffect(() => {
     if (!notice) return;
@@ -268,6 +270,7 @@ export default function App() {
   }, [notice]);
   // The app opens on Mining (the first link).
   const [section, setSection] = useState("mining");
+  const [menuOpen, setMenuOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
   const [addons, setAddons] = useState<InstalledAddon[]>([]);
@@ -309,6 +312,8 @@ export default function App() {
   const openedId = useRef<string | null>(null);
   const [season, setSeason] = useState(1);
   const [episodeId, setEpisodeId] = useState<string | null>(null);
+  /** iPhone: an episode was tapped, so its sources replace the episode list. */
+  const [episodePicked, setEpisodePicked] = useState(false);
   const [player, setPlayer] = useState<OpenedPlayer | null>(null);
   const [openingFile, setOpeningFile] = useState<string | null>(null);
   /** A pasted torrent with several videos (e.g. a season pack): pick one. */
@@ -848,6 +853,7 @@ export default function App() {
     setSelected(meta);
     setVideos([]);
     setEpisodeId(null);
+    setEpisodePicked(false);
     setError(null);
     setAbout(meta.description || null);
     openedId.current = meta.id;
@@ -925,6 +931,11 @@ export default function App() {
 
   async function selectEpisode(video: VideoEntry) {
     setEpisodeId(video.id);
+    setEpisodePicked(true);
+    // iPhone: the sources replace the list, so start them at the top.
+    if (window.matchMedia("(max-width: 760px)").matches) {
+      document.querySelector(".sheet-split")?.scrollIntoView({ block: "start" });
+    }
     await loadStreams(
       selected?.type || activeCatalogEntry?.ty || "series",
       video.id,
@@ -1196,8 +1207,19 @@ export default function App() {
   };
 
   return (
-    <div className="app">
-      <aside className="sidebar">
+    <div className={`app${menuOpen ? " menu-open" : ""}`}>
+      <button
+        className="menu-btn"
+        onClick={() => setMenuOpen((open) => !open)}
+        aria-label="Menu"
+        aria-expanded={menuOpen}
+      >
+        ☰
+      </button>
+      {menuOpen && (
+        <button className="menu-scrim" aria-label="Close menu" onClick={() => setMenuOpen(false)} />
+      )}
+      <aside className={`sidebar${menuOpen ? " open" : ""}`}>
         <div className="brand">
           <div className="brand-mark">こ</div>
           <div>
@@ -1211,7 +1233,7 @@ export default function App() {
             <button
               key={item.key}
               className={section === item.key ? "nav-item active" : "nav-item"}
-              onClick={() => setSection(item.key)}
+              onClick={() => { setSection(item.key); setMenuOpen(false); }}
             >
               <span className="nav-icon">{item.icon}</span>
               {item.label}
@@ -1234,6 +1256,10 @@ export default function App() {
       </aside>
 
       <main className="main">
+        {/* iPhone only (hidden by CSS elsewhere): pinned bar naming the section. */}
+        <div className="mobile-header">
+          {NAV.find((item) => item.key === (section === "search" ? "discover" : section))?.label}
+        </div>
         {/* The video search: only in Video (and its results); Manga has
             its own, in the same place. */}
         {(section === "discover" || section === "search") && (
@@ -1577,7 +1603,7 @@ export default function App() {
                     )}
                   </div>
 
-                  <p className="addon-url">{addon.base_url}</p>
+                  <p className="addon-url" title={addon.base_url}>{addon.base_url}</p>
                 </article>
               ))}
             </section>
@@ -1635,6 +1661,13 @@ export default function App() {
             className={`sheet${videos.length > 0 ? " wide" : ""}`}
             onClick={(event) => event.stopPropagation()}
           >
+            {/* iPhone only (hidden by CSS elsewhere): the show is a full page. */}
+            <div className="sheet-topbar">
+              <button className="sheet-back" onClick={() => setSelected(null)} aria-label="Back">
+                ‹
+              </button>
+              <span>{selected.name}</span>
+            </div>
             <header className="sheet-head">
               <div className={`sheet-title${about ? " with-desc" : ""}`}>
                 {selected.poster && (
@@ -1664,14 +1697,14 @@ export default function App() {
                     ▶ Watch on Netflix
                   </button>
                 )}
-                <button className="ghost" onClick={() => setSelected(null)}>
+                <button className="ghost sheet-close" onClick={() => setSelected(null)}>
                   Close
                 </button>
               </div>
             </header>
 
             {videos.length > 0 ? (
-              <div className="sheet-split">
+              <div className={`sheet-split${episodePicked ? " picked" : ""}`}>
                 <div className="episode-pane">
                   <div className="episode-pane-head">
                     <select
@@ -1717,6 +1750,18 @@ export default function App() {
 
                 <div className="stream-pane">
                   <div className="stream-pane-head">
+                    <button
+                      className="episodes-back"
+                      onClick={() => {
+                        setEpisodePicked(false);
+                        // Back where the tapped episode is in the list.
+                        requestAnimationFrame(() =>
+                          document.querySelector(".episode-row.active")?.scrollIntoView({ block: "center" }),
+                        );
+                      }}
+                    >
+                      ‹ Episodes
+                    </button>
                     <h3>
                       {activeVideo
                         ? `Season ${activeVideo.season ?? 1} · Episode ${activeVideo.episode ?? "?"}`
