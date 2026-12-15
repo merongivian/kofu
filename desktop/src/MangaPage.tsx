@@ -344,6 +344,10 @@ function ChapterSession({
   return (
     <div className="chapter-loading">
       {manga.cover && <img className="chapter-loading-art" src={manga.cover} alt="" referrerPolicy="no-referrer" />}
+      {/* Top left, like the video's loading screen. */}
+      <button className="chapter-loading-close" onClick={() => close()} title="Close" aria-label="Close">
+        ✕
+      </button>
       <div className="chapter-loading-body">
         <strong>{manga.title}</strong>
         <span>{chapterName(chapter)}</span>
@@ -358,9 +362,11 @@ function ChapterSession({
         ) : (
           <p className="chapter-loading-error">Couldn't get it: {failed}</p>
         )}
-        <button className="ghost" onClick={() => close()}>
-          {failed ? "Back" : "Cancel"}
-        </button>
+        {failed && (
+          <button className="ghost" onClick={() => close()}>
+            Back
+          </button>
+        )}
       </div>
     </div>
   );
@@ -373,6 +379,9 @@ function spreadAt(page: number, count: number, spread: boolean): number[] {
   const first = page % 2 === 1 ? page : page - 1;
   return first + 1 < count ? [first, first + 1] : [first];
 }
+
+/** An iPhone, upright or on its side. */
+const PHONE_READER_QUERY = "(max-width: 600px), (max-height: 500px) and (orientation: landscape)";
 
 /** How far a page can be zoomed in. */
 const MAX_ZOOM = 4;
@@ -458,6 +467,32 @@ function MangaReader({
   const hasDictionaries = coverage === null || coverage.words || coverage.kanji;
   const lookupWord = useCallback((text: string) => invoke<LookupResult>("dictionary_lookup", { text }), []);
   const { hover, scan, hide, scheduleHide, keepOpen } = useLookup({ stage: stageRef, lookup: lookupWord, hasDictionaries });
+  /** iPhone (either way): the dictionary opens above the whole text, like
+   * the AI bubble, not over the word. */
+  const [phone, setPhone] = useState(() => window.matchMedia(PHONE_READER_QUERY).matches);
+  useEffect(() => {
+    const query = window.matchMedia(PHONE_READER_QUERY);
+    const update = () => setPhone(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  /** The text's panel: the room above it (its top, as --room) caps the
+   * dictionary and the AI bubble, so they stay clear of the status bar and
+   * the camera. */
+  const textPanelRef = useRef<HTMLDivElement>(null);
+  useLayoutEffect(() => {
+    const panel = textPanelRef.current;
+    if (!panel) return;
+    const update = () => panel.style.setProperty("--room", `${panel.getBoundingClientRect().top}px`);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(panel);
+    window.addEventListener("resize", update);
+    return () => {
+      observer.disconnect();
+      window.removeEventListener("resize", update);
+    };
+  }, [active, phone]);
 
   const count = volume?.pages.length ?? 0;
   const spread = box.width > box.height;
@@ -835,6 +870,46 @@ function MangaReader({
     return { cue };
   })();
 
+  // The dictionary: over the word, or (iPhone) above the text's panel.
+  const dictPopup = hover && (
+    <div
+      className={`dict-popup${phone ? " in-panel" : hover.below ? " below" : ""}`}
+      style={phone ? undefined : { left: hover.left, top: hover.top, maxHeight: hover.maxHeight }}
+      onMouseEnter={keepOpen}
+      onMouseLeave={scheduleHide}
+      onPointerUp={(event) => event.stopPropagation()}
+      onWheel={(event) => event.stopPropagation()}
+    >
+      {phone && (
+        // iPhone: the page can't be tapped to close it (it's under the
+        // panel), so ✕, like the AI bubble's.
+        <div className="dict-popup-head">
+          <button className="manga-bubble-close" onClick={hide} aria-label="Close">
+            ✕
+          </button>
+        </div>
+      )}
+      <DictionaryPopup
+        result={hover.result}
+        coverage={coverage}
+        mined={mined}
+        miningWord={miningWord}
+        onMine={mineWord}
+        onPlay={(group) => playWord(group.expression, group.reading)}
+      />
+      {aiReady && active && hover.result && hover.result.groups.length > 0 && (
+        // The looked-up word explained by the AI, in the context of the
+        // whole sentence: at the bottom, as in the player (the top right
+        // is for Mine buttons).
+        <div className="dict-popup-foot">
+          <button className="dict-ask-ai" onClick={() => askAboutWord(hover)}>
+            ✦ Ask AI
+          </button>
+        </div>
+      )}
+    </div>
+  );
+
   if (!volume) return <div className="manga-reader" />;
 
   // Fit the shown pages side by side into the stage.
@@ -909,6 +984,7 @@ function MangaReader({
 
       {selectedBlock && (
         <div
+          ref={textPanelRef}
           className="manga-text-panel"
           lang="ja"
           onPointerDown={(event) => {
@@ -918,6 +994,7 @@ function MangaReader({
           }}
           onPointerUp={(event) => event.stopPropagation()}
         >
+          {phone && dictPopup}
           {bubbleFor === active && active && aiReady && (
             <AiExplanation
               explanation={ai.explanations[active] ?? EMPTY_EXPLANATION}
@@ -964,35 +1041,7 @@ function MangaReader({
         </div>
       )}
 
-      {hover && (
-        <div
-          className={`dict-popup${hover.below ? " below" : ""}`}
-          style={{ left: hover.left, top: hover.top, maxHeight: hover.maxHeight }}
-          onMouseEnter={keepOpen}
-          onMouseLeave={scheduleHide}
-          onPointerUp={(event) => event.stopPropagation()}
-          onWheel={(event) => event.stopPropagation()}
-        >
-          <DictionaryPopup
-            result={hover.result}
-            coverage={coverage}
-            mined={mined}
-            miningWord={miningWord}
-            onMine={mineWord}
-            onPlay={(group) => playWord(group.expression, group.reading)}
-          />
-          {aiReady && active && hover.result && hover.result.groups.length > 0 && (
-            // The looked-up word explained by the AI, in the context of the
-            // whole sentence: at the bottom, as in the player (the top right
-            // is for Mine buttons).
-            <div className="dict-popup-foot">
-              <button className="dict-ask-ai" onClick={() => askAboutWord(hover)}>
-                ✦ Ask AI
-              </button>
-            </div>
-          )}
-        </div>
-      )}
+      {!phone && dictPopup}
 
     </div>
 

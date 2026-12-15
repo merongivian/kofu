@@ -6446,3 +6446,110 @@ kbd {
 .player.phone-land.idle .sync-status {
   top: 8px;
 }
+
+/* Manga reader and its loading screen: over everything, like the video
+   player (the ☰ button doesn't show through). */
+.manga-reader,
+.chapter-loading {
+  z-index: 100;
+}
+
+/* The loading screen's ✕: top left, where the video's is. */
+.chapter-loading-close {
+  position: absolute;
+  top: calc(env(safe-area-inset-top, 0px) + 10px);
+  left: calc(env(safe-area-inset-left, 0px) + 12px);
+  z-index: 1;
+  width: 40px;
+  height: 40px;
+  border-radius: 10px;
+  border: 0;
+  background: rgba(255, 255, 255, 0.12);
+  color: #fff;
+  font-size: 16px;
+}
+
+/* iPhone: the dictionary above the text's panel, like the AI bubble. */
+.manga-text-panel .dict-popup.in-panel {
+  left: 0;
+  right: 0;
+  top: auto;
+  bottom: calc(100% + 10px);
+  width: auto;
+  /* Under the status bar and camera, whatever the panel's height. */
+  max-height: min(55vh, 460px, calc(var(--room, 60vh) - env(safe-area-inset-top, 0px) - 20px));
+  transform: none;
+  animation: bubble-in 0.14s ease-out;
+}
+
+/* Its ✕, on a top line of its own (the Mine buttons are top right below). */
+.dict-popup-head {
+  display: flex;
+  justify-content: flex-end;
+  flex: 0 0 auto;
+  padding: 6px 8px 0;
+}
+
+/* The text's panel and its bubbles: clear of the camera and rounded
+   corners when the phone is on its side (centred as before otherwise). */
+.manga-text-panel {
+  left: max(16px, env(safe-area-inset-left, 0px));
+  right: max(16px, env(safe-area-inset-right, 0px));
+  width: auto;
+  max-width: 860px;
+  margin: 0 auto;
+  transform: none;
+}
+
+/* The AI bubble: as tall as there's room above the panel (its explanation
+   scrolls). */
+.manga-text-panel > .manga-explain-bubble {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(var(--room, 70vh) - env(safe-area-inset-top, 0px) - 20px);
+}
+
+.manga-text-panel > .manga-explain-bubble > * {
+  flex-shrink: 0;
+}
+
+.manga-text-panel > .manga-explain-bubble > .manga-explain-scroll {
+  flex: 1 1 auto;
+  min-height: 0;
+}
+
+@media (max-width: 760px) {
+  /* The series page fills the screen (with its top bar), like a show's. */
+  .sheet.manga-sheet {
+    height: 100%;
+  }
+
+  /* Its head: room under the top bar, a smaller cover, and the text kept
+     within the screen beside it. */
+  .manga-sheet-head {
+    gap: 14px;
+    padding: 16px 0 0;
+  }
+
+  .manga-sheet-cover {
+    width: 92px;
+    flex-basis: 92px;
+  }
+
+  .manga-sheet-head h2 {
+    font-size: 18px;
+    overflow-wrap: anywhere;
+  }
+
+  .manga-sheet .manga-description {
+    -webkit-line-clamp: 5;
+    overflow-wrap: anywhere;
+  }
+}
+
+/* The text beside the cover: may shrink, so long words or descriptions
+   wrap instead of running past the edge. */
+.manga-sheet-info {
+  flex: 1;
+  min-width: 0;
+}

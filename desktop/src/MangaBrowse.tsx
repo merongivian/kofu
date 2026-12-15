@@ -365,9 +365,15 @@ function MangaSheet({
         <button className="sheet-close" onClick={onClose} aria-label="Close">
           ✕
         </button>
+        {/* iPhone only (hidden by CSS elsewhere): back (the name is just below). */}
+        <div className="sheet-topbar">
+          <button className="sheet-back" onClick={onClose} aria-label="Back">
+            ‹
+          </button>
+        </div>
         <div className="manga-sheet-head">
           {shown.cover && <img className="manga-sheet-cover" src={shown.cover} alt="" referrerPolicy="no-referrer" />}
-          <div>
+          <div className="manga-sheet-info">
             <h2>{shown.title}</h2>
             {shown.authors?.length ? <p className="muted">{shown.authors.join(", ")}</p> : null}
             {series && (
