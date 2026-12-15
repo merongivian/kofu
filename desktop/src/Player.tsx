@@ -53,6 +53,9 @@ const PHONE_QUERY = "(max-width: 600px)";
 const PHONE_LANDSCAPE_QUERY = "(max-height: 500px) and (orientation: landscape)";
 /** On an iPhone (the rotate button; iPad turns by itself). */
 const IPHONE = /iPhone/.test(navigator.userAgent);
+/** No mouse or trackpad (iPhone, iPad by touch): tapping a word always
+ * pauses, so the "hover pause" option isn't offered. */
+const TOUCH_ONLY = window.matchMedia("(hover: none)").matches;
 /** Half the seek thumb's width: where the seek bar's track starts and ends. */
 const SEEK_INSET = 7;
 const FURIGANA_KEY = "r";
@@ -1909,7 +1912,7 @@ export default function Player({
               ? undefined
               : () => {
                   keepOpen();
-                  if (pauseOnHover && videoRef.current && !videoRef.current.paused) {
+                  if ((pauseOnHover || TOUCH_ONLY) && videoRef.current && !videoRef.current.paused) {
                     pausedByHover.current = true;
                     videoRef.current.pause();
                   }
@@ -2202,14 +2205,16 @@ export default function Player({
                 ? `Sync ${offset >= 0 ? "+" : ""}${offset.toFixed(2)}s`
                 : "Sync"}
           </button>
-          <label className="player-toggle" title="Pause while the mouse is over the subtitles">
-            <input
-              type="checkbox"
-              checked={pauseOnHover}
-              onChange={(event) => setPauseOnHover(event.target.checked)}
-            />
-            hover pause
-          </label>
+          {!TOUCH_ONLY && (
+            <label className="player-toggle" title="Pause while the mouse is over the subtitles">
+              <input
+                type="checkbox"
+                checked={pauseOnHover}
+                onChange={(event) => setPauseOnHover(event.target.checked)}
+              />
+              hover pause
+            </label>
+          )}
           {audioSelect("player-select")}
           {subtitleSelect("player-select")}
           <button
