@@ -1070,6 +1070,11 @@ export default function Player({
   }, [barsHidden]);
   useEffect(() => () => void invoke("set_status_bar_hidden", { hidden: false }).catch(() => {}), []);
 
+  // A video opening pauses the music (see MusicPage).
+  useEffect(() => {
+    window.dispatchEvent(new Event("kofu:pause-music"));
+  }, []);
+
   // iPhone: the rest of the app stays upright; the player turns with the
   // phone, or with its rotate button (like YouTube's), and turns back on close.
   useEffect(() => {

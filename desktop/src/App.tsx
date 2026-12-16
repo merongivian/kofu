@@ -11,6 +11,7 @@ import { listen } from "@tauri-apps/api/event";
 import MiningPage from "./MiningPage";
 import MangaPage from "./MangaPage";
 import MangaSources from "./MangaSources";
+import MusicPage from "./MusicPage";
 import AnimeFilters, { ANIME_CATALOG, DEFAULT_ANIME_CHOICE, animeQuery, type AnimeChoice } from "./AnimeFilters";
 import SettingsPage from "./SettingsPage";
 import Player, { type OpenedPlayer } from "./Player";
@@ -165,6 +166,7 @@ const NAV = [
   { key: "mining", label: "Mining", icon: "✎" },
   { key: "discover", label: "Video", icon: "▶" },
   { key: "manga", label: "Manga", icon: "本" },
+  { key: "music", label: "Music", icon: "♪" },
   { key: "sources", label: "Sources", icon: "◈" },
   { key: "settings", label: "Settings", icon: "⚙" },
 ];
@@ -270,6 +272,15 @@ export default function App() {
   }, [notice]);
   // The app opens on Mining (the first link).
   const [section, setSection] = useState("mining");
+  /** A page inside a section to go back from (Music's artist or album):
+   * the top-left button is ‹ instead of ☰ on iPhone. */
+  const [sectionBack, setSectionBack] = useState<(() => void) | null>(null);
+  const onMusicBack = useCallback((back: (() => void) | null) => setSectionBack(() => back), []);
+  /** Music was opened once: it stays (its player plays on elsewhere). */
+  const [musicOpened, setMusicOpened] = useState(false);
+  useEffect(() => {
+    if (section === "music") setMusicOpened(true);
+  }, [section]);
   const [menuOpen, setMenuOpen] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -1208,14 +1219,20 @@ export default function App() {
 
   return (
     <div className={`app${menuOpen ? " menu-open" : ""}`}>
-      <button
-        className="menu-btn"
-        onClick={() => setMenuOpen((open) => !open)}
-        aria-label="Menu"
-        aria-expanded={menuOpen}
-      >
-        ☰
-      </button>
+      {sectionBack && section === "music" && !menuOpen ? (
+        <button className="menu-btn" onClick={sectionBack} aria-label="Back">
+          ‹
+        </button>
+      ) : (
+        <button
+          className="menu-btn"
+          onClick={() => setMenuOpen((open) => !open)}
+          aria-label="Menu"
+          aria-expanded={menuOpen}
+        >
+          ☰
+        </button>
+      )}
       {menuOpen && (
         <button className="menu-scrim" aria-label="Close menu" onClick={() => setMenuOpen(false)} />
       )}
@@ -1613,6 +1630,15 @@ export default function App() {
         )}
 
         {section === "manga" && <MangaPage onError={setError} onNotice={setNotice} onOpenSettings={() => setSection("settings")} />}
+        {/* Kept once opened: the music plays on in other sections. */}
+        {musicOpened && (
+          <MusicPage
+            hidden={section !== "music"}
+            onError={setError}
+            onShow={() => setSection("music")}
+            onBackChange={onMusicBack}
+          />
+        )}
         {section === "mining" && <MiningPage onError={setError} onNotice={setNotice} />}
 
         {section === "settings" && <SettingsPage onError={setError} onNotice={setNotice} />}

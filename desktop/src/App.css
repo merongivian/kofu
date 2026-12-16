@@ -6553,3 +6553,461 @@ kbd {
   flex: 1;
   min-width: 0;
 }
+/* ----------------------------------------------------------------- music -- */
+
+
+.music-page {
+  max-width: 980px;
+}
+
+/* Only its player shows while another section is open. */
+.music-page.hidden {
+  display: contents;
+}
+
+/* Room for the music player pinned at the bottom, in any section. */
+.music-playing .main {
+  padding-bottom: calc(96px + env(safe-area-inset-bottom, 0px));
+}
+
+.music-wait {
+  margin: 14px 0;
+}
+
+.music-searchbar {
+  position: relative;
+  margin: 4px 0 18px;
+}
+
+.music-searchbar input {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 12px 40px 12px 16px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font-size: 16px;
+}
+
+.music-clear {
+  position: absolute;
+  right: 8px;
+  top: 50%;
+  transform: translateY(-50%);
+  width: 30px;
+  height: 30px;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--muted);
+}
+
+.music-block {
+  margin: 0 0 24px;
+}
+
+.music-row-title {
+  margin: 0 0 10px;
+  font-size: 17px;
+}
+
+/* A row that scrolls sideways (artists, albums), like the video rows. */
+.music-row {
+  display: flex;
+  gap: 14px;
+  overflow-x: auto;
+  scroll-snap-type: x proximity;
+  margin: 0 -14px;
+  padding: 0 14px 6px;
+  scrollbar-width: none;
+}
+
+.music-row::-webkit-scrollbar {
+  display: none;
+}
+
+.music-artist-card,
+.music-album-card {
+  flex: 0 0 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  text-align: left;
+  scroll-snap-align: start;
+}
+
+.music-artist-card {
+  width: 104px;
+  align-items: center;
+  text-align: center;
+}
+
+.music-album-card {
+  width: 140px;
+}
+
+.music-circle,
+.music-cover {
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  background: var(--panel);
+  color: var(--muted);
+  font-size: 28px;
+}
+
+.music-circle {
+  width: 104px;
+  height: 104px;
+  border-radius: 50%;
+}
+
+.music-cover {
+  width: 140px;
+  height: 140px;
+  border-radius: 8px;
+}
+
+.music-circle img,
+.music-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.music-card-name {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.music-card-sub {
+  width: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 12px;
+}
+
+/* Songs: a list with a small cover (or the track number). */
+.music-songs {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+
+.music-song {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  padding: 8px 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  text-align: left;
+}
+
+.music-song-art {
+  flex: 0 0 44px;
+  width: 44px;
+  height: 44px;
+  overflow: hidden;
+  border-radius: 6px;
+  background: var(--panel);
+}
+
+.music-song-art img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.music-song-num {
+  flex: 0 0 26px;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  font-size: 14px;
+}
+
+.music-song-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.music-song-text > span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.music-song-text .muted {
+  font-size: 12px;
+}
+
+.music-song-title {
+  font-size: 15px;
+}
+
+.music-song.now .music-song-title {
+  color: var(--accent);
+  font-weight: 600;
+}
+
+.music-song-time {
+  flex-shrink: 0;
+  font-size: 12px;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Artist / album head: the picture big over a blurred copy of itself. */
+.music-hero {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 8px;
+  margin: 0 -14px 20px;
+  padding: 12px 14px 22px;
+  overflow: hidden;
+  text-align: center;
+}
+
+.music-hero-bg {
+  position: absolute;
+  inset: -40px;
+  width: calc(100% + 80px);
+  height: calc(100% + 80px);
+  object-fit: cover;
+  filter: blur(40px) brightness(0.35);
+  z-index: 0;
+}
+
+.music-hero > :not(.music-hero-bg) {
+  position: relative;
+  z-index: 1;
+}
+
+.music-hero h2 {
+  margin: 6px 0 0;
+  font-size: 24px;
+  overflow-wrap: anywhere;
+}
+
+.music-back {
+  align-self: flex-start;
+  padding: 6px 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font-size: 15px;
+}
+
+.music-circle.big {
+  width: 180px;
+  height: 180px;
+  font-size: 48px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+}
+
+.music-cover.big {
+  width: 200px;
+  height: 200px;
+  border-radius: 10px;
+  font-size: 48px;
+  box-shadow: 0 16px 40px rgba(0, 0, 0, 0.5);
+}
+
+.music-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+}
+
+.music-chip {
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  font-size: 12px;
+}
+
+.music-artist-link {
+  border: 0;
+  background: none;
+  color: var(--accent);
+  font-size: 15px;
+  font-weight: 600;
+}
+
+.music-play-all {
+  margin-top: 6px;
+  padding: 10px 28px;
+  border-radius: 999px;
+}
+
+/* What's playing, pinned to the bottom: its cover in a circle (turning
+   while it plays), the song, play/pause and next. */
+.music-player {
+  position: fixed;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  z-index: 60;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px calc(12px + env(safe-area-inset-right, 0px)) calc(10px + env(safe-area-inset-bottom, 0px))
+    calc(12px + env(safe-area-inset-left, 0px));
+  background: color-mix(in srgb, var(--panel) 94%, transparent);
+  backdrop-filter: blur(14px);
+  -webkit-backdrop-filter: blur(14px);
+  border-top: 1px solid var(--border);
+}
+
+.music-player-bar {
+  position: absolute;
+  top: -1px;
+  left: 0;
+  height: 2px;
+  background: var(--accent);
+  transition: width 0.3s linear;
+}
+
+.music-player-art {
+  flex: 0 0 48px;
+  width: 48px;
+  height: 48px;
+  padding: 0;
+  overflow: hidden;
+  border: 0;
+  border-radius: 50%;
+  background: var(--bg);
+  color: var(--muted);
+  animation: music-spin 12s linear infinite;
+  animation-play-state: paused;
+}
+
+.music-player.playing .music-player-art {
+  animation-play-state: running;
+}
+
+.music-player-art img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+@keyframes music-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+.music-player-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.music-player-text > * {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.music-player-text strong {
+  font-size: 14px;
+}
+
+.music-player-text .muted {
+  font-size: 12px;
+}
+
+.music-player-btn {
+  flex: 0 0 auto;
+  width: 40px;
+  height: 40px;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: var(--text);
+  font-size: 18px;
+}
+
+.music-player-btn:disabled {
+  opacity: 0.35;
+}
+
+@media (min-width: 761px) {
+  /* Beside the sidebar on wide screens. */
+  .music-player {
+    left: 250px;
+  }
+}
+
+@media (max-width: 760px) {
+  /* iPhone: the app's top-left button is the back one here. */
+  .music-hero .music-back {
+    display: none;
+  }
+}
+
+.music-failed {
+  color: #ffc2cc;
+}
+
+.music-error {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: #ffc2cc;
+  overflow-wrap: anywhere;
+}
+
+/* Loading rows: grey shapes, gently pulsing. */
+.music-skeleton {
+  flex: 0 0 auto;
+  animation: music-pulse 1.2s ease-in-out infinite alternate;
+}
+
+@keyframes music-pulse {
+  from {
+    opacity: 0.5;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* A playlist without a picture (Top 50 Japan): its title on a gradient. */
+.music-cover-title {
+  padding: 12px;
+  box-sizing: border-box;
+  background: linear-gradient(140deg, var(--accent), #5b7bff);
+  color: #fff;
+  font-size: 18px;
+  font-weight: 800;
+  line-height: 1.15;
+  text-align: center;
+}
+
+.music-description {
+  max-width: 520px;
+  margin: 0;
+  font-size: 13px;
+}

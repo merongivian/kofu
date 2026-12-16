@@ -56,6 +56,8 @@ targets:
         UIFileSharingEnabled: true
         LSSupportsOpeningDocumentsInPlace: true
         UILaunchStoryboardName: LaunchScreen
+        # Music plays on with the screen locked or in another app.
+        UIBackgroundModes: [audio]
         UIRequiredDeviceCapabilities: [arm64, metal]
         UISupportedInterfaceOrientations:
           - UIInterfaceOrientationPortrait

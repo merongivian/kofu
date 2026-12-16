@@ -26,6 +26,10 @@
 	<true/>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Kofu records the sound of its Netflix window so cards you mine there get an audio clip.</string>
+	<key>UIBackgroundModes</key>
+	<array>
+		<string>audio</string>
+	</array>
 	<key>UIFileSharingEnabled</key>
 	<true/>
 	<key>UILaunchStoryboardName</key>

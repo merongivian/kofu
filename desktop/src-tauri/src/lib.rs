@@ -37,6 +37,10 @@ struct AppState {
     manga: Arc<jp_tv_core::manga::MangaLibrary>,
     /// Manga source lists and installed sources (see `jp_tv_core::manga_sources`).
     manga_sources: Arc<jp_tv_core::manga_sources::MangaSources>,
+    /// Artists, albums and tracks (metadata; see `jp_tv_core::music_catalog`).
+    music_catalog: Arc<jp_tv_core::music_catalog::MusicCatalog>,
+    /// YouTube Music search and streams (see `jp_tv_core::youtube_music`).
+    youtube_music: Arc<jp_tv_core::youtube_music::YouTubeMusic>,
     /// The manga text reader (OCR), loaded while it's working.
     manga_ocr: Arc<std::sync::Mutex<Option<manga_ocr::MangaOcr>>>,
     /// Chapter downloads and text generation, queued on disk (see `manga_jobs`).
@@ -1276,6 +1280,110 @@ async fn manga_set_page(state: tauri::State<'_, AppState>, id: String, page: usi
 async fn manga_delete(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
     state.manga_jobs.forget_text(&id);
     state.manga.delete(&id).map_err(|err| format!("{err:#}"))
+}
+
+// ------------------------------------------------------------------ music --
+
+/// The page's own lines for `music.log` (the audio player's errors).
+#[tauri::command]
+fn music_note(state: tauri::State<'_, AppState>, line: String) {
+    music_log(&state, &line);
+}
+
+/// A line in `music.log` (in the app's data folder), to see why a song
+/// didn't play.
+fn music_log(state: &AppState, line: &str) {
+    use std::io::Write;
+    let path = state.data_dir.join("music.log");
+    if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
+        let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
+        let _ = writeln!(file, "{now} {line}");
+    }
+}
+
+use jp_tv_core::music_catalog::{AlbumPage, ArtistPage, Home as MusicHome, PlaylistPage, Playlists, SearchResults as MusicFound};
+
+/// Curated playlists (Top 50 Japan, the editors' genre and mood ones).
+#[tauri::command]
+async fn music_playlists(state: tauri::State<'_, AppState>) -> Result<Playlists, String> {
+    state.music_catalog.playlists().await.map_err(|err| format!("{err:#}"))
+}
+
+/// A playlist's songs ("top-japan", "radio:<artist id>", or a playlist id).
+#[tauri::command]
+async fn music_playlist(state: tauri::State<'_, AppState>, id: String) -> Result<PlaylistPage, String> {
+    state.music_catalog.playlist(&id).await.map_err(|err| format!("{err:#}"))
+}
+
+/// YouTube Music search (songs and videos), for playback fallbacks or a
+/// direct YouTube pick.
+#[tauri::command]
+async fn music_youtube_search(state: tauri::State<'_, AppState>, query: String) -> Result<Vec<jp_tv_core::youtube_music::YtTrack>, String> {
+    state.youtube_music.search(&query).await.map_err(|err| {
+        let message = format!("{err:#}");
+        music_log(&state, &format!("youtube search \"{query}\": {message}"));
+        message
+    })
+}
+
+/// A YouTube video's direct audio stream URL.
+#[tauri::command]
+async fn music_youtube_stream(state: tauri::State<'_, AppState>, video_id: String) -> Result<jp_tv_core::youtube_music::YtStream, String> {
+    state.youtube_music.stream(&video_id).await.map_err(|err| {
+        let message = format!("{err:#}");
+        music_log(&state, &format!("youtube stream {video_id}: {message}"));
+        message
+    })
+}
+
+/// A song from YouTube Music: searches "artist title", picks the best match
+/// and returns its audio stream URL.
+#[tauri::command]
+async fn music_youtube_play(
+    state: tauri::State<'_, AppState>,
+    artist: String,
+    title: String,
+    duration: Option<u32>,
+) -> Result<jp_tv_core::youtube_music::YtStream, String> {
+    let result = state.youtube_music.play(&artist, &title, duration).await;
+    match &result {
+        Ok(stream) => {
+            music_log(&state, &format!("youtube \"{artist} - {title}\" -> {} ({:?})", stream.video_id, stream.title));
+            Ok(stream.clone())
+        }
+        Err(err) => {
+            let message = format!("{err:#}");
+            music_log(&state, &format!("youtube \"{artist} - {title}\": {message}"));
+            Err(message)
+        }
+    }
+}
+
+/// The Music home's rows (Japan's charts). `today` is "YYYY-MM-DD".
+#[tauri::command]
+async fn music_home(state: tauri::State<'_, AppState>, today: String) -> Result<MusicHome, String> {
+    state.music_catalog.home(&today).await.map_err(|err| format!("{err:#}"))
+}
+
+/// A chart album's id in the catalog (to open its page).
+#[tauri::command]
+async fn music_find_album(state: tauri::State<'_, AppState>, artist: String, title: String) -> Result<String, String> {
+    state.music_catalog.find_album(&artist, &title).await.map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn music_catalog_search(state: tauri::State<'_, AppState>, query: String) -> Result<MusicFound, String> {
+    state.music_catalog.search(&query).await.map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn music_artist(state: tauri::State<'_, AppState>, id: String) -> Result<ArtistPage, String> {
+    state.music_catalog.artist(&id).await.map_err(|err| format!("{err:#}"))
+}
+
+#[tauri::command]
+async fn music_album(state: tauri::State<'_, AppState>, id: String) -> Result<AlbumPage, String> {
+    state.music_catalog.album(&id).await.map_err(|err| format!("{err:#}"))
 }
 
 // ----------------------------------------------------------- manga sources --
@@ -3411,6 +3519,10 @@ pub fn run() {
             let dictionaries = Arc::new(DictionaryStore::open(&data_dir.join("dictionaries.db"))?);
             let manga = Arc::new(jp_tv_core::manga::MangaLibrary::new(data_dir.join("manga"))?);
             let manga_sources = Arc::new(jp_tv_core::manga_sources::MangaSources::new(data_dir.join("manga-sources"))?);
+            // Music sources once added (torrents): gone.
+            let _ = std::fs::remove_file(data_dir.join("music-sources.json"));
+            let music_catalog = Arc::new(jp_tv_core::music_catalog::MusicCatalog::new()?);
+            let youtube_music = Arc::new(jp_tv_core::youtube_music::YouTubeMusic::new()?);
             let settings = AppSettings::load(&data_dir.join("settings.json"));
             let japan = JapanCatalog::open(japan_catalog::cache_path(&data_dir));
             japan.set_tmdb_key(settings.tmdb_api_key.clone());
@@ -3433,6 +3545,8 @@ pub fn run() {
                 dictionaries,
                 manga,
                 manga_sources,
+                music_catalog,
+                youtube_music,
                 manga_engines: Default::default(),
                 manga_ocr: Default::default(),
                 manga_jobs,
@@ -3520,6 +3634,17 @@ pub fn run() {
             player_mine,
             set_status_bar_hidden,
             set_orientation,
+            music_note,
+            music_catalog_search,
+            music_home,
+            music_playlists,
+            music_playlist,
+            music_youtube_search,
+            music_youtube_stream,
+            music_youtube_play,
+            music_find_album,
+            music_artist,
+            music_album,
             close_player,
             study_card,
             secondary_languages,
