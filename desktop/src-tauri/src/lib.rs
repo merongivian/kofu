@@ -40,6 +40,8 @@ struct AppState {
     /// Artists, albums and tracks (metadata; see `jp_tv_core::music_catalog`).
     music_catalog: Arc<jp_tv_core::music_catalog::MusicCatalog>,
     /// YouTube Music search and streams (see `jp_tv_core::youtube_music`).
+    /// Plays songs' audio through a local address (see `jp_tv_core::audio_relay`).
+    audio_relay: OnceCell<Arc<jp_tv_core::audio_relay::AudioRelay>>,
     youtube_music: Arc<jp_tv_core::youtube_music::YouTubeMusic>,
     /// The manga text reader (OCR), loaded while it's working.
     manga_ocr: Arc<std::sync::Mutex<Option<manga_ocr::MangaOcr>>>,
@@ -1301,18 +1303,32 @@ fn music_log(state: &AppState, line: &str) {
     }
 }
 
-use jp_tv_core::music_catalog::{AlbumPage, ArtistPage, Home as MusicHome, PlaylistPage, Playlists, SearchResults as MusicFound};
+use jp_tv_core::music_catalog::{AlbumPage, ArtistPage, HomeAlbums, PlaylistPage, Playlists, SearchResults as MusicFound};
 
-/// Curated playlists (Top 50 Japan, the editors' genre and mood ones).
+/// YouTube Music's Japan playlists and today's mood playlists (`today`:
+/// "YYYY-MM-DD", which picks the day's set).
 #[tauri::command]
-async fn music_playlists(state: tauri::State<'_, AppState>) -> Result<Playlists, String> {
-    state.music_catalog.playlists().await.map_err(|err| format!("{err:#}"))
+async fn music_playlists(state: tauri::State<'_, AppState>, today: String) -> Result<Playlists, String> {
+    state.music_catalog.playlists(&today).await.map_err(|err| format!("{err:#}"))
 }
 
-/// A playlist's songs ("top-japan", "radio:<artist id>", or a playlist id).
+/// A playlist's songs (a playlist id, "radio:<artist id>" or "mix:<artist id>").
 #[tauri::command]
-async fn music_playlist(state: tauri::State<'_, AppState>, id: String) -> Result<PlaylistPage, String> {
-    state.music_catalog.playlist(&id).await.map_err(|err| format!("{err:#}"))
+async fn music_playlist(state: tauri::State<'_, AppState>, id: String, today: String) -> Result<PlaylistPage, String> {
+    state.music_catalog.playlist(&id, &today).await.map_err(|err| format!("{err:#}"))
+}
+
+/// Today's mood playlists (loaded apart: a dozen searches take a while).
+#[tauri::command]
+async fn music_moods(state: tauri::State<'_, AppState>, today: String) -> Result<Vec<jp_tv_core::music_catalog::Playlist>, String> {
+    state.music_catalog.moods(&today).await.map_err(|err| format!("{err:#}"))
+}
+
+/// Which of these artists are foreign (MusicBrainz): asked in the background
+/// by the page, which takes them out of what it shows.
+#[tauri::command]
+async fn music_foreign_artists(state: tauri::State<'_, AppState>, names: Vec<String>) -> Result<Vec<String>, String> {
+    state.music_catalog.foreign_artists(names).await.map_err(|err| format!("{err:#}"))
 }
 
 /// YouTube Music search (songs and videos), for playback fallbacks or a
@@ -1329,11 +1345,163 @@ async fn music_youtube_search(state: tauri::State<'_, AppState>, query: String) 
 /// A YouTube video's direct audio stream URL.
 #[tauri::command]
 async fn music_youtube_stream(state: tauri::State<'_, AppState>, video_id: String) -> Result<jp_tv_core::youtube_music::YtStream, String> {
-    state.youtube_music.stream(&video_id).await.map_err(|err| {
+    let stream = state.youtube_music.stream(&video_id).await.map_err(|err| {
         let message = format!("{err:#}");
         music_log(&state, &format!("youtube stream {video_id}: {message}"));
         message
-    })
+    })?;
+    relayed(&state, stream).await
+}
+
+/// Mine a song's lyric line (with the word looked up, if any): the line's
+/// audio cut from the song (through the relay: YouTube refuses ffmpeg's
+/// open-ended requests too), its cover as the picture. Cards group by the
+/// artist, then the song. Untimed lyrics (no times): no audio.
+#[tauri::command]
+async fn music_mine(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    video_id: String,
+    title: String,
+    artist: String,
+    artist_id: Option<String>,
+    cover: Option<String>,
+    line: LineSelection,
+) -> Result<MineOutcome, String> {
+    let label = format!("{artist} - {title}");
+    let result = music_mine_card(&app, &state, video_id, title, artist, artist_id, cover, line).await;
+    match &result {
+        Ok(outcome) if !outcome.warnings.is_empty() => music_log(&state, &format!("mining {label}: {}", outcome.warnings.join("; "))),
+        Err(err) => music_log(&state, &format!("mining {label} failed: {err}")),
+        _ => {}
+    }
+    result
+}
+
+/// A picture from `url` saved in the media directory as `name`.jpg (kept
+/// when already there); its file name.
+async fn save_picture(state: &AppState, url: &str, name: &str) -> Option<String> {
+    let file = format!("{name}.jpg");
+    let path = state.media_dir().join(&file);
+    if path.exists() {
+        return Some(file);
+    }
+    let bytes = reqwest::get(url).await.ok()?.error_for_status().ok()?.bytes().await.ok()?;
+    std::fs::write(&path, &bytes).ok()?;
+    Some(file)
+}
+
+/// An id usable in a file name.
+fn safe_name(id: &str) -> String {
+    id.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect()
+}
+
+/// How long a song line's clip can be: a line runs until the next starts,
+/// which can be after a long instrumental part.
+const SONG_CLIP_MAX_SECS: f64 = 12.0;
+
+async fn music_mine_card(
+    app: &AppHandle,
+    state: &AppState,
+    video_id: String,
+    title: String,
+    artist: String,
+    artist_id: Option<String>,
+    cover: Option<String>,
+    mut line: LineSelection,
+) -> Result<MineOutcome, String> {
+    with_word_details(state, &mut line).await?;
+    line.end = line.end.min(line.start + SONG_CLIP_MAX_SECS);
+    // The artist photo and the cover for the deck list (one file each,
+    // shared by the artist's or song's cards); the card itself has none.
+    let (picture, episode_picture) = tokio::join!(
+        async {
+            let artist_id = match artist_id {
+                Some(id) => id,
+                None => state.youtube_music.find_artist(&artist).await.ok()??.id,
+            };
+            let page = state.youtube_music.artist_page(&artist_id).await.ok()?;
+            save_picture(state, page.artist.picture.as_deref()?, &format!("artist-{}", safe_name(&artist_id))).await
+        },
+        async { save_picture(state, cover.as_deref()?, &format!("song-cover-{}", safe_name(&video_id))).await },
+    );
+    line.show = Some(jp_tv_core::mining::ShowRef {
+        title: artist.clone(),
+        season: None,
+        episode: None,
+        episode_title: Some(title.clone()),
+        movie: false,
+        song: true,
+        picture,
+        episode_picture,
+    });
+    let timed = line.end > line.start;
+    let audio = async {
+            if !timed {
+                return Ok(None);
+            }
+            let path = state.media_dir().join(format!("song-clip-{video_id}-{}.{}", line.start as u64, mining::AUDIO_EXTENSION));
+            // YouTube sometimes refuses an address: once more with a fresh one.
+            let mut last = String::new();
+            for _ in 0..2 {
+                let stream = match state.youtube_music.stream(&video_id).await {
+                    Ok(stream) => stream,
+                    Err(err) => {
+                        last = format!("{err:#}");
+                        continue;
+                    }
+                };
+                let stream = relayed(state, stream).await?;
+                match jp_tv_core::mining::extract_audio(&stream.url, None, line.start, line.end, &path).await {
+                    Ok(()) => {
+                        last.clear();
+                        break;
+                    }
+                    Err(err) => last = format!("{err:#}"),
+                }
+            }
+            if !last.is_empty() {
+                return Err(last);
+            }
+            let bytes = std::fs::read(&path).map_err(|err| format!("{err:#}"));
+            let _ = std::fs::remove_file(&path);
+            Ok::<_, String>(Some(mining::Captured { bytes: bytes?, extension: mining::AUDIO_EXTENSION.into() }))
+        }
+        .await;
+    let (audio, audio_warning) = match audio {
+        Ok(audio) => (audio, None),
+        Err(err) => (None, Some(format!("audio: {err}"))),
+    };
+    let mut outcome = mining::mine_captured(line, None, audio, &state.media_dir(), Some(format!("{artist} · {title}")))
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+    outcome.warnings.extend(audio_warning);
+    with_word_audio(state, &mut outcome.card).await;
+    let mut store = state.mining.lock().await;
+    store.cards.push(outcome.card.clone());
+    store.save(&state.cards_path()).map_err(|err| format!("saving card: {err:#}"))?;
+    let _ = app.emit("mined-card", &outcome);
+    Ok(outcome)
+}
+
+/// A stream played through the audio relay (YouTube refuses the player's
+/// open-ended requests; the relay asks for bounded ones). HLS plays as is.
+async fn relayed(state: &AppState, mut stream: jp_tv_core::youtube_music::YtStream) -> Result<jp_tv_core::youtube_music::YtStream, String> {
+    if stream.mime.contains("mpegurl") {
+        return Ok(stream);
+    }
+    let relay = state
+        .audio_relay
+        .get_or_try_init(jp_tv_core::audio_relay::AudioRelay::start)
+        .await
+        .map_err(|err| format!("{err:#}"))?
+        .clone();
+    relay.ensure_listening().await.map_err(|err| format!("{err:#}"))?;
+    stream.url = relay.register(jp_tv_core::audio_relay::AudioSource {
+        url: stream.url.clone(),
+        headers: vec![("User-Agent".into(), jp_tv_core::youtube_music::VISIONOS_UA.into())],
+    });
+    Ok(stream)
 }
 
 /// A song from YouTube Music: searches "artist title", picks the best match
@@ -1349,7 +1517,7 @@ async fn music_youtube_play(
     match &result {
         Ok(stream) => {
             music_log(&state, &format!("youtube \"{artist} - {title}\" -> {} ({:?})", stream.video_id, stream.title));
-            Ok(stream.clone())
+            relayed(&state, stream.clone()).await
         }
         Err(err) => {
             let message = format!("{err:#}");
@@ -1359,10 +1527,36 @@ async fn music_youtube_play(
     }
 }
 
-/// The Music home's rows (Japan's charts). `today` is "YYYY-MM-DD".
+/// Japan's most popular artists (the home's first row, quick): the top
+/// ones, and others from the chart picked for `today` ("YYYY-MM-DD").
 #[tauri::command]
-async fn music_home(state: tauri::State<'_, AppState>, today: String) -> Result<MusicHome, String> {
-    state.music_catalog.home(&today).await.map_err(|err| format!("{err:#}"))
+async fn music_home_artists(state: tauri::State<'_, AppState>, today: String) -> Result<Vec<jp_tv_core::music_catalog::Artist>, String> {
+    state.music_catalog.home_artists(&today).await.map_err(|err| format!("{err:#}"))
+}
+
+/// Japan's popular albums and new releases (`today`: "YYYY-MM-DD").
+#[tauri::command]
+async fn music_home_albums(state: tauri::State<'_, AppState>, today: String) -> Result<HomeAlbums, String> {
+    state.music_catalog.home_albums(&today).await.map_err(|err| format!("{err:#}"))
+}
+
+/// A song's lyrics: timed (LRCLIB) when found, else untimed (YouTube Music).
+#[tauri::command]
+async fn music_lyrics(
+    state: tauri::State<'_, AppState>,
+    artist: String,
+    title: String,
+    duration: Option<u32>,
+    video_id: String,
+) -> Result<Option<jp_tv_core::lyrics::Lyrics>, String> {
+    state.music_catalog.lyrics(&artist, &title, duration, &video_id).await.map_err(|err| format!("{err:#}"))
+}
+
+/// An artist's page id by name (a song's artist, opened from a list or the
+/// player when the list didn't name their page).
+#[tauri::command]
+async fn music_find_artist(state: tauri::State<'_, AppState>, name: String) -> Result<String, String> {
+    state.music_catalog.find_artist(&name).await.map_err(|err| format!("{err:#}"))
 }
 
 /// A chart album's id in the catalog (to open its page).
@@ -1800,7 +1994,7 @@ async fn ai_explain(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     request: String,
-    // "manga" or "video".
+    // "manga", "video" or "song".
     kind: String,
     // The manga or show, and the chapter or episode.
     title: String,
@@ -1811,6 +2005,7 @@ async fn ai_explain(
 ) -> Result<Explained, String> {
     use jp_tv_core::secondary;
     let video = kind == "video";
+    let song = kind == "song";
     // A part picked (character range): it's explained in detail; none (or
     // all of it): the whole line, piece by piece.
     let line = text.replace('\n', "");
@@ -1832,7 +2027,16 @@ async fn ai_explain(
         .unwrap_or("English");
     let title = title.trim();
     // The words that differ between a manga and a video.
-    let (what, unit, unit_short, context_is, title_label, part_label) = if video {
+    let (what, unit, unit_short, context_is, title_label, part_label) = if song {
+        (
+            if title.is_empty() { "a Japanese song".to_string() } else { format!("\"{title}\" (a Japanese song)") },
+            "one line of its lyrics",
+            "line",
+            "the lyrics up to this line (marked >>> <<<)",
+            "Song",
+            "Artist",
+        )
+    } else if video {
         (
             if title.is_empty() { "a Japanese show or film".to_string() } else { format!("\"{title}\" (a Japanese show or film)") },
             "one line of dialogue from its Japanese subtitles",
@@ -1851,8 +2055,10 @@ async fn ai_explain(
             "Chapter",
         )
     };
-    let verb = if video { "watch" } else { "read" };
-    let first = if video {
+    let verb = if song { "listen to" } else if video { "watch" } else { "read" };
+    let first = if song {
+        "Lyrics are often poetic: subjects and particles get dropped, and a line can be a fragment of a sentence running into the next. Say so briefly when that's the case."
+    } else if video {
         "If the line looks mistranscribed or cut off mid-sentence (subtitles sometimes are), say so first, briefly."
     } else {
         "If the text looks misread by OCR (a wrong or missing character), say so first, with the likely right text."
@@ -1892,7 +2098,13 @@ async fn ai_explain(
     }
     let context: Vec<String> = context.iter().map(|l| l.replace('\n', " ")).filter(|l| !l.trim().is_empty()).collect();
     if !context.is_empty() {
-        let label = if video { "The lines said so far, in order" } else { "The bubbles read so far, in reading order" };
+        let label = if song {
+            "The lyrics so far, in order"
+        } else if video {
+            "The lines said so far, in order"
+        } else {
+            "The bubbles read so far, in reading order"
+        };
         user.push_str(&format!("\n{label} (the one to explain is marked >>> <<<):\n{}\n", context.join("\n")));
     }
     match (focus, &picked) {
@@ -2459,6 +2671,7 @@ async fn manga_mine(
         episode: None,
         episode_title: chapter.clone(),
         movie: false,
+        ..Default::default()
     });
     let source = match &chapter {
         Some(chapter) => format!("{series} · {chapter} · p. {}", page + 1),
@@ -3066,17 +3279,34 @@ async fn set_mined_shows(
     store.save(&state.cards_path()).map_err(|err| format!("{err:#}"))
 }
 
+/// The deck pictures (artist photos, covers) of `removed` cards that no
+/// remaining card uses.
+fn remove_unused_deck_pictures(state: &AppState, store: &jp_tv_core::mining::MiningStore, removed: &[jp_tv_core::mining::MinedCard]) {
+    let pictures = |card: &jp_tv_core::mining::MinedCard| {
+        card.show.iter().flat_map(|show| [show.picture.clone(), show.episode_picture.clone()]).flatten().collect::<Vec<_>>()
+    };
+    let used: std::collections::HashSet<String> = store.cards.iter().flat_map(pictures).collect();
+    for name in removed.iter().flat_map(pictures) {
+        if !used.contains(&name) {
+            let _ = std::fs::remove_file(state.media_dir().join(name));
+        }
+    }
+}
+
 /// A deck deleted: its cards, and their pictures and audio.
 #[tauri::command]
 async fn delete_mined_cards(state: tauri::State<'_, AppState>, ids: Vec<String>) -> Result<(), String> {
     let mut store = state.mining.lock().await;
+    let mut removed = Vec::new();
     for id in ids {
         if let Some(card) = store.remove(&id) {
-            for name in [card.image, card.audio, card.word_audio].into_iter().flatten() {
+            for name in [card.image.clone(), card.audio.clone(), card.word_audio.clone()].into_iter().flatten() {
                 let _ = std::fs::remove_file(state.media_dir().join(name));
             }
+            removed.push(card);
         }
     }
+    remove_unused_deck_pictures(&state, &store, &removed);
     store.save(&state.cards_path()).map_err(|err| format!("{err:#}"))
 }
 
@@ -3084,9 +3314,10 @@ async fn delete_mined_cards(state: tauri::State<'_, AppState>, ids: Vec<String>)
 async fn delete_mined_card(state: tauri::State<'_, AppState>, id: String) -> Result<(), String> {
     let mut store = state.mining.lock().await;
     if let Some(card) = store.remove(&id) {
-        for name in [card.image, card.audio, card.word_audio].into_iter().flatten() {
+        for name in [card.image.clone(), card.audio.clone(), card.word_audio.clone()].into_iter().flatten() {
             let _ = std::fs::remove_file(state.media_dir().join(name));
         }
+        remove_unused_deck_pictures(&state, &store, std::slice::from_ref(&card));
     }
     store
         .save(&state.cards_path())
@@ -3547,6 +3778,7 @@ pub fn run() {
                 manga_sources,
                 music_catalog,
                 youtube_music,
+                audio_relay: OnceCell::new(),
                 manga_engines: Default::default(),
                 manga_ocr: Default::default(),
                 manga_jobs,
@@ -3636,13 +3868,19 @@ pub fn run() {
             set_orientation,
             music_note,
             music_catalog_search,
-            music_home,
+            music_home_artists,
+            music_home_albums,
+            music_foreign_artists,
+            music_moods,
             music_playlists,
             music_playlist,
             music_youtube_search,
             music_youtube_stream,
             music_youtube_play,
             music_find_album,
+            music_find_artist,
+            music_lyrics,
+            music_mine,
             music_artist,
             music_album,
             close_player,

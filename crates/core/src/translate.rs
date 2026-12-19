@@ -17,6 +17,22 @@ use tokio::sync::Mutex;
 
 /// Characters per Google request (it accepts more; smaller fails less).
 const GOOGLE_BATCH_CHARS: usize = 4000;
+/// Google's free no-key endpoints, tried in order. They limit requests
+/// separately, so when one says "too many requests" the next usually
+/// answers. Google's web page endpoint comes first, then Chrome's page
+/// translation endpoint on Google's translate hosts. The `/translate_a/t`
+/// address and `client=dict-chrome-ex` are the ones that answered when
+/// `/single?client=gtx` was rate-limited (checked 2026-12-19).
+const GOOGLE_ENDPOINTS: [&str; 8] = [
+    "https://translate.googleapis.com/translate_a/single?client=gtx&dt=t",
+    "https://clients5.google.com/translate_a/t?client=dict-chrome-ex",
+    "https://translate.googleapis.com/translate_a/t?client=gtx",
+    "https://translate.google.com/translate_a/t?client=gtx",
+    "https://clients1.google.com/translate_a/t?client=dict-chrome-ex",
+    "https://clients2.google.com/translate_a/t?client=dict-chrome-ex",
+    "https://clients3.google.com/translate_a/t?client=dict-chrome-ex",
+    "https://clients4.google.com/translate_a/t?client=dict-chrome-ex",
+];
 /// Texts per DeepL request (its limit is 50).
 const DEEPL_BATCH: usize = 50;
 
@@ -102,44 +118,67 @@ impl Translator {
         Ok(out)
     }
 
-    /// One request; if the rows don't come back one per line, split and retry.
+    /// One request, trying each endpoint in turn; if the rows don't come back
+    /// one per line, split and retry.
     fn google_batch<'a>(
         &'a self,
         lines: &'a [String],
         target: &'a str,
     ) -> futures_util::future::BoxFuture<'a, Result<Vec<String>>> {
         Box::pin(async move {
-            let response = self
-                .client
-                .post("https://translate.googleapis.com/translate_a/single")
-                .query(&[("client", "gtx"), ("sl", "ja"), ("tl", target), ("dt", "t")])
-                .form(&[("q", lines.join("\n"))])
-                .send()
-                .await
-                .context("contacting Google Translate")?;
-            match response.status().as_u16() {
-                200 => {}
-                429 => bail!("Google Translate is rate-limiting requests"),
-                code => bail!("Google Translate answered {code}"),
+            let mut failures: Vec<String> = Vec::new();
+            for endpoint in GOOGLE_ENDPOINTS {
+                let response = match self
+                    .client
+                    .post(endpoint)
+                    .query(&[("sl", "ja"), ("tl", target)])
+                    .form(&[("q", lines.join("\n"))])
+                    .send()
+                    .await
+                {
+                    Ok(response) => response,
+                    Err(err) => {
+                        failures.push(format!("could not contact Google Translate ({err})"));
+                        continue;
+                    }
+                };
+                if response.status().as_u16() != 200 {
+                    failures.push(match response.status().as_u16() {
+                        429 => "Google Translate is rate-limiting requests".to_string(),
+                        code => format!("Google Translate answered {code}"),
+                    });
+                    continue;
+                }
+                let body: Value = match response.json().await {
+                    Ok(body) => body,
+                    Err(err) => {
+                        failures.push(format!("reading Google Translate's answer failed ({err})"));
+                        continue;
+                    }
+                };
+                let text = match google_text(&body) {
+                    Ok(text) => text,
+                    Err(err) => {
+                        failures.push(format!("{err:#}"));
+                        continue;
+                    }
+                };
+                let rows: Vec<String> = text.split('\n').map(|row| row.trim().to_string()).collect();
+                if rows.len() == lines.len() {
+                    return Ok(rows);
+                }
+                if lines.len() == 1 {
+                    return Ok(vec![rows.join(" ")]);
+                }
+                let (left, right) = lines.split_at(lines.len() / 2);
+                let mut out = self.google_batch(left, target).await?;
+                out.extend(self.google_batch(right, target).await?);
+                return Ok(out);
             }
-            let body: Value = response.json().await.context("reading Google Translate's answer")?;
-            let text: String = body[0]
-                .as_array()
-                .context("unexpected Google Translate answer")?
-                .iter()
-                .filter_map(|segment| segment[0].as_str())
-                .collect();
-            let rows: Vec<String> = text.split('\n').map(|row| row.trim().to_string()).collect();
-            if rows.len() == lines.len() {
-                return Ok(rows);
+            if failures.windows(2).all(|pair| pair[0] == pair[1]) {
+                failures.truncate(1);
             }
-            if lines.len() == 1 {
-                return Ok(vec![rows.join(" ")]);
-            }
-            let (left, right) = lines.split_at(lines.len() / 2);
-            let mut out = self.google_batch(left, target).await?;
-            out.extend(self.google_batch(right, target).await?);
-            Ok(out)
+            bail!("{}", failures.join("; "))
         })
     }
 
@@ -231,6 +270,21 @@ impl Translator {
         }
         Ok(out)
     }
+}
+
+/// The translated text in Google's answers. Its web page's endpoint sends
+/// `[[["text", ...], ...], ...]`; Chrome's endpoint sends `["text"]`.
+fn google_text(body: &Value) -> Result<String> {
+    if let Some(segments) = body.get(0).and_then(Value::as_array) {
+        return Ok(segments.iter().filter_map(|segment| segment[0].as_str()).collect());
+    }
+    if let Some(parts) = body.as_array() {
+        let texts: Vec<&str> = parts.iter().filter_map(Value::as_str).collect();
+        if !texts.is_empty() {
+            return Ok(texts.join("\n"));
+        }
+    }
+    bail!("unexpected Google Translate answer")
 }
 
 /// 500000 → "500,000".

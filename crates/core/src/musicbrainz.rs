@@ -1,7 +1,8 @@
-//! Which artists are Japanese: MusicBrainz (the open music database) records
-//! each artist's country. The Music page shows Japanese music only, and
-//! many Japanese artists have Latin names (YOASOBI, tricot), so a name
-//! alone can't tell.
+//! Which artists are foreign: MusicBrainz (the open music database) records
+//! each artist's country. The Music page shows Japanese music only; many
+//! Japanese artists have Latin names (YOASOBI, tricot) and many aren't in
+//! MusicBrainz, so only artists it places in another country (and in no
+//! case in Japan) are taken out; those it doesn't know stay.
 //!
 //! MusicBrainz asks for at most one request a second: requests here wait
 //! their turn, and one asks about many names at once.
@@ -13,8 +14,9 @@ use anyhow::{bail, Context, Result};
 use serde_json::Value;
 
 const API: &str = "https://musicbrainz.org/ws/2/artist";
-/// Names asked about in one request.
-const PER_REQUEST: usize = 20;
+/// Names asked about in one request (few: a name matches many artists, and
+/// one answer holds at most 100).
+const PER_REQUEST: usize = 10;
 /// Time between requests (MusicBrainz's limit is one a second).
 const SPACING: Duration = Duration::from_millis(1100);
 /// Tries per request while MusicBrainz is busy.
@@ -26,23 +28,6 @@ pub struct MusicBrainz {
     last: tokio::sync::Mutex<Option<Instant>>,
 }
 
-/// The artists known to be Japanese (see `is_japanese`).
-#[derive(Debug, Clone, Default)]
-pub struct JapaneseArtists {
-    keys: HashSet<String>,
-}
-
-impl JapaneseArtists {
-    /// Japanese: written in kana or kanji, or (any of the artists, for
-    /// "A, B & C" or "A feat. B") placed in Japan by MusicBrainz.
-    pub fn is_japanese(&self, artist: &str) -> bool {
-        if written_in_japanese(artist) {
-            return true;
-        }
-        artist_parts(artist).iter().any(|part| self.keys.contains(&key(part)))
-    }
-}
-
 impl MusicBrainz {
     pub fn new() -> Result<Self> {
         let client = reqwest::Client::builder()
@@ -52,19 +37,24 @@ impl MusicBrainz {
         Ok(Self { client, last: tokio::sync::Mutex::new(None) })
     }
 
-    /// Which of `artists` are Japanese. Names in kana/kanji pass without
-    /// asking; the rest are looked up (their names and aliases, country JP).
-    pub async fn japanese(&self, artists: &[String]) -> Result<JapaneseArtists> {
+    /// Which of `artists` are foreign: MusicBrainz has an artist of that
+    /// name (or alias) from another country, and none from Japan. A credit
+    /// ("A feat. B") goes by its lead artist; names in kana/kanji aren't
+    /// asked about. The answer holds the credits as given.
+    pub async fn foreign(&self, artists: &[String]) -> Result<Vec<String>> {
+        let lead = |artist: &str| artist_parts(artist).into_iter().next().unwrap_or_default();
         let mut names: Vec<String> = Vec::new();
         for artist in artists {
-            for part in artist_parts(artist) {
-                if !written_in_japanese(&part) && !part.is_empty() && !names.iter().any(|n| key(n) == key(&part)) {
-                    names.push(part);
-                }
+            let name = lead(artist);
+            if !written_in_japanese(&name) && !name.is_empty() && !names.iter().any(|n| key(n) == key(&name)) {
+                names.push(name);
             }
         }
-        let mut found = JapaneseArtists::default();
+        // Per name asked: seen from Japan, seen from elsewhere.
+        let mut japan: HashSet<String> = HashSet::new();
+        let mut elsewhere: HashSet<String> = HashSet::new();
         for chunk in names.chunks(PER_REQUEST) {
+            let wanted: HashSet<String> = chunk.iter().map(|n| key(n)).collect();
             let terms: Vec<String> = chunk
                 .iter()
                 .flat_map(|name| {
@@ -72,14 +62,26 @@ impl MusicBrainz {
                     [format!("artist:{quoted}"), format!("alias:{quoted}")]
                 })
                 .collect();
-            let query = format!("({}) AND country:JP", terms.join(" OR "));
-            for artist in self.search(&query).await? {
+            for artist in self.search(&terms.join(" OR ")).await? {
+                let country = artist.get("country").and_then(Value::as_str).unwrap_or("");
+                let area = artist.pointer("/area/name").and_then(Value::as_str).unwrap_or("");
                 for name in names_of(&artist) {
-                    found.keys.insert(key(&name));
+                    let k = key(&name);
+                    if !wanted.contains(&k) {
+                        continue;
+                    }
+                    if country == "JP" || area == "Japan" {
+                        japan.insert(k);
+                    } else if !country.is_empty() {
+                        elsewhere.insert(k);
+                    }
                 }
             }
         }
-        Ok(found)
+        let is_foreign = |name: &str| elsewhere.contains(&key(name)) && !japan.contains(&key(name));
+        let mut out: Vec<String> = artists.iter().filter(|a| is_foreign(&lead(a))).cloned().collect();
+        out.dedup();
+        Ok(out)
     }
 
     /// One search, after its turn (retried, waiting longer each time, while
@@ -163,16 +165,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn splits_credits_and_reads_scripts() {
+    fn splits_credits() {
         assert_eq!(artist_parts("YOASOBI feat. Ado & tricot"), vec!["YOASOBI", "Ado", "tricot"]);
+    }
+
+    #[test]
+    fn reads_scripts() {
         assert!(written_in_japanese("米津玄師"));
+        assert!(written_in_japanese("あいみょん"));
         assert!(!written_in_japanese("tricot"));
-        let mut known = JapaneseArtists::default();
-        known.keys.insert(key("tricot"));
-        assert!(known.is_japanese("tricot"));
-        assert!(known.is_japanese("Someone, tricot"));
-        assert!(known.is_japanese("あいみょん"));
-        assert!(!known.is_japanese("Ariana Grande"));
+        assert_eq!(key("Mrs. GREEN APPLE"), "mrsgreenapple");
     }
 
     #[test]

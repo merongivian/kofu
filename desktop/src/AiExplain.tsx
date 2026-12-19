@@ -21,7 +21,7 @@ export type AiChoice = { name: string; model: string };
 
 /** What to ask about: the text, where it comes from, and what came before
  * it (the asked line marked >>> <<<, nothing after it). */
-export type AskInput = { kind: "manga" | "video"; title: string; part: string; text: string; context: string[] };
+export type AskInput = { kind: "manga" | "video" | "song"; title: string; part: string; text: string; context: string[] };
 
 type ExplainEvent = { request: string; kind: "start" | "text" | "failed"; provider?: string; model?: string; text?: string; error?: string };
 

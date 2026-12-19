@@ -248,6 +248,9 @@ function StudyPreview({
 type Props = {
   onError: (message: string | null) => void;
   onNotice: (message: string | null) => void;
+  /** While studying a deck (the app hides its top-left button: the study
+   * screen's own ‹ is in that spot). */
+  onBackChange?: (back: (() => void) | null) => void;
 };
 
 function formatTime(seconds?: number | null): string {
@@ -316,9 +319,12 @@ function CardRow({
 
   return (
     <article className="mined-card">
-      <div className="mined-shot">
-        {image ? <img src={image} alt="" /> : <span>{card.image ? "…" : "no image"}</span>}
-      </div>
+      {/* Song cards have no picture (the cover shows on the song's deck). */}
+      {!card.show?.song && (
+        <div className="mined-shot">
+          {image ? <img src={image} alt="" /> : <span>{card.image ? "…" : "no image"}</span>}
+        </div>
+      )}
       <div className="mined-body">
         {card.word && (
           <div className="mined-word">
@@ -446,12 +452,23 @@ const episodeLabel = (season: number | null, episode: EpisodeGroup) =>
 /** Every card of a show, in order (episode by episode; a film's own). */
 const cardsOf = (group: ShowGroup) =>
   group.movie ? group.cards : group.seasons.flatMap((season) => season.episodes.flatMap((episode) => episode.cards));
-/** A group's picture: the one of its card added last (that has one). */
-const latestPicture = (cards: MinedCard[]) =>
-  cards.filter((card) => card.image).reduce<MinedCard | null>((latest, card) => (!latest || card.created_at > latest.created_at ? card : latest), null)
-    ?.image ?? null;
-/** A manga's cards: no video time and no audio. */
-const isManga = (group: ShowGroup) => cardsOf(group).every((card) => card.start == null && !card.audio);
+/** A group's picture: the deck's own when its cards have one (a song's
+ * artist photo for the artist, its cover for the song: `level`), else the
+ * picture of its card added last (that has one). */
+const latestPicture = (cards: MinedCard[], level: "show" | "episode" = "show") => {
+  const pictureOf = (card: MinedCard) =>
+    (level === "show" ? card.show?.picture : card.show?.episode_picture) ?? card.image ?? null;
+  const latest = cards
+    .filter(pictureOf)
+    .reduce<MinedCard | null>((last, card) => (!last || card.created_at > last.created_at ? card : last), null);
+  return latest ? pictureOf(latest) : null;
+};
+/** A manga's cards: no video time and no audio (songs aren't manga). */
+const isManga = (group: ShowGroup) => cardsOf(group).every((card) => card.start == null && !card.audio && !card.show?.song);
+/** An artist's deck: cards mined from songs (Now Playing's lyrics). */
+const isMusic = (group: ShowGroup) => cardsOf(group).some((card) => card.show?.song);
+/** Which filter a deck falls under. */
+const deckKind = (group: ShowGroup) => (isMusic(group) ? "music" : isManga(group) ? "manga" : "video");
 
 /**
  * The cards as a list to drill into: shows, manga and films; then seasons
@@ -464,9 +481,11 @@ function CardBrowser({
   onChanged,
   onError,
   onNotice,
+  onBackChange,
 }: {
   groups: ShowGroup[];
   row: (card: MinedCard) => React.ReactNode;
+  onBackChange?: (back: (() => void) | null) => void;
   /** A deck was renamed or deleted: the cards again. */
   onChanged: () => Promise<void>;
   onError: (message: string) => void;
@@ -521,10 +540,10 @@ function CardBrowser({
     }
   };
   /** Which decks to list: all, from videos (series and films), or manga. */
-  const [kind, setKind] = useState<"all" | "video" | "manga">("all");
+  const [kind, setKind] = useState<"all" | "video" | "manga" | "music">("all");
   // Alphabetical, like Anki's decks (numbers in order: "Vol. 2" before
   // "Vol. 10").
-  const groups = (kind === "all" ? all : all.filter((g) => (kind === "manga") === isManga(g)))
+  const groups = (kind === "all" ? all : all.filter((g) => deckKind(g) === kind))
     .slice()
     .sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: "base" }));
   /** Which way the last move went (the new level slides in from there). */
@@ -549,17 +568,32 @@ function CardBrowser({
     else if ("season" in path && manySeasons) go({ show: path.show }, "out");
     else go({}, "out");
   };
+  /** Leave the study screen (the cards may have new schedules). */
+  const closeStudy = () => {
+    setStudy(null);
+    void onChanged();
+  };
+  // Tell the app while the study screen is open: its ‹ is where the app's
+  // top-left button is (iPhone), so that one hides. A deck's ‹ is lower
+  // down, beside its name, so the button stays there.
+  const backRef = useRef<() => void>(closeStudy);
+  backRef.current = closeStudy;
+  const studying = !!study;
+  useEffect(() => {
+    onBackChange?.(studying ? () => backRef.current() : null);
+  }, [studying, onBackChange]);
+  useEffect(() => () => onBackChange?.(null), [onBackChange]);
 
   // What this level lists.
   let level: React.ReactNode;
   // Each show, manga, season, episode or chapter is a deck (as in Anki).
-  let title = kind === "video" ? "Video decks" : kind === "manga" ? "Manga decks" : "All decks";
+  let title = kind === "video" ? "Video decks" : kind === "manga" ? "Manga decks" : kind === "music" ? "Music decks" : "All decks";
   if (!group) {
     level = groups.map((g) => (
       <BrowserRow
         key={showKey(g)}
         title={g.title}
-        detail={g.movie ? "Film" : isManga(g) ? "Manga" : "Series"}
+        detail={g.movie ? "Film" : isMusic(g) ? "Artist" : isManga(g) ? "Manga" : "Series"}
         {...(g.movie
           ? { counts: deckCounts(g.cards) }
           : { count: g.seasons.reduce((sum, s) => sum + s.episodes.length, 0) })}
@@ -592,7 +626,7 @@ function CardBrowser({
         key={e.key}
         title={episodeLabel(season.season, e)}
         counts={deckCounts(e.cards)}
-        picture={latestPicture(e.cards)}
+        picture={latestPicture(e.cards, "episode")}
         onClick={() =>
           startStudy(
             e.cards,
@@ -629,6 +663,7 @@ function CardBrowser({
             <option value="all">All decks</option>
             <option value="video">Video</option>
             <option value="manga">Manga</option>
+            <option value="music">Music</option>
           </select>
         )}
         {!group && (
@@ -652,10 +687,7 @@ function CardBrowser({
           go(study.path, "in");
           setStudy(null);
         }}
-        onBack={() => {
-          setStudy(null);
-          void onChanged();
-        }}
+        onBack={closeStudy}
         onError={onError}
       />
     )}
@@ -838,7 +870,7 @@ function BrowserRow({
   );
 }
 
-export default function MiningPage({ onError, onNotice }: Props) {
+export default function MiningPage({ onError, onNotice, onBackChange }: Props) {
   const [cards, setCards] = useState<MinedCard[]>([]);
   const [exporting, setExporting] = useState(false);
   /** Which kinds of dictionaries are installed, to say what cards will lack. */
@@ -948,6 +980,7 @@ export default function MiningPage({ onError, onNotice }: Props) {
         )}
         {cards.length > 0 && (
           <CardBrowser
+            onBackChange={onBackChange}
             groups={groups}
             row={(card) => (
               <CardRow key={card.id} card={card} coverage={coverage} onSave={save} onDelete={remove} onError={onError} />

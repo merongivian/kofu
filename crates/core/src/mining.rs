@@ -250,7 +250,7 @@ pub struct LineSelection {
 
 /// The show (or movie) a card was mined from, as the player or streaming
 /// site knew it.
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 pub struct ShowRef {
     pub title: String,
     #[serde(default)]
@@ -261,6 +261,17 @@ pub struct ShowRef {
     pub episode_title: Option<String>,
     #[serde(default)]
     pub movie: bool,
+    /// A song's card: the artist is the "show", the song its "episode";
+    /// such cards have no picture of their own.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub song: bool,
+    /// The show's picture in the deck list (a song's artist photo): a file
+    /// in the media directory, shared by its cards.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub picture: Option<String>,
+    /// The episode's picture there (a song's album cover), likewise.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub episode_picture: Option<String>,
 }
 
 /// Mine a line from the in-app player: screenshot and audio are cut straight

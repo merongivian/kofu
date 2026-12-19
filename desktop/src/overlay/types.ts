@@ -32,6 +32,11 @@ export type ShowRef = {
   episode?: number | null;
   episode_title?: string | null;
   movie?: boolean;
+  /** A song's card: artist → song; no picture of its own. */
+  song?: boolean;
+  /** The deck list's pictures (media files): a song's artist photo, its cover. */
+  picture?: string | null;
+  episode_picture?: string | null;
 };
 
 /** A screenshot or audio clip captured on the page, base64-encoded. */

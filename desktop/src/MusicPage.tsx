@@ -1,5 +1,7 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { createContext, useCallback, useContext, useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import NowPlaying from "./NowPlaying";
+import { NextIcon, PauseIcon, PlayIcon, PreviousIcon } from "./MusicIcons";
 
 // ------------------------------------------------------------------ types --
 
@@ -23,18 +25,22 @@ type Track = {
   duration: number | null;
   number: number | null;
   artist: string;
+  /** The artist's page, when known (else found by name). */
+  artist_id: string | null;
   album: string | null;
   /** Its album's page, when known (else found by name). */
   album_id: string | null;
   cover: string | null;
   video_id: string;
 };
-type Playlist = { id: string; title: string; cover: string | null; tracks: number | null };
+/** `japan`: one of YouTube Music's Japan playlists (no foreign check). */
+type Playlist = { id: string; title: string; cover: string | null; tracks: number | null; japan: boolean };
 type Playlists = { curated: Playlist[]; moods: Playlist[] };
-type PlaylistPage = { playlist: Playlist; description: string | null; tracks: Track[] };
+/** `artist`: a mix's or radio's artist (their page opens from the header). */
+type PlaylistPage = { playlist: Playlist; description: string | null; tracks: Track[]; artist: Artist | null };
 type Found = { artists: Artist[]; albums: Album[]; tracks: Track[] };
-/** The home's rows: Japan's charts. */
-type Home = { artists: Artist[]; albums: Album[]; new_releases: Album[] };
+/** The home's album rows (Japan's chart, those on YouTube Music). */
+type HomeAlbums = { albums: Album[]; new_releases: Album[] };
 type ArtistPage = { artist: Artist; top: Track[]; albums: Album[]; singles: Album[] };
 type AlbumPage = { album: Album; tracks: Track[] };
 
@@ -51,10 +57,12 @@ type YtStream = {
 
 /** Where the page is: search, an artist, an album (a stack, for back). */
 type View =
-  | { kind: "artist"; id: string }
+  /** `name`: to find them by name if this page doesn't open (a channel). */
+  | { kind: "artist"; id: string; name?: string }
   | { kind: "album"; id: string; play?: number }
-  /** A YouTube Music playlist ("VL…") or an artist's radio ("radio:<id>"). */
-  | { kind: "playlist"; id: string; autoPlay?: boolean };
+  /** A YouTube Music playlist ("VL…"), an artist's radio or mix ("radio:<id>",
+   * "mix:<id>"); `japan`: one of its Japan playlists (no foreign check). */
+  | { kind: "playlist"; id: string; autoPlay?: boolean; japan?: boolean };
 
 /** What's playing. */
 type Playing = {
@@ -62,6 +70,10 @@ type Playing = {
   /** The album's tracks: the next one plays after it. */
   queue: Track[];
   url: string | null;
+  /** The audio's format (for the log when it doesn't load). */
+  mime?: string;
+  /** Asked for a fresh address once already (after the audio didn't load). */
+  retried?: boolean;
   /** "connecting" while its audio is found; "failed" when it can't play. */
   status: "connecting" | "ready" | "failed";
   /** Why it failed. */
@@ -93,6 +105,28 @@ function rememberArtist(artist: Artist) {
     localStorage.setItem(RECENT_KEY, JSON.stringify(list));
   } catch {
     // Private mode: nothing remembered.
+  }
+}
+
+/** Opens a song's artist's page (the player and mix/radio headers use it,
+ * wherever they are). */
+const OpenArtist = createContext<(track: Track) => void>(() => {});
+
+/** Today, "YYYY-MM-DD" (the day's playlists and mixes). */
+function today(): string {
+  return new Date().toISOString().slice(0, 10);
+}
+
+/** `items` without those whose artist MusicBrainz places abroad (asked in
+ * the background: the list shows first, foreign ones go when it answers). */
+async function dropForeign<T>(items: T[], artistOf: (item: T) => string): Promise<T[]> {
+  const names = [...new Set(items.map(artistOf).filter(Boolean))];
+  if (names.length === 0) return items;
+  try {
+    const foreign = new Set(await invoke<string[]>("music_foreign_artists", { names }));
+    return foreign.size ? items.filter((item) => !foreign.has(artistOf(item))) : items;
+  } catch {
+    return items;
   }
 }
 
@@ -134,20 +168,60 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
   const [found, setFound] = useState<Found | null>(null);
   const [searching, setSearching] = useState(false);
   const [recent, setRecent] = useState<Artist[]>(readRecent);
-  const [home, setHome] = useState<Home | null>(null);
+  const [homeArtists, setHomeArtists] = useState<Artist[] | null>(null);
+  const [homeAlbums, setHomeAlbums] = useState<HomeAlbums | null>(null);
   const [lists, setLists] = useState<Playlists | null>(null);
   const [homeError, setHomeError] = useState<string | null>(null);
 
-  // The home's rows (Japan's charts), fresh each time Music opens.
+  // The home's rows, fresh each time Music opens, each shown as soon as it's
+  // in (foreign artists taken out when the background check answers).
   useEffect(() => {
-    const today = new Date().toISOString().slice(0, 10);
-    invoke<Home>("music_home", { today })
-      .then(setHome)
+    invoke<Artist[]>("music_home_artists", { today: today() })
+      .then(async (artists) => {
+        setHomeArtists(artists);
+        setHomeArtists(await dropForeign(artists, (a) => a.name));
+      })
       .catch((err) => setHomeError(String(err)));
-    invoke<Playlists>("music_playlists")
-      .then(setLists)
+    invoke<HomeAlbums>("music_home_albums", { today: today() })
+      .then(async (rows) => {
+        setHomeAlbums(rows);
+        const [albums, newReleases] = await Promise.all([
+          dropForeign(rows.albums, (a) => a.artist),
+          dropForeign(rows.new_releases, (a) => a.artist),
+        ]);
+        setHomeAlbums({ albums, new_releases: newReleases });
+      })
+      .catch(() => setHomeAlbums({ albums: [], new_releases: [] }));
+    invoke<Playlists>("music_playlists", { today: today() })
+      .then((found) => setLists((current) => ({ curated: found.curated, moods: current?.moods ?? [] })))
+      .catch(() => {});
+    // Moods come in later (a dozen searches).
+    invoke<Playlist[]>("music_moods", { today: today() })
+      .then((moods) => setLists((current) => ({ curated: current?.curated ?? [], moods })))
       .catch(() => {});
   }, []);
+
+  /** A song's artist's page (found by name when the list didn't name it). */
+  const openArtist = useCallback(
+    async (track: Track) => {
+      onShow?.();
+      try {
+        const id = track.artist_id ?? (await invoke<string>("music_find_artist", { name: track.artist }));
+        setStack((current) => {
+          const top = current[current.length - 1];
+          // Already on their page.
+          if (top?.kind === "artist" && top.id === id) return current;
+          scrolls.current.push(scroller()?.scrollTop ?? 0);
+          return [...current, { kind: "artist", id, name: track.artist }];
+        });
+        scroller()?.scrollTo({ top: 0 });
+      } catch (err) {
+        onError(String(err));
+      }
+    },
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    [onError, onShow],
+  );
 
   /** A song's album by its name (when its page isn't known). */
   const openAlbumByName = async (artist: string, title: string) => {
@@ -159,6 +233,10 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
     }
   };
   const [playing, setPlaying] = useState<Playing | null>(null);
+  /** Now Playing (the song full screen, with its lyrics) is open. */
+  const [nowOpen, setNowOpen] = useState(false);
+  /** Where a finger touched the player bar (a swipe up opens Now Playing). */
+  const swipeStart = useRef<number | null>(null);
   const [paused, setPaused] = useState(true);
   const [progress, setProgress] = useState(0);
   /** A song that hasn't started a while after asking (a slow connection). */
@@ -177,7 +255,17 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
     setSearching(true);
     const timer = window.setTimeout(() => {
       invoke<Found>("music_catalog_search", { query: words })
-        .then((result) => alive && setFound(result))
+        .then(async (result) => {
+          if (!alive) return;
+          setFound(result);
+          // Foreign artists out when the background check answers.
+          const [artists, albums, tracks] = await Promise.all([
+            dropForeign(result.artists, (a) => a.name),
+            dropForeign(result.albums, (a) => a.artist),
+            dropForeign(result.tracks, (t) => t.artist),
+          ]);
+          if (alive) setFound({ artists, albums, tracks });
+        })
         .catch((err) => alive && onError(String(err)))
         .finally(() => alive && setSearching(false));
     }, 350);
@@ -187,11 +275,24 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
     };
   }, [query, onError]);
 
+  /** Where each page in the stack was scrolled to (to come back to it). */
+  const scrolls = useRef<number[]>([]);
+  /** The app's scrolling area (the page itself doesn't scroll). */
+  const scroller = () => mainRef.current?.closest(".main") as HTMLElement | null;
   const go = (view: View) => {
+    const area = scroller();
+    scrolls.current.push(area?.scrollTop ?? 0);
     setStack((current) => [...current, view]);
-    mainRef.current?.scrollIntoView({ block: "start" });
+    // A new page starts at its very top (under the pinned header too).
+    area?.scrollTo({ top: 0 });
+    requestAnimationFrame(() => scroller()?.scrollTo({ top: 0 }));
   };
-  const back = useCallback(() => setStack((current) => current.slice(0, -1)), []);
+  const back = useCallback(() => {
+    const top = scrolls.current.pop() ?? 0;
+    setStack((current) => current.slice(0, -1));
+    // Back where it was on the page before (once it's shown again).
+    requestAnimationFrame(() => requestAnimationFrame(() => scroller()?.scrollTo({ top })));
+  }, []);
   const view = stack[stack.length - 1];
 
   // iPhone: the app's top-left button goes back while on an artist or album.
@@ -220,7 +321,7 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
         // Every song is YouTube Music's: it plays by its id.
         const yt = await invoke<YtStream>("music_youtube_stream", { videoId: track.video_id });
         if (run !== playRun.current) return;
-        setPlaying({ track, queue, url: yt.url, status: "ready" });
+        setPlaying({ track, queue, url: yt.url, mime: yt.mime, status: "ready" });
       } catch (err) {
         invoke("music_note", { line: `youtube couldn't play "${track.artist} - ${track.title}": ${err}` }).catch(() => {});
         if (run !== playRun.current) return;
@@ -329,6 +430,7 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
   }, [playing]);
 
   return (
+    <OpenArtist.Provider value={openArtist}>
     <section ref={mainRef} className={`music-page${hidden ? " hidden" : ""}`}>
       {/* Kept while another section shows (hidden), so the page is as left. */}
       <div className="music-content" style={hidden ? { display: "none" } : undefined}>
@@ -337,6 +439,7 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
           key={`playlist-${view.id}`}
           id={view.id}
           autoPlay={!!view.autoPlay}
+          japan={!!view.japan}
           onError={onError}
           onBack={back}
           onPlay={play}
@@ -346,6 +449,7 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
         <ArtistView
           key={`artist-${view.id}`}
           id={view.id}
+          name={view.name}
           onBack={back}
           onError={onError}
           onAlbum={(album) => go({ kind: "album", id: album.id })}
@@ -395,24 +499,47 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
           {!query.trim() && (
             <>
               {homeError && <p className="music-error">Couldn't load the charts: {homeError}</p>}
-              {!home && !homeError && <HomeSkeleton />}
-              {home && home.artists.length > 0 && (
+              {recent.length > 0 && (
+                // Today's radio from each artist viewed lately (a different
+                // starting song each day, like a daily mix).
+                <Row title="Your mixes">
+                  {recent.slice(0, 8).map((artist) => (
+                    <PlaylistCard
+                      key={artist.id}
+                      list={{ id: `mix:${artist.id}`, title: `${artist.name} Mix`, cover: artist.picture, tracks: null, japan: false }}
+                      onOpen={() => go({ kind: "playlist", id: `mix:${artist.id}` })}
+                    />
+                  ))}
+                </Row>
+              )}
+              {!homeArtists && !homeError && <HomeSkeleton />}
+              {homeArtists && homeArtists.length > 0 && (
                 <Row title="Popular artists">
-                  {home.artists.map((artist) => (
+                  {homeArtists.map((artist) => (
                     <ArtistCircle key={artist.id} artist={artist} onOpen={() => go({ kind: "artist", id: artist.id })} />
                   ))}
                 </Row>
               )}
-              {home && home.albums.length > 0 && (
+              {homeArtists && !homeAlbums && (
+                <div className="music-block" aria-busy="true">
+                  <h3 className="music-row-title">Popular albums & singles</h3>
+                  <div className="music-row">
+                    {Array.from({ length: 5 }, (_, i) => (
+                      <span key={i} className="music-cover music-skeleton music-shimmer" />
+                    ))}
+                  </div>
+                </div>
+              )}
+              {homeAlbums && homeAlbums.albums.length > 0 && (
                 <Row title="Popular albums & singles">
-                  {home.albums.map((album) => (
+                  {homeAlbums.albums.map((album) => (
                     <AlbumCard key={album.id} album={album} onOpen={() => go({ kind: "album", id: album.id })} />
                   ))}
                 </Row>
               )}
-              {home && home.new_releases.length > 0 && (
+              {homeAlbums && homeAlbums.new_releases.length > 0 && (
                 <Row title="New releases">
-                  {home.new_releases.map((album) => (
+                  {homeAlbums.new_releases.map((album) => (
                     <AlbumCard key={album.id} album={album} showDate onOpen={() => go({ kind: "album", id: album.id })} />
                   ))}
                 </Row>
@@ -420,14 +547,14 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
               {lists && lists.curated.length > 0 && (
                 <Row title="Playlists">
                   {lists.curated.map((list) => (
-                    <PlaylistCard key={list.id} list={list} onOpen={() => go({ kind: "playlist", id: list.id })} />
+                    <PlaylistCard key={list.id} list={list} onOpen={() => go({ kind: "playlist", id: list.id, japan: list.japan })} />
                   ))}
                 </Row>
               )}
               {lists && lists.moods.length > 0 && (
                 <Row title="Moods">
                   {lists.moods.map((list) => (
-                    <PlaylistCard key={list.id} list={list} onOpen={() => go({ kind: "playlist", id: list.id })} />
+                    <PlaylistCard key={list.id} list={list} onOpen={() => go({ kind: "playlist", id: list.id, japan: list.japan })} />
                   ))}
                 </Row>
               )}
@@ -471,23 +598,29 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
       </div>
 
       {playing && (
-        <div className={`music-player${paused ? "" : " playing"}`}>
+        // Tapping or swiping up the bar (not its buttons) opens Now Playing;
+        // the grabber on its top says so.
+        <div
+          className={`music-player${paused ? "" : " playing"}`}
+          role="button"
+          tabIndex={0}
+          aria-label="Open Now Playing"
+          onClick={() => setNowOpen(true)}
+          onKeyDown={(event) => event.key === "Enter" && setNowOpen(true)}
+          // Swiping it up opens Now Playing too (as its grabber suggests).
+          onTouchStart={(event) => {
+            swipeStart.current = event.touches[0]?.clientY ?? null;
+          }}
+          onTouchEnd={(event) => {
+            const start = swipeStart.current;
+            swipeStart.current = null;
+            const end = event.changedTouches[0]?.clientY;
+            if (start != null && end != null && start - end > 30) setNowOpen(true);
+          }}
+        >
           <div className="music-player-bar" style={{ width: `${progress * 100}%` }} />
-          <button
-            className="music-player-art"
-            onClick={() => {
-              onShow?.();
-              const track = playing.track;
-              if (track.album_id) {
-                if (!(view?.kind === "album" && view.id === track.album_id)) go({ kind: "album", id: track.album_id });
-              } else if (track.album) {
-                openAlbumByName(track.artist, track.album);
-              }
-            }}
-            aria-label="Open the album"
-          >
-            {playing.track.cover ? <img src={playing.track.cover} alt="" /> : <span>♪</span>}
-          </button>
+          <span className="music-player-handle" aria-hidden="true" />
+          <span className="music-player-art">{playing.track.cover ? <img src={playing.track.cover} alt="" /> : <span>♪</span>}</span>
           <div className="music-player-text">
             <strong>{playing.track.title}</strong>
             <span className="muted">
@@ -502,18 +635,69 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
               )}
             </span>
           </div>
-          <button className="music-player-btn" onClick={togglePlay} aria-label={paused ? "Play" : "Pause"} disabled={!playing.url}>
-            {paused ? "▶" : "❚❚"}
+          <button
+            className="music-player-btn"
+            onClick={(event) => {
+              event.stopPropagation();
+              playPrevious();
+            }}
+            aria-label="Previous"
+          >
+            <PreviousIcon size={22} />
           </button>
           <button
             className="music-player-btn"
-            onClick={playNext}
+            onClick={(event) => {
+              event.stopPropagation();
+              togglePlay();
+            }}
+            aria-label={paused ? "Play" : "Pause"}
+            disabled={!playing.url}
+          >
+            {paused ? <PlayIcon size={24} /> : <PauseIcon size={24} />}
+          </button>
+          <button
+            className="music-player-btn"
+            onClick={(event) => {
+              event.stopPropagation();
+              playNext();
+            }}
             aria-label="Next"
             disabled={playing.queue.indexOf(playing.track) >= playing.queue.length - 1}
           >
-            ⏭
+            <NextIcon size={22} />
           </button>
         </div>
+      )}
+
+      {playing && nowOpen && (
+        <NowPlaying
+          track={playing.track}
+          audio={audioRef.current}
+          paused={paused}
+          status={playing.status}
+          reason={playing.reason}
+          hasNext={playing.queue.indexOf(playing.track) < playing.queue.length - 1}
+          onToggle={togglePlay}
+          onNext={playNext}
+          onPrevious={playPrevious}
+          onArtist={() => {
+            setNowOpen(false);
+            openArtist(playing.track);
+          }}
+          onAlbum={() => {
+            const track = playing.track;
+            setNowOpen(false);
+            onShow?.();
+            if (track.album_id) {
+              if (!(view?.kind === "album" && view.id === track.album_id)) go({ kind: "album", id: track.album_id });
+            } else if (track.album) {
+              openAlbumByName(track.artist, track.album);
+            }
+          }}
+          onClose={() => setNowOpen(false)}
+          onError={onError}
+        />
       )}
 
       {/* One player for every song: iOS lets an element that a tap started
@@ -530,9 +714,26 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
         onError={(event) => {
           const audio = event.currentTarget;
           const src = audio.getAttribute("src");
-          if (!src || src === SILENCE) return;
+          if (!src || src === SILENCE || !playing) return;
           const reason = `the audio didn't load (error ${audio.error?.code ?? "?"}${audio.error?.message ? `: ${audio.error.message}` : ""})`;
-          invoke("music_note", { line: `${playing?.track.artist} - ${playing?.track.title}: ${reason}` }).catch(() => {});
+          invoke("music_note", { line: `${playing.track.artist} - ${playing.track.title}: ${reason} [${playing.mime ?? "?"}]` }).catch(() => {});
+          // Once more with a fresh address (an old or refused one fails the
+          // same way), then say so.
+          if (!playing.retried) {
+            const { track } = playing;
+            const run = playRun.current;
+            setPlaying({ ...playing, url: null, status: "connecting", retried: true });
+            invoke<YtStream>("music_youtube_stream", { videoId: track.video_id })
+              .then((yt) => {
+                if (run !== playRun.current) return;
+                setPlaying((current) => (current && current.track === track ? { ...current, url: yt.url, mime: yt.mime, status: "ready" } : current));
+              })
+              .catch((err) => {
+                if (run !== playRun.current) return;
+                setPlaying((current) => (current && current.track === track ? { ...current, status: "failed", reason: String(err) } : current));
+              });
+            return;
+          }
           setPlaying((current) => (current ? { ...current, status: "failed", reason, url: null } : current));
         }}
         onTimeUpdate={(event) => {
@@ -541,6 +742,7 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
         }}
       />
     </section>
+    </OpenArtist.Provider>
   );
 }
 
@@ -596,6 +798,7 @@ function PlaylistCard({ list, onOpen }: { list: Playlist; onOpen: () => void }) 
 function PlaylistView({
   id,
   autoPlay,
+  japan,
   onError,
   onBack,
   onPlay,
@@ -603,6 +806,8 @@ function PlaylistView({
 }: {
   id: string;
   autoPlay: boolean;
+  /** One of YouTube Music's Japan playlists: no foreign check. */
+  japan: boolean;
   onError: (message: string) => void;
   onBack: () => void;
   onPlay: (track: Track, queue: Track[]) => void;
@@ -610,10 +815,19 @@ function PlaylistView({
 }) {
   const [page, setPage] = useState<PlaylistPage | null>(null);
   const started = useRef(false);
+  const openArtist = useContext(OpenArtist);
   useEffect(() => {
-    invoke<PlaylistPage>("music_playlist", { id })
+    let alive = true;
+    invoke<PlaylistPage>("music_playlist", { id, today: today() })
       .then((result) => {
+        if (!alive) return;
         setPage(result);
+        // Moods, radio, mixes: foreign songs out when the check answers.
+        if (!japan) {
+          dropForeign(result.tracks, (t) => t.artist).then((tracks) => {
+            if (alive && tracks.length !== result.tracks.length) setPage({ ...result, tracks });
+          });
+        }
         // An artist's radio starts as it opens.
         if (autoPlay && !started.current && result.tracks[0]) {
           started.current = true;
@@ -621,11 +835,16 @@ function PlaylistView({
         }
       })
       .catch((err) => onError(String(err)));
+    return () => {
+      alive = false;
+    };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [id]);
 
+  if (!page) return <PageSkeleton onBack={onBack} withCovers />;
+
   return (
-    <div className="music-album">
+    <div className="music-album music-fade-in">
       <div className="music-hero album">
         {page?.playlist.cover && <img className="music-hero-bg" src={page.playlist.cover} alt="" />}
         <button className="music-back" onClick={onBack}>
@@ -635,6 +854,14 @@ function PlaylistView({
           {page?.playlist.cover ? <img src={page.playlist.cover} alt="" /> : <span>{page?.playlist.title ?? "♪"}</span>}
         </span>
         <h2>{page?.playlist.title ?? " "}</h2>
+        {page?.artist && (
+          <button
+            className="music-artist-link"
+            onClick={() => page.artist && openArtist({ artist: page.artist.name, artist_id: page.artist.id } as Track)}
+          >
+            {page.artist.name} ›
+          </button>
+        )}
         {page?.description && <p className="muted music-description">{page.description}</p>}
         {page && page.tracks.length > 0 && (
           <button className="play music-play-all" onClick={() => onPlay(page.tracks[0], page.tracks)}>
@@ -642,8 +869,37 @@ function PlaylistView({
           </button>
         )}
       </div>
-      {!page && <p className="muted music-wait">Loading…</p>}
-      {page && <TrackList tracks={page.tracks} withCover playingId={playingId} onPick={(track) => onPlay(track, page.tracks)} />}
+      <TrackList tracks={page.tracks} withCover playingId={playingId} onPick={(track) => onPlay(track, page.tracks)} />
+    </div>
+  );
+}
+
+/** A page while it loads, laid out like the page (as music apps do): the
+ * cover (round for an artist), title, subtitle, play button and song
+ * rows, as shimmering grey shapes. */
+function PageSkeleton({ onBack, round, withCovers }: { onBack: () => void; round?: boolean; withCovers?: boolean }) {
+  return (
+    <div className="music-album" aria-busy="true" aria-label="Loading">
+      <div className="music-hero album">
+        <button className="music-back" onClick={onBack}>
+          ‹ Back
+        </button>
+        <span className={`${round ? "music-circle" : "music-cover"} big music-shimmer`} />
+        <span className="music-bone music-shimmer" style={{ width: "55%", height: 22, marginTop: 10 }} />
+        <span className="music-bone music-shimmer" style={{ width: "35%", height: 14 }} />
+        <span className="music-bone music-shimmer" style={{ width: 120, height: 40, borderRadius: 999, marginTop: 6 }} />
+      </div>
+      <ol className="music-songs">
+        {Array.from({ length: 8 }, (_, i) => (
+          <li key={i} className="music-song music-skeleton-row">
+            {withCovers ? <span className="music-song-art music-shimmer" /> : <span className="music-song-num" />}
+            <span className="music-song-text">
+              <span className="music-bone music-shimmer" style={{ width: `${70 - (i % 3) * 12}%`, height: 14 }} />
+              {withCovers && <span className="music-bone music-shimmer" style={{ width: `${40 - (i % 2) * 10}%`, height: 11 }} />}
+            </span>
+          </li>
+        ))}
+      </ol>
     </div>
   );
 }
@@ -656,7 +912,7 @@ function HomeSkeleton() {
         <h3 className="music-row-title">Popular artists</h3>
         <div className="music-row">
           {Array.from({ length: 6 }, (_, i) => (
-            <span key={i} className="music-circle music-skeleton" />
+            <span key={i} className="music-circle music-skeleton music-shimmer" />
           ))}
         </div>
       </div>
@@ -664,7 +920,7 @@ function HomeSkeleton() {
         <h3 className="music-row-title">Popular albums & singles</h3>
         <div className="music-row">
           {Array.from({ length: 5 }, (_, i) => (
-            <span key={i} className="music-cover music-skeleton" />
+            <span key={i} className="music-cover music-skeleton music-shimmer" />
           ))}
         </div>
       </div>
@@ -709,6 +965,7 @@ function TrackList({
 
 function ArtistView({
   id,
+  name,
   onBack,
   onError,
   onAlbum,
@@ -718,6 +975,8 @@ function ArtistView({
   playingId,
 }: {
   id: string;
+  /** Their name, to find their page by it if this one doesn't open. */
+  name?: string;
   onBack: () => void;
   onError: (message: string) => void;
   onAlbum: (album: Album) => void;
@@ -728,7 +987,24 @@ function ArtistView({
 }) {
   const [page, setPage] = useState<ArtistPage | null>(null);
   useEffect(() => {
-    invoke<ArtistPage>("music_artist", { id })
+    // A song's artist link can be a channel, not an artist's page (it fails
+    // or comes back empty): their page found by name instead.
+    const load = async () => {
+      const empty = (p: ArtistPage) => p.top.length + p.albums.length + p.singles.length === 0;
+      let result: ArtistPage | null = null;
+      try {
+        result = await invoke<ArtistPage>("music_artist", { id });
+      } catch (err) {
+        if (!name) throw err;
+      }
+      if ((!result || empty(result)) && name) {
+        const found = await invoke<string>("music_find_artist", { name });
+        if (found !== id) result = await invoke<ArtistPage>("music_artist", { id: found });
+      }
+      if (!result) throw new Error("couldn't open this artist");
+      return result;
+    };
+    load()
       .then((result) => {
         setPage(result);
         onSeen(result.artist);
@@ -740,8 +1016,10 @@ function ArtistView({
   const albums = page?.albums ?? [];
   const singles = page?.singles ?? [];
 
+  if (!page) return <PageSkeleton onBack={onBack} round withCovers />;
+
   return (
-    <div className="music-artist">
+    <div className="music-artist music-fade-in">
       <div className="music-hero">
         {page?.artist.picture && <img className="music-hero-bg" src={page.artist.picture} alt="" />}
         <button className="music-back" onClick={onBack}>
@@ -758,7 +1036,6 @@ function ArtistView({
         )}
       </div>
 
-      {!page && <p className="muted music-wait">Loading…</p>}
       {page && page.top.length > 0 && (
         <div className="music-block">
           <h3 className="music-row-title">Popular</h3>
@@ -825,8 +1102,9 @@ function AlbumView({
   }, [autoPlay, onPlay, page]);
 
   const album = page?.album;
+  if (!page) return <PageSkeleton onBack={onBack} />;
   return (
-    <div className="music-album">
+    <div className="music-album music-fade-in">
       <div className="music-hero album">
         {album?.cover && <img className="music-hero-bg" src={album.cover} alt="" />}
         <button className="music-back" onClick={onBack}>
@@ -859,7 +1137,6 @@ function AlbumView({
         )}
       </div>
 
-      {!page && <p className="muted music-wait">Loading…</p>}
       {page && (
         <TrackList
           tracks={page.tracks}

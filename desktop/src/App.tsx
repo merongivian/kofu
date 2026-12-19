@@ -276,12 +276,18 @@ export default function App() {
    * the top-left button is ‹ instead of ☰ on iPhone. */
   const [sectionBack, setSectionBack] = useState<(() => void) | null>(null);
   const onMusicBack = useCallback((back: (() => void) | null) => setSectionBack(() => back), []);
+  /** Studying a mining deck: the study screen's ‹ is where the top-left
+   * button is, so that one hides (iPhone; they'd overlap). */
+  const [miningBack, setMiningBack] = useState<(() => void) | null>(null);
+  const onMiningBack = useCallback((back: (() => void) | null) => setMiningBack(() => back), []);
   /** Music was opened once: it stays (its player plays on elsewhere). */
   const [musicOpened, setMusicOpened] = useState(false);
   useEffect(() => {
     if (section === "music") setMusicOpened(true);
   }, [section]);
   const [menuOpen, setMenuOpen] = useState(false);
+  const topBack = menuOpen ? null : section === "music" ? sectionBack : null;
+  const hideMenuButton = !menuOpen && section === "mining" && !!miningBack;
   const inputRef = useRef<HTMLInputElement>(null);
 
   const [addons, setAddons] = useState<InstalledAddon[]>([]);
@@ -1219,8 +1225,8 @@ export default function App() {
 
   return (
     <div className={`app${menuOpen ? " menu-open" : ""}`}>
-      {sectionBack && section === "music" && !menuOpen ? (
-        <button className="menu-btn" onClick={sectionBack} aria-label="Back">
+      {hideMenuButton ? null : topBack ? (
+        <button className="menu-btn" onClick={topBack} aria-label="Back">
           ‹
         </button>
       ) : (
@@ -1639,7 +1645,7 @@ export default function App() {
             onBackChange={onMusicBack}
           />
         )}
-        {section === "mining" && <MiningPage onError={setError} onNotice={setNotice} />}
+        {section === "mining" && <MiningPage onError={setError} onNotice={setNotice} onBackChange={onMiningBack} />}
 
         {section === "settings" && <SettingsPage onError={setError} onNotice={setNotice} />}
       </main>

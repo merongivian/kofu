@@ -6870,7 +6870,8 @@ kbd {
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 10px calc(12px + env(safe-area-inset-right, 0px)) calc(10px + env(safe-area-inset-bottom, 0px))
+  /* Low, half into the home indicator's zone (the controls stay clear of it). */
+  padding: 14px calc(12px + env(safe-area-inset-right, 0px)) calc(4px + env(safe-area-inset-bottom, 0px) * 0.5)
     calc(12px + env(safe-area-inset-left, 0px));
   background: color-mix(in srgb, var(--panel) 94%, transparent);
   backdrop-filter: blur(14px);
@@ -6979,18 +6980,60 @@ kbd {
   overflow-wrap: anywhere;
 }
 
-/* Loading rows: grey shapes, gently pulsing. */
+/* Loading: grey shapes laid out like the page, with a light sweeping
+   across them (as music apps do), then the page fades in. */
 .music-skeleton {
   flex: 0 0 auto;
-  animation: music-pulse 1.2s ease-in-out infinite alternate;
 }
 
-@keyframes music-pulse {
+.music-shimmer {
+  background: linear-gradient(
+    100deg,
+    var(--panel) 30%,
+    color-mix(in srgb, var(--panel) 75%, #fff) 50%,
+    var(--panel) 70%
+  );
+  background-size: 300% 100%;
+  animation: music-shimmer 1.4s ease-in-out infinite;
+}
+
+@keyframes music-shimmer {
   from {
-    opacity: 0.5;
+    background-position: 100% 0;
   }
   to {
-    opacity: 1;
+    background-position: 0 0;
+  }
+}
+
+/* A text line's placeholder. */
+.music-bone {
+  display: block;
+  border-radius: 6px;
+}
+
+.music-skeleton-row {
+  cursor: default;
+}
+
+.music-skeleton-row .music-song-text {
+  gap: 7px;
+}
+
+.music-fade-in {
+  animation: music-fade-in 0.25s ease-out;
+}
+
+@keyframes music-fade-in {
+  from {
+    opacity: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .music-shimmer,
+  .music-fade-in {
+    animation: none;
   }
 }
 
@@ -7010,4 +7053,384 @@ kbd {
   max-width: 520px;
   margin: 0;
   font-size: 13px;
+}
+
+/* A song's artist: opens their page (in lists and the player). */
+.music-artist-tap {
+  cursor: pointer;
+  color: var(--accent);
+}
+
+.music-artist-tap:hover,
+.music-artist-tap:active {
+  color: var(--text);
+  text-decoration: underline;
+}
+
+/* ------------------------------------------------------- now playing ---- */
+/* The song full screen, as music apps show it: the cover blurred behind,
+   the song, a thin seek bar, round controls, and the lyrics in big bold
+   lines (the one being sung bright, the others dimmed). */
+.now-playing {
+  position: fixed;
+  inset: 0;
+  z-index: 96;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px) 0 env(safe-area-inset-left, 0px);
+  background: #0b0d12;
+  color: #fff;
+  animation: now-up 0.32s cubic-bezier(0.2, 0.8, 0.2, 1);
+}
+
+@keyframes now-up {
+  from {
+    transform: translateY(100%);
+  }
+}
+
+.now-backdrop {
+  position: absolute;
+  inset: -60px;
+  width: calc(100% + 120px);
+  height: calc(100% + 120px);
+  object-fit: cover;
+  filter: blur(60px) saturate(1.4) brightness(0.45);
+  transform: scale(1.1);
+  z-index: 0;
+  pointer-events: none;
+}
+
+/* Above the blurred cover (the ⚙ sheet and toast keep their own fixed
+   place over everything). */
+.now-playing > :not(.now-backdrop):not(.now-dict):not(.now-sheet-backdrop):not(.now-toast) {
+  position: relative;
+  z-index: 1;
+}
+
+.now-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 10px 2px;
+}
+
+.now-close {
+  display: grid;
+  place-items: center;
+  width: 44px;
+  height: 44px;
+  border: 0;
+  background: none;
+  color: #fff;
+}
+
+.now-label {
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  opacity: 0.8;
+}
+
+.now-furigana {
+  padding: 6px 12px;
+  border: 1px solid rgba(255, 255, 255, 0.35);
+  border-radius: 999px;
+  background: none;
+  color: rgba(255, 255, 255, 0.75);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.now-furigana.on {
+  border-color: #fff;
+  background: #fff;
+  color: #0b0d12;
+}
+
+.now-song {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 22px 12px;
+}
+
+.now-cover {
+  flex: 0 0 76px;
+  width: 76px;
+  height: 76px;
+  overflow: hidden;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.1);
+  box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+  display: grid;
+  place-items: center;
+}
+
+.now-cover img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+}
+
+.now-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+}
+
+.now-title,
+.now-artist {
+  max-width: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.now-title {
+  color: #fff;
+  font-size: 21px;
+  font-weight: 800;
+}
+
+.now-artist {
+  color: rgba(255, 255, 255, 0.72);
+  font-size: 15px;
+  font-weight: 500;
+}
+
+/* A thin bar (thicker while dragged), white where it's been played. */
+.now-seek {
+  padding: 4px 22px 0;
+}
+
+.now-seek input {
+  -webkit-appearance: none;
+  appearance: none;
+  width: 100%;
+  height: 4px;
+  margin: 10px 0 6px;
+  border-radius: 999px;
+  background: linear-gradient(to right, #fff var(--pct, 0%), rgba(255, 255, 255, 0.25) var(--pct, 0%));
+  outline: none;
+}
+
+.now-seek input::-webkit-slider-thumb {
+  -webkit-appearance: none;
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: #fff;
+  box-shadow: 0 1px 4px rgba(0, 0, 0, 0.4);
+}
+
+.now-times {
+  display: flex;
+  justify-content: space-between;
+  color: rgba(255, 255, 255, 0.6);
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.now-controls {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: 34px;
+  padding: 6px 0 14px;
+}
+
+.now-controls button {
+  display: grid;
+  place-items: center;
+  width: 52px;
+  height: 52px;
+  border: 0;
+  border-radius: 50%;
+  background: none;
+  color: #fff;
+}
+
+.now-controls button:disabled {
+  opacity: 0.3;
+}
+
+.now-controls .now-play {
+  width: 68px;
+  height: 68px;
+  background: #fff;
+  color: #0b0d12;
+  box-shadow: 0 8px 24px rgba(0, 0, 0, 0.35);
+}
+
+.now-controls .now-play svg {
+  margin-left: 2px;
+}
+
+.now-status {
+  margin: -6px 22px 8px;
+  color: rgba(255, 255, 255, 0.7);
+  font-size: 13px;
+  text-align: center;
+}
+
+/* The lyrics: the video's subtitle list (.phone-panel and its rows). */
+.now-lyrics {
+  margin-top: 4px;
+}
+
+.now-lyrics-source {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 10px 16px 8px;
+  border-bottom: 1px solid var(--border);
+  color: var(--muted);
+  font-size: 11px;
+}
+
+.now-lyrics-source strong {
+  color: var(--text);
+  font-size: 13px;
+}
+
+/* The dictionary view's sentence: as the video list's lines. */
+.now-dict .subtitle-line {
+  font-size: 19px;
+  font-weight: 500;
+  line-height: 1.55;
+  color: var(--text);
+  -webkit-text-stroke: 0;
+  text-shadow: none;
+  text-align: left;
+}
+
+.now-dict.furigana .subtitle-line {
+  line-height: 2.35;
+}
+
+.now-dict .subtitle-line rt {
+  -webkit-text-stroke: 0;
+  color: var(--muted);
+  font-size: 0.5em;
+  line-height: 1;
+}
+
+.now-dict .sub-char.lit {
+  color: #fff;
+}
+
+.now-none {
+  margin: 24px 18px;
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.now-lyrics-wait {
+  display: flex;
+  flex-direction: column;
+  gap: 16px;
+  padding: 18px;
+}
+
+.now-lyrics-wait .music-shimmer {
+  background: linear-gradient(100deg, rgba(255, 255, 255, 0.08) 30%, rgba(255, 255, 255, 0.2) 50%, rgba(255, 255, 255, 0.08) 70%);
+  background-size: 300% 100%;
+}
+
+.now-translate-error {
+  margin: 0 16px 6px;
+  color: #ffc2cc;
+  font-size: 12px;
+}
+
+/* The ⚙ sheet over Now Playing (the video player's sheet). */
+.now-sheet-backdrop {
+  position: fixed;
+  z-index: 99;
+}
+
+
+
+
+.now-ai {
+  flex: 1;
+  min-height: 0;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 12px 14px calc(env(safe-area-inset-bottom, 0px) + 20px);
+}
+
+.now-toast {
+  position: fixed;
+  left: 16px;
+  right: 16px;
+  bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
+  z-index: 99;
+  padding: 10px 14px;
+  border-radius: 12px;
+  background: rgba(17, 22, 31, 0.96);
+  border: 1px solid var(--border);
+  color: var(--text);
+  font-size: 13px;
+  text-align: center;
+}
+
+.now-toast.error {
+  border-color: var(--err);
+  color: #ffc2cc;
+}
+
+/* The definitions cover the whole screen (the usual page look). */
+.now-dict {
+  position: fixed;
+  padding-top: env(safe-area-inset-top, 0px);
+  z-index: 97;
+  color: var(--text);
+}
+
+
+/* ------------------------------------------------- mini player ------- */
+/* The bar opens Now Playing when tapped or swiped up: the grabber on top
+   says so. */
+.music-player {
+  cursor: pointer;
+}
+
+.music-player-art {
+  display: grid;
+  place-items: center;
+}
+
+.music-player-btn {
+  display: grid;
+  place-items: center;
+}
+
+.music-player-handle {
+  /* The grabber iOS puts on what can be pulled up: swipe up (or tap). */
+  position: absolute;
+  top: 5px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 38px;
+  height: 5px;
+  border-radius: 999px;
+  background: color-mix(in srgb, var(--text) 45%, transparent);
+  pointer-events: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .now-playing {
+    animation: none;
+  }
 }

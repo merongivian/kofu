@@ -24,7 +24,7 @@ const WEB_REMIX_UA: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:140.0) 
 /// The Vision Pro client: direct (unciphered) stream URLs, no PoToken.
 const VISIONOS_VERSION: &str = "1.02";
 const VISIONOS_ID: &str = "101";
-const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
+pub const VISIONOS_UA: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 15_7_3) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/26.0 Safari/605.1.15";
 
 /// YouTube Music search's "Songs" filter: official audio tracks only (no
 /// fan videos, live clips or unrelated uploads).
@@ -46,6 +46,9 @@ pub struct YtTrack {
     pub video_id: String,
     pub title: String,
     pub artist: String,
+    /// The artist's page ("UC…"), when the list names it.
+    #[serde(default)]
+    pub artist_id: Option<String>,
     pub album: Option<String>,
     /// Seconds.
     pub duration: Option<u32>,
@@ -324,6 +327,9 @@ impl YouTubeMusic {
             if song.artist.is_empty() {
                 song.artist = name.clone();
             }
+            if song.artist_id.is_none() {
+                song.artist_id = Some(id.to_string());
+            }
         }
         // Albums, singles and EPs: carousels, told apart by their titles.
         let mut carousels = Vec::new();
@@ -375,6 +381,9 @@ impl YouTubeMusic {
         for track in &mut tracks {
             if track.artist.is_empty() {
                 track.artist = artist.clone();
+            }
+            if track.artist_id.is_none() {
+                track.artist_id = artist_id.clone();
             }
             if track.album.is_none() {
                 track.album = Some(album.title.clone());
@@ -434,6 +443,31 @@ impl YouTubeMusic {
         Ok(artists.iter().find(|a| squash(&a.name) == wanted).or_else(|| artists.first()).cloned())
     }
 
+    /// A song's lyrics as YouTube Music shows them (untimed), and who
+    /// provides them ("LyricFind", "Musixmatch"); none when it has none.
+    pub async fn lyrics(&self, video_id: &str) -> Result<Option<(String, String)>> {
+        let next = self.up_next(video_id).await?;
+        let mut tabs = Vec::new();
+        find_all(&next, "tabRenderer", &mut tabs);
+        let Some(id) = tabs.iter().find_map(|t| {
+            t.pointer("/endpoint/browseEndpoint/browseId").and_then(Value::as_str).filter(|id| id.starts_with("MPLY"))
+        }) else {
+            return Ok(None);
+        };
+        let page = self.browse(id, None, None).await?;
+        let mut shelves = Vec::new();
+        find_all(&page, "musicDescriptionShelfRenderer", &mut shelves);
+        let Some(shelf) = shelves.first() else { return Ok(None) };
+        let text = shelf.get("description").map(run_text).unwrap_or_default();
+        if text.trim().is_empty() {
+            return Ok(None);
+        }
+        // "提供元: LyricFind" → "LyricFind".
+        let footer = shelf.get("footer").map(run_text).unwrap_or_default();
+        let provider = footer.rsplit([':', '：']).next().unwrap_or("").trim().to_string();
+        Ok(Some((text, provider)))
+    }
+
     /// The songs YouTube Music plays after `video_id` (its radio).
     pub async fn radio(&self, video_id: &str) -> Result<Vec<YtTrack>> {
         let answer = self.up_next(video_id).await?;
@@ -450,9 +484,16 @@ impl YouTubeMusic {
                     .and_then(Value::as_str)
                     .unwrap_or_default()
                     .to_string();
+                let artist_id = item
+                    .pointer("/shortBylineText/runs/0/navigationEndpoint/browseEndpoint/browseId")
+                    .or_else(|| item.pointer("/longBylineText/runs/0/navigationEndpoint/browseEndpoint/browseId"))
+                    .and_then(Value::as_str)
+                    .filter(|id| id.starts_with("UC"))
+                    .map(str::to_string);
                 Some(YtTrack {
                     title: item.get("title").map(run_text)?,
                     artist,
+                    artist_id,
                     album: None,
                     duration: item.get("lengthText").map(run_text).and_then(|t| parse_clock(&t)),
                     thumbnail: last_thumbnail(item),
@@ -585,7 +626,20 @@ impl YouTubeMusic {
             .text()
             .await
             .context("reading YouTube's watch page")?;
-        let value = visitor_from_page(&html).or_else(|| None).context("YouTube's page had no visitor id")?;
+        // YouTube sometimes serves a bare page without it: every YouTube Music
+        // answer carries one too (its response details), so the same song's
+        // "up next" request gives it then.
+        let value = match visitor_from_page(&html) {
+            Some(value) => value,
+            None => self
+                .up_next(video_id)
+                .await?
+                .pointer("/responseContext/visitorData")
+                .and_then(Value::as_str)
+                .filter(|v| !v.is_empty())
+                .map(str::to_string)
+                .context("YouTube gave no visitor id")?,
+        };
         if let Ok(mut guard) = self.visitor.lock() {
             *guard = Some((value.clone(), Instant::now()));
         }
@@ -703,6 +757,14 @@ fn track_from_item(item: &Value) -> Option<YtTrack> {
     }
     let artist = rest.first().cloned().unwrap_or_default();
     let album = rest.get(1).cloned();
+    // The first link to an artist's page in the details.
+    let artist_id = (1..3).find_map(|index| {
+        item.pointer(&format!("/flexColumns/{index}/musicResponsiveListItemFlexColumnRenderer/text/runs"))?
+            .as_array()?
+            .iter()
+            .find_map(|run| run.pointer("/navigationEndpoint/browseEndpoint/browseId")?.as_str().filter(|id| id.starts_with("UC")))
+            .map(str::to_string)
+    });
     let thumbnail = item
         .pointer("/thumbnail/musicThumbnailRenderer/thumbnail/thumbnails")
         .and_then(Value::as_array)
@@ -710,7 +772,7 @@ fn track_from_item(item: &Value) -> Option<YtTrack> {
         .and_then(|t| t.get("url"))
         .and_then(Value::as_str)
         .map(str::to_string);
-    Some(YtTrack { video_id, title, artist, album, duration, thumbnail })
+    Some(YtTrack { video_id, title, artist, artist_id, album, duration, thumbnail })
 }
 
 fn columns_text(item: &Value, key: &str, renderer: &str, index: usize) -> Option<String> {
@@ -801,11 +863,15 @@ pub fn parse_stream(video_id: &str, value: &Value) -> Result<YtStream> {
             .filter(|f| f.get("mimeType").and_then(Value::as_str).is_some_and(|m| m.starts_with(prefix)))
             .max_by_key(|f| f.get("bitrate").and_then(Value::as_u64).unwrap_or(0))
     };
-    if let Some(format) = audio("audio/mp4").or_else(|| audio("audio/webm")) {
-        let url = format.get("url").and_then(Value::as_str).unwrap().to_string();
+    let stream = |format: &Value| {
+        let url = format.get("url").and_then(Value::as_str).unwrap_or_default().to_string();
         let mime = format.get("mimeType").and_then(Value::as_str).unwrap_or("audio/mp4").to_string();
         let bitrate = format.get("bitrate").and_then(Value::as_u64).map(|n| n as u32);
-        return Ok(YtStream { video_id: video_id.to_string(), url, mime, bitrate, title, artist, duration });
+        YtStream { video_id: video_id.to_string(), url, mime, bitrate, title: title.clone(), artist: artist.clone(), duration }
+    };
+    // AAC first (plays everywhere), then HLS (Apple's own streaming).
+    if let Some(format) = audio("audio/mp4") {
+        return Ok(stream(format));
     }
     if let Some(hls) = value.pointer("/streamingData/hlsManifestUrl").and_then(Value::as_str) {
         return Ok(YtStream {
@@ -817,6 +883,14 @@ pub fn parse_stream(video_id: &str, value: &Value) -> Result<YtStream> {
             artist,
             duration,
         });
+    }
+    // WebM (Opus) last, and never on iOS: its web view can't play it (the
+    // player only says "error 4").
+    if let Some(format) = audio("audio/webm") {
+        if cfg!(target_os = "ios") {
+            bail!("YouTube only has this song in a format iPhones can't play (WebM)");
+        }
+        return Ok(stream(format));
     }
     bail!("YouTube returned no playable audio for this track")
 }
@@ -1110,6 +1184,7 @@ mod tests {
             video_id: id.into(),
             title: title.into(),
             artist: artist.into(),
+            artist_id: None,
             album: None,
             duration,
             thumbnail: None,
@@ -1129,6 +1204,7 @@ mod tests {
             video_id: id.into(),
             title: title.into(),
             artist: artist.into(),
+            artist_id: None,
             album: None,
             duration,
             thumbnail: None,
@@ -1162,5 +1238,9 @@ mod tests {
         assert_eq!(visitor_from_page(html).as_deref(), Some("CgtFa094UlNjSjY5"));
     }
 }
+
+
+
+
 
 
