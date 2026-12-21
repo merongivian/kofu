@@ -20,6 +20,8 @@ pub mod manga_sources;
 pub mod lyrics;
 pub mod manga_info;
 pub mod music_catalog;
+pub mod visual_novels;
+pub mod vn_probe;
 pub mod musicbrainz;
 pub mod youtube_music;
 pub mod panel;

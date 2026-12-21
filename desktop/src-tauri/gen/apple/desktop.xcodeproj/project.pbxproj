@@ -8,10 +8,12 @@
 
 /* Begin PBXBuildFile section */
 		1E83CCA8B23807850E085625 /* MetalKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B5A564FE39B13DCF7BBDE23A /* MetalKit.framework */; };
+		2311934966ACC82B345F2100 /* krkr2 in Resources */ = {isa = PBXBuildFile; fileRef = 096B2BD130A61872B0CF7C4A /* krkr2 */; };
 		3C15E4CA94DE0397D1762460 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7A2559D9FA42404B609B8ACF /* WebKit.framework */; };
 		3F261A433C4A9FC231AE1B86 /* Metal.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 23E1972A7910727CF7C54324 /* Metal.framework */; };
 		453463D8A33F2C1835E8E179 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 7A35E7E59E2418667E34196C /* LaunchScreen.storyboard */; };
 		4EB31719E5BA4F1D7D05E3F5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5D9B1A5350D90F61AD5C52B0 /* Assets.xcassets */; };
+		705ED8414B3424D71F3EE789 /* keyboard_bridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 4C7B694F1BE9830B67C83F54 /* keyboard_bridge.m */; };
 		75C353A0CFD597495977C2D2 /* status_bar_bridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 3C4770C52AF3F31EFBF3D041 /* status_bar_bridge.m */; };
 		7E0E52D89107A801AD87E261 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1884EE328BA41280C18F605 /* UIKit.framework */; };
 		896EF8EF42FC1C873E11B011 /* libapp.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 74836CA5EB5832243D76DD9D /* libapp.a */; };
@@ -22,16 +24,21 @@
 		B9BD77EC7A1A6C96E5C23B5B /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B688B5D5355279C31E8EC1FF /* QuartzCore.framework */; };
 		CA10D7B37D75EC5EE7FAEA91 /* ffmpeg_bridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 1BBFD9FE6D758EEDD87896C2 /* ffmpeg_bridge.m */; };
 		E3D28C613F45CDF4E9F23748 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3F38D13C8F6223C6A627F2F0 /* Security.framework */; };
+		EDD08A2267EB3FBE98DED6AA /* download_bridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 4AB1A481B7344D343B9F647C /* download_bridge.m */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
 		008D178D81064449D53DCB06 /* bindings.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = bindings.h; sourceTree = "<group>"; };
+		096B2BD130A61872B0CF7C4A /* krkr2 */ = {isa = PBXFileReference; lastKnownFileType = folder; path = krkr2; sourceTree = SOURCE_ROOT; };
 		1BBFD9FE6D758EEDD87896C2 /* ffmpeg_bridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ffmpeg_bridge.m; sourceTree = "<group>"; };
 		23379866EC08F8F16197A926 /* manga_reading.rs */ = {isa = PBXFileReference; path = manga_reading.rs; sourceTree = "<group>"; };
 		23E1972A7910727CF7C54324 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
 		3232A2624228243131761D2F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		3C4770C52AF3F31EFBF3D041 /* status_bar_bridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = status_bar_bridge.m; sourceTree = "<group>"; };
 		3F38D13C8F6223C6A627F2F0 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
+		4AB1A481B7344D343B9F647C /* download_bridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = download_bridge.m; sourceTree = "<group>"; };
+		4C7B694F1BE9830B67C83F54 /* keyboard_bridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = keyboard_bridge.m; sourceTree = "<group>"; };
+		555EEA3786BF4E8BE0385035 /* vn.rs */ = {isa = PBXFileReference; path = vn.rs; sourceTree = "<group>"; };
 		5D9B1A5350D90F61AD5C52B0 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		65481B087FA394D32BF00396 /* web_audio.rs */ = {isa = PBXFileReference; path = web_audio.rs; sourceTree = "<group>"; };
 		74836CA5EB5832243D76DD9D /* libapp.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libapp.a; sourceTree = "<group>"; };
@@ -125,6 +132,7 @@
 				D7D3B6FC6F4841F28339C9C0 /* main.rs */,
 				A68DFAD4D17B3E284C9B980C /* manga_jobs.rs */,
 				23379866EC08F8F16197A926 /* manga_reading.rs */,
+				555EEA3786BF4E8BE0385035 /* vn.rs */,
 				65481B087FA394D32BF00396 /* web_audio.rs */,
 				D88B76D606230E27BD004A81 /* web_window.rs */,
 			);
@@ -145,6 +153,7 @@
 			children = (
 				B62BC3012357D04BFD6A9DF7 /* assets */,
 				5D9B1A5350D90F61AD5C52B0 /* Assets.xcassets */,
+				096B2BD130A61872B0CF7C4A /* krkr2 */,
 				7A35E7E59E2418667E34196C /* LaunchScreen.storyboard */,
 				85D78550EE8411A7A8FB55EA /* desktop_iOS */,
 				1932459B89178EA383CD968A /* Externals */,
@@ -158,7 +167,9 @@
 		F4A1F3984D538F7D05B11838 /* desktop */ = {
 			isa = PBXGroup;
 			children = (
+				4AB1A481B7344D343B9F647C /* download_bridge.m */,
 				1BBFD9FE6D758EEDD87896C2 /* ffmpeg_bridge.m */,
+				4C7B694F1BE9830B67C83F54 /* keyboard_bridge.m */,
 				94E8CA94E8B2A7BC7F1B7394 /* main.mm */,
 				3C4770C52AF3F31EFBF3D041 /* status_bar_bridge.m */,
 				609601DF1C93CF5931ED567F /* bindings */,
@@ -166,18 +177,18 @@
 			path = desktop;
 			sourceTree = "<group>";
 		};
-		"TEMP_9E85AD44-FBFB-45CA-9D16-C93721F1E452" /* arm64 */ = {
-			isa = PBXGroup;
-			children = (
-			);
-			path = arm64;
-			sourceTree = "<group>";
-		};
-		"TEMP_D20C4165-F2F8-453E-8C59-1A63360B994C" /* x86_64 */ = {
+		"TEMP_9E37FE96-7AAF-4295-AF69-04017EFD2068" /* x86_64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
 			path = x86_64;
+			sourceTree = "<group>";
+		};
+		"TEMP_C5EFCF47-A30A-4632-9A53-57BF0DC6B6BC" /* arm64 */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = arm64;
 			sourceTree = "<group>";
 		};
 /* End PBXGroup section */
@@ -249,6 +260,7 @@
 				4EB31719E5BA4F1D7D05E3F5 /* Assets.xcassets in Resources */,
 				453463D8A33F2C1835E8E179 /* LaunchScreen.storyboard in Resources */,
 				A803E492E789017EFD4D2590 /* assets in Resources */,
+				2311934966ACC82B345F2100 /* krkr2 in Resources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -283,7 +295,9 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				EDD08A2267EB3FBE98DED6AA /* download_bridge.m in Sources */,
 				CA10D7B37D75EC5EE7FAEA91 /* ffmpeg_bridge.m in Sources */,
+				705ED8414B3424D71F3EE789 /* keyboard_bridge.m in Sources */,
 				AE054C7456CE7E64E7DB79EC /* main.mm in Sources */,
 				75C353A0CFD597495977C2D2 /* status_bar_bridge.m in Sources */,
 			);
@@ -436,6 +450,7 @@
 				);
 				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
 				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
+				OTHER_LDFLAGS = "$(inherited) -force_load $(PROJECT_DIR)/Externals/krkr2/libkrkr2_plugins.a $(PROJECT_DIR)/Externals/krkr2/libkrkr2_ios.a -lc++ -liconv -lz -lbz2 -framework AudioToolbox -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework GameController -framework CoreHaptics -framework CoreMotion -framework UniformTypeIdentifiers -framework CoreFoundation -framework CoreBluetooth";
 				PRODUCT_BUNDLE_IDENTIFIER = com.kotoba.player;
 				PRODUCT_NAME = "Kotoba";
 				SDKROOT = iphoneos;
@@ -469,6 +484,7 @@
 				);
 				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
 				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
+				OTHER_LDFLAGS = "$(inherited) -force_load $(PROJECT_DIR)/Externals/krkr2/libkrkr2_plugins.a $(PROJECT_DIR)/Externals/krkr2/libkrkr2_ios.a -lc++ -liconv -lz -lbz2 -framework AudioToolbox -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework GameController -framework CoreHaptics -framework CoreMotion -framework UniformTypeIdentifiers -framework CoreFoundation -framework CoreBluetooth";
 				PRODUCT_BUNDLE_IDENTIFIER = com.kotoba.player;
 				PRODUCT_NAME = "Kotoba";
 				SDKROOT = iphoneos;

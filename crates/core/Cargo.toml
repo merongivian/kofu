@@ -15,17 +15,23 @@ sha2 = "0.10"
 lindera = { version = "7.3", default-features = false }
 librqbit = { version = "9.1", features = ["http-api", "tracing-subscriber-utils"] }
 librqbit-dualstack-sockets = { version = "0.7", features = ["axum"] }
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+rar-rs = "0.23"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "cookies"] }
 rusqlite = { version = "0.43.0", features = ["bundled"] }
 rustfft = "6.4.1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sevenz-rust2 = { version = "0.29", default-features = false, features = ["util"] }
 tar = { version = "0.4", default-features = false }
 tokio = { version = "1", features = ["full"] }
 urlencoding = "2"
 webrtc-vad = "0.4.0"
 zip = { version = "9.9.0", default-features = false, features = ["deflate"] }
 zstd = "0.14.5"
+
+[dev-dependencies]
+# Tests make 7z archives to unpack.
+sevenz-rust2 = { version = "0.29", default-features = false, features = ["util", "compress"] }
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"

@@ -23,6 +23,7 @@ mod manga_reading;
 mod web_window;
 #[cfg(target_os = "macos")]
 mod web_audio;
+mod vn;
 use tokio::sync::{Mutex, OnceCell, RwLock};
 
 struct AppState {
@@ -3753,6 +3754,8 @@ pub fn run() {
             // Music sources once added (torrents): gone.
             let _ = std::fs::remove_file(data_dir.join("music-sources.json"));
             let music_catalog = Arc::new(jp_tv_core::music_catalog::MusicCatalog::new()?);
+            app.manage(vn::VnState::new(data_dir.clone())?);
+            vn::setup(app.handle());
             let youtube_music = Arc::new(jp_tv_core::youtube_music::YouTubeMusic::new()?);
             let settings = AppSettings::load(&data_dir.join("settings.json"));
             let japan = JapanCatalog::open(japan_catalog::cache_path(&data_dir));
@@ -3801,6 +3804,29 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            vn::vn_catalog,
+            vn::vn_genres,
+            vn::vn_library,
+            vn::vn_download,
+            vn::vn_cancel_download,
+            vn::vn_extra_sources,
+            vn::vn_extra_find,
+            vn::vn_extra_search,
+            vn::vn_extra_catalog_search,
+            vn::vn_extra_download,
+            vn::vn_download_link,
+            vn::vn_check_torrent,
+            vn::vn_pending,
+            vn::vn_remove,
+            vn::vn_play,
+            vn::vn_frame,
+            vn::vn_pointer,
+            vn::vn_type,
+            vn::vn_key,
+            vn::vn_menu,
+            vn::vn_menu_click,
+            vn::vn_keyboard_without_tap,
+            vn::vn_stop,
             engine_info,
             add_torrent,
             list_addons,

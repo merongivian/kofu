@@ -9,6 +9,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import MiningPage from "./MiningPage";
+import VisualNovelsPage from "./VisualNovelsPage";
 import MangaPage from "./MangaPage";
 import MangaSources from "./MangaSources";
 import MusicPage from "./MusicPage";
@@ -167,6 +168,7 @@ const NAV = [
   { key: "discover", label: "Video", icon: "▶" },
   { key: "manga", label: "Manga", icon: "本" },
   { key: "music", label: "Music", icon: "♪" },
+  { key: "novels", label: "Novels", icon: "語" },
   { key: "sources", label: "Sources", icon: "◈" },
   { key: "settings", label: "Settings", icon: "⚙" },
 ];
@@ -276,6 +278,9 @@ export default function App() {
    * the top-left button is ‹ instead of ☰ on iPhone. */
   const [sectionBack, setSectionBack] = useState<(() => void) | null>(null);
   const onMusicBack = useCallback((back: (() => void) | null) => setSectionBack(() => back), []);
+  /** A visual novel's page is open: the top-left button goes back to the list. */
+  const [novelsBack, setNovelsBack] = useState<(() => void) | null>(null);
+  const onNovelsBack = useCallback((back: (() => void) | null) => setNovelsBack(() => back), []);
   /** Studying a mining deck: the study screen's ‹ is where the top-left
    * button is, so that one hides (iPhone; they'd overlap). */
   const [miningBack, setMiningBack] = useState<(() => void) | null>(null);
@@ -286,7 +291,7 @@ export default function App() {
     if (section === "music") setMusicOpened(true);
   }, [section]);
   const [menuOpen, setMenuOpen] = useState(false);
-  const topBack = menuOpen ? null : section === "music" ? sectionBack : null;
+  const topBack = menuOpen ? null : section === "music" ? sectionBack : section === "novels" ? novelsBack : null;
   const hideMenuButton = !menuOpen && section === "mining" && !!miningBack;
   const inputRef = useRef<HTMLInputElement>(null);
 
@@ -1645,6 +1650,7 @@ export default function App() {
             onBackChange={onMusicBack}
           />
         )}
+        {section === "novels" && <VisualNovelsPage onError={setError} onBackChange={onNovelsBack} />}
         {section === "mining" && <MiningPage onError={setError} onNotice={setNotice} onBackChange={onMiningBack} />}
 
         {section === "settings" && <SettingsPage onError={setError} onNotice={setNotice} />}

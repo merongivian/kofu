@@ -32,7 +32,7 @@ manga_runtime = { path = "../../crates/manga-runtime" }
 image = "0.25"
 manga_ocr = { path = "../../crates/manga-ocr" }
 base64 = { version = "0.21" }
-tokio = { version = "1.54.1", features = ["sync"] }
+tokio = { version = "1.54.1", features = ["sync", "time"] }
 tauri-plugin-dialog = "2"
 urlencoding = "2"
 anyhow = "1.0.105"
