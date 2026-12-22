@@ -23,9 +23,22 @@ type VnTitle = {
    * downloads come from other sources (torrents). */
   freem: number | null;
   age: number | null;
+  /** The engine it's made with (catalog games; none known for other
+   * sources' until downloaded). */
+  engine?: Engine | null;
 };
 
-type VnEntry = VnTitle & { target: string; added: number };
+type Engine = "kirikiri" | "nscripter";
+
+/** Engine names, as the filter and a game's page show them. */
+const ENGINES: [Engine | null, string][] = [
+  [null, "Any engine"],
+  ["kirikiri", "KiriKiri"],
+  ["nscripter", "NScripter"],
+];
+const engineName = (engine: Engine | null | undefined) => ENGINES.find(([value]) => value != null && value === engine)?.[1] ?? null;
+
+type VnEntry = VnTitle & { engine: Engine; target: string; added: number };
 
 /** An automatic download search only some builds have (see
  * `vn_extra_sources`): torrents. Empty in the public build (where the user
@@ -51,7 +64,7 @@ type VnCandidate = {
 type VnExtraResults = { found: VnCandidate[]; errors: string[] };
 
 /** A torrent check before download (see `vn_check_torrent`): does it hold a
- * KiriKiri game's data.xp3? */
+ * KiriKiri or NScripter game the app can play? */
 type VnCheck = { supported: boolean | null; detail: string; parts?: number | null; encrypted?: boolean };
 type CandidateCheck = { loading: boolean; result?: VnCheck; error?: string };
 
@@ -95,6 +108,7 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
   const [length, setLength] = useState<number | null>(null);
   const [sort, setSort] = useState<Sort>("new");
   const [genre, setGenre] = useState<string | null>(null);
+  const [engine, setEngine] = useState<Engine | null>(null);
   /** The genres to pick from, and each game's (VNDB tags), as they load. */
   const [genres, setGenres] = useState<string[]>([]);
   const [genresById, setGenresById] = useState<Record<string, string[]>>({});
@@ -188,10 +202,10 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
   }, [catalog, library]);
 
   // A game's page: look for it on the other sources (when this build has a
-  // search).
+  // search), except games with their own download button.
   const hasExtraSearch = extraSources.length > 0;
   useEffect(() => {
-    if (!open || !hasExtraSearch) return;
+    if (!open || !hasExtraSearch || open.freem != null) return;
     let alive = true;
     setExtra((current) => ({ ...current, [open.id]: { loading: true, found: [], errors: [] } }));
     invoke<VnExtraResults>("vn_extra_find", { title: open })
@@ -257,6 +271,7 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
     const list = (tab === "browse" ? catalog ?? [] : inLibrary).filter(
       (title) =>
         (length == null || title.length === length) &&
+        (engine == null || engineOf(title) === engine) &&
         (genre == null || (genresById[title.id] ?? []).includes(genre)) &&
         (!words || title.title.toLowerCase().includes(words)),
     );
@@ -266,7 +281,7 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
     else if (sort === "title") sorted.sort((a, b) => a.title.localeCompare(b.title, "ja"));
     else sorted.sort((a, b) => (b.released ?? "").localeCompare(a.released ?? ""));
     return sorted;
-  }, [catalog, library, downloading, tab, length, sort, query, genre, genresById]);
+  }, [catalog, library, downloading, tab, length, sort, query, genre, genresById, engine]);
 
   /** Browse ↔ Library: each starts with no filters. */
   const switchTab = (next: "browse" | "library") => {
@@ -274,11 +289,16 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
     setTab(next);
     setQuery("");
     setGenre(null);
+    setEngine(null);
     setLength(null);
     setSort("new");
   };
 
   const owned = (id: string) => library.find((entry) => entry.id === id) ?? null;
+  /** A game's engine: found in its files once downloaded, else the catalog's. */
+  function engineOf(title: VnTitle): Engine | null {
+    return library.find((entry) => entry.id === title.id)?.engine ?? title.engine ?? null;
+  }
 
   /** Run a game download and track its progress/state while it goes. */
   const runDownload = async (title: VnTitle, start: () => Promise<unknown>) => {
@@ -339,9 +359,9 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
 
   const extraNow = open ? extra[open.id] : undefined;
   const foundForCheck = extraNow && !extraNow.loading ? extraNow.found : null;
-  // Only torrents the check confirmed to hold data.xp3 are shown: a Switch
-  // port, another engine's game, an installer… is not listed. An encrypted
-  // data.xp3 is listed but cannot be downloaded.
+  // Only torrents the check confirmed to hold KiriKiri or NScripter game
+  // files are shown: a Switch port, another engine's game, an installer… is
+  // not listed. An encrypted data.xp3 is listed but cannot be downloaded.
   const shownCandidates = extraNow
     ? extraNow.found.filter((candidate) => {
         const result = checks[`${candidate.source}:${candidate.id}`]?.result;
@@ -354,10 +374,24 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
         return !check || check.loading;
       })
     : false;
+  const checkEngine = open ? engineOf(open) : null;
+  const checkingTorrents =
+    checkEngine === "nscripter"
+      ? "Checking torrents for NScripter scripts (nscript.dat, 0.txt)…"
+      : checkEngine === "kirikiri"
+        ? "Checking torrents for XP3…"
+        : "Checking torrents…";
+  const checkingMoreTorrents =
+    checkEngine === "nscripter"
+      ? "Checking more torrents for NScripter scripts…"
+      : checkEngine === "kirikiri"
+        ? "Checking more torrents for XP3…"
+        : "Checking more torrents…";
 
   // A game's page: check its torrents before download (four at a time). Each
   // check reads the torrent's file list, and its archives' lists (zip, rar,
-  // 7z), for data.xp3. A failed or unreadable check is tried again next time.
+  // 7z), for KiriKiri or NScripter game files. A failed or unreadable check
+  // is tried again next time.
   useEffect(() => {
     if (!open || !hasExtraSearch || !foundForCheck || foundForCheck.length === 0) return;
     let alive = true;
@@ -426,6 +460,7 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
         <PosterArt name={open.title} poster={open.cover} />
         <div>
           <h2 lang="ja">{open.title}</h2>
+          {engineName(engineOf(open)) && <span className="vn-engine-tag">{engineName(engineOf(open))}</span>}
           <p className="muted">
             {[open.released?.slice(0, 4), lengthName(open.length), open.rating ? `★ ${(open.rating / 10).toFixed(1)}` : null]
               .filter(Boolean)
@@ -494,6 +529,7 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
             </button>
           </form>
           {hasExtraSearch &&
+            open.freem == null &&
             (extraNow?.loading ? (
               <p className="muted">Looking in {extraSources.map((source) => source.name).join(", ")}…</p>
             ) : extraNow && extraNow.found.length > 0 ? (
@@ -530,7 +566,7 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
                             ) : (
                               check?.result && (
                                 <span className="vn-check ok">
-                                  XP3 ✓ {check.result.detail}
+                                  Game files ✓ {check.result.detail}
                                   {check.result.parts != null && check.result.parts > 1
                                     ? ` · Multi-part (${check.result.parts} parts, joined automatically)`
                                     : ""}
@@ -543,7 +579,7 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
                     })}
                   </ul>
                 ) : pendingChecks ? (
-                  <p className="muted">Checking torrents for XP3…</p>
+                  <p className="muted">{checkingTorrents}</p>
                 ) : (
                   <p className="muted">
                     {extraNow.errors.length > 0
@@ -551,7 +587,7 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
                       : "No playable torrents found."}
                   </p>
                 )}
-                {pendingChecks && shownCandidates.length > 0 && <p className="muted">Checking more torrents for XP3…</p>}
+                {pendingChecks && shownCandidates.length > 0 && <p className="muted">{checkingMoreTorrents}</p>}
               </>
             ) : (
               <p className="muted">
@@ -584,6 +620,13 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
       </div>
       <div className="vn-filters">
         <input className="vn-search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search" />
+        <div className="chip-row sub">
+          {ENGINES.map(([value, label]) => (
+            <button key={label} className={`day-chip${engine === value ? " on" : ""}`} onClick={() => setEngine(value)}>
+              {label}
+            </button>
+          ))}
+        </div>
         <div className="chip-row sub">
           {LENGTHS.map(([value, label]) => (
             <button key={label} className={`day-chip${length === value ? " on" : ""}`} onClick={() => setLength(value)}>
@@ -1310,9 +1353,13 @@ function VnPlayer({
                 />
               ));
             })()}
-          <button className="vn-more" onClick={openGameMenu} aria-label="Game menu">
-            ⋯
-          </button>
+          {/* KiriKiri games' menu bar; NScripter games have none (their menu
+              is the right click's: the back button). */}
+          {entry.engine !== "nscripter" && (
+            <button className="vn-more" onClick={openGameMenu} aria-label="Game menu">
+              ⋯
+            </button>
+          )}
           {/* See-through media buttons over the game. */}
           <button className="vn-media vn-media-exit" onClick={() => setQuitting(true)} aria-label="Quit the game">
             <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">

@@ -1,11 +1,13 @@
-//! Visual novels: free Japanese games made with the KiriKiri engine, which the
-//! app plays with its built-in engine (iOS).
+//! Visual novels: free Japanese games made with the KiriKiri or NScripter
+//! engines, which the app plays with its built-in engines (iOS: KrKr2 and
+//! ONScripter).
 //!
 //! The catalog comes from VNDB (the visual novel database, public API): its
-//! releases that are freeware, Japanese, for Windows, made with KiriKiri,
-//! not adult, and that link to their page on ふりーむ！ (a Japanese free game
-//! site), where the game is downloaded from — only when the user asks for
-//! that one game. Downloads are unzipped into the library (`data/vn/`).
+//! releases that are freeware, Japanese, for Windows, made with one of those
+//! engines, not adult, and that link to their page on ふりーむ！ (a Japanese
+//! free game site), where the game is downloaded from — only when the user
+//! asks for that one game. Downloads are unzipped into the library
+//! (`data/vn/`).
 
 use std::collections::HashMap;
 use std::io::{Read, Write};
@@ -85,13 +87,46 @@ pub struct VnTitle {
     pub age: Option<u8>,
 }
 
+/// The engine a game is made with (and played with).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Engine {
+    #[default]
+    Kirikiri,
+    Nscripter,
+}
+
+impl Engine {
+    pub const ALL: [Engine; 2] = [Engine::Kirikiri, Engine::Nscripter];
+
+    /// As VNDB names it.
+    fn vndb(self) -> &'static str {
+        match self {
+            Engine::Kirikiri => "KiriKiri",
+            Engine::Nscripter => "NScripter",
+        }
+    }
+}
+
+/// A game in the catalog and its engine (none known for an extra source's).
+#[derive(Debug, Clone, Serialize)]
+pub struct CatalogTitle {
+    #[serde(flatten)]
+    pub title: VnTitle,
+    pub engine: Option<Engine>,
+}
+
 /// A downloaded game.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VnEntry {
     #[serde(flatten)]
     pub title: VnTitle,
-    /// What the engine opens, relative to the library: the game's data.xp3,
-    /// or its folder when it has a startup.tjs instead.
+    /// Which engine plays it (found in its files when it's added).
+    #[serde(default)]
+    pub engine: Engine,
+    /// What the engine opens, relative to the library: KiriKiri, the game's
+    /// data.xp3, or its folder when it has a startup.tjs instead; NScripter,
+    /// the folder with its script (0.txt, nscript.dat…).
     pub target: String,
     /// Unix seconds.
     pub added: u64,
@@ -142,13 +177,39 @@ impl VisualNovels {
         Ok(Self { dir, client, cookies })
     }
 
-    /// The catalog, newest first.
-    pub async fn catalog(&self) -> Result<Vec<VnTitle>> {
+    /// The catalog (every engine's games), newest first.
+    pub async fn catalog(&self) -> Result<Vec<CatalogTitle>> {
+        let answers = futures_util::future::join_all(Engine::ALL.iter().map(|&engine| self.engine_catalog(engine))).await;
+        let mut titles: Vec<CatalogTitle> = Vec::new();
+        let mut error = None;
+        for answer in answers {
+            match answer {
+                Ok(found) => {
+                    for title in found {
+                        if !titles.iter().any(|t| t.title.id == title.title.id) {
+                            titles.push(title);
+                        }
+                    }
+                }
+                Err(err) => error = Some(err),
+            }
+        }
+        if titles.is_empty() {
+            if let Some(err) = error {
+                return Err(err);
+            }
+        }
+        titles.sort_by(|a, b| b.title.released.cmp(&a.title.released));
+        Ok(titles)
+    }
+
+    /// One engine's games.
+    async fn engine_catalog(&self, engine: Engine) -> Result<Vec<CatalogTitle>> {
         let mut by_id: HashMap<String, VnTitle> = HashMap::new();
         for page in 1..=PAGES {
             let body = json!({
                 "filters": ["and",
-                    ["engine", "=", "KiriKiri"],
+                    ["engine", "=", engine.vndb()],
                     ["freeware", "=", 1],
                     ["lang", "=", "ja"],
                     ["platform", "=", "win"],
@@ -182,9 +243,7 @@ impl VisualNovels {
                 break;
             }
         }
-        let mut titles: Vec<VnTitle> = by_id.into_values().collect();
-        titles.sort_by(|a, b| b.released.cmp(&a.released));
-        Ok(titles)
+        Ok(by_id.into_values().map(|title| CatalogTitle { title, engine: Some(engine) }).collect())
     }
 
     /// Each game's genres (see `GENRES`), by VNDB id: the genre tags VNDB's
@@ -356,19 +415,22 @@ impl VisualNovels {
             let _ = std::fs::remove_dir_all(&folder);
             return Err(err);
         }
-        let target = match find_target(&folder) {
-            Some(target) => target,
+        let (target, engine) = match find_game(&folder) {
+            Some(found) => found,
             None => {
                 let _ = std::fs::remove_dir_all(&folder);
-                bail!("this download has no KiriKiri game data (data.xp3)");
+                bail!("this download has no game the app can play (KiriKiri's data.xp3 or NScripter's script)");
             }
         };
-        if let Err(err) = ensure_readable_xp3(&target) {
-            let _ = std::fs::remove_dir_all(&folder);
-            return Err(err);
+        if engine == Engine::Kirikiri {
+            if let Err(err) = ensure_readable_xp3(&target) {
+                let _ = std::fs::remove_dir_all(&folder);
+                return Err(err);
+            }
         }
         let entry = VnEntry {
             title: title.clone(),
+            engine,
             target: target.strip_prefix(&self.dir).unwrap_or(&target).to_string_lossy().into_owned(),
             added: now(),
         };
@@ -927,7 +989,7 @@ fn join_volumes(parts: &[PathBuf], archive: &Path) -> Result<()> {
 /// as a set. Each archive and its parts are removed after unpacking.
 fn unpack_nested(folder: &Path) -> Result<()> {
     for _ in 0..4 {
-        if find_target(folder).is_some() {
+        if find_game(folder).is_some() {
             return Ok(());
         }
         let Some(set) = find_archive_set(folder) else { return Ok(()) };
@@ -1047,6 +1109,38 @@ fn entry_name(raw: &[u8]) -> String {
 
 /// The engine's target in an unpacked game: its data.xp3 (shallowest), else
 /// a folder with a startup.tjs.
+/// The game in `folder` and its engine: KiriKiri's data first (see
+/// `find_target`), else an NScripter script.
+fn find_game(folder: &Path) -> Option<(PathBuf, Engine)> {
+    find_target(folder).map(|t| (t, Engine::Kirikiri)).or_else(|| find_nscripter(folder).map(|t| (t, Engine::Nscripter)))
+}
+
+/// NScripter's script files (what ONScripter looks for).
+pub(crate) const NSCRIPTER_SCRIPTS: &[&str] = &["0.txt", "00.txt", "nscr_sec.dat", "nscript.___", "nscript.dat", "onscript.nt2", "onscript.nt3"];
+
+/// The folder holding an NScripter game's script, the shallowest one.
+fn find_nscripter(folder: &Path) -> Option<PathBuf> {
+    let mut found: Option<(usize, PathBuf)> = None;
+    let mut stack = vec![(folder.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        for item in read.flatten() {
+            let path = item.path();
+            if path.is_dir() {
+                if depth < 4 {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            let name = item.file_name().to_string_lossy().to_lowercase();
+            if NSCRIPTER_SCRIPTS.contains(&name.as_str()) && found.as_ref().is_none_or(|(d, _)| depth < *d) {
+                found = Some((depth, dir.clone()));
+            }
+        }
+    }
+    found.map(|(_, dir)| dir)
+}
+
 fn find_target(folder: &Path) -> Option<PathBuf> {
     let mut found: Option<(usize, PathBuf)> = None;
     let mut startup: Option<(usize, PathBuf)> = None;
@@ -1093,6 +1187,22 @@ mod tests {
     #[test]
     fn cleans_vndb_markup() {
         assert_eq!(clean_description("A [url=https://x]story[/url] about [spoiler]it[/spoiler]."), "A story about it.");
+    }
+
+    #[test]
+    fn finds_an_nscripter_game() {
+        let dir = std::env::temp_dir().join(format!("kofu-vn-ns-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("ゲーム/savedata")).unwrap();
+        std::fs::write(dir.join("ゲーム/nscript.dat"), b"x").unwrap();
+        std::fs::write(dir.join("ゲーム/arc.nsa"), b"x").unwrap();
+        let (target, engine) = find_game(&dir).unwrap();
+        assert_eq!(engine, Engine::Nscripter);
+        assert!(target.ends_with("ゲーム"));
+        // KiriKiri's data wins when both are there.
+        std::fs::write(dir.join("ゲーム/data.xp3"), b"XP3").unwrap();
+        assert_eq!(find_game(&dir).unwrap().1, Engine::Kirikiri);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

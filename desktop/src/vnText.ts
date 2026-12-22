@@ -21,7 +21,13 @@ type Row = { y: number; h: number; x0: number; x1: number; glyphs: Glyph[]; text
 const ENDS = /[。」』）)!！?？…―]$/;
 /** Starts of a paragraph or a line of dialogue. */
 const OPENS = /^[　「『（(]/;
-const SPEAKER = /^【([^】]{1,20})】$/;
+/** A row that is only a name: 【わたし】 (KiriKiri games), ◆わたし◆ (some
+ * NScripter ones). */
+const SPEAKER = /^(?:【([^】]{1,20})】|◆([^◆]{1,20})◆)$/;
+
+/** A quote opened and not closed yet. */
+const unclosed = (text: string) => count(text, "「") > count(text, "」") || count(text, "『") > count(text, "』");
+const count = (text: string, mark: string) => text.split(mark).length - 1;
 
 export function screenLines(glyphs: Glyph[]): ScreenLine[] {
   // Rows: characters of about the same size at about the same height.
@@ -60,19 +66,20 @@ export function screenLines(glyphs: Glyph[]): ScreenLine[] {
   for (const r of shown) {
     const name = SPEAKER.exec(r.text);
     if (name) {
-      speaker = name[1];
+      speaker = name[1] ?? name[2];
       previous = null;
       continue;
     }
     const boxes = r.glyphs.map(({ x, y, w, h }) => ({ x, y, w, h }));
-    // A row that runs on from the one above (wrapped at the box's edge).
+    // A row that runs on from the one above: wrapped at the box's edge, or
+    // still inside a quote the line opened (「…！ then the rest below).
+    const quoted = lines.length > 0 && unclosed(lines[lines.length - 1].text);
     const continues =
       previous !== null &&
       sameColumn(previous, r) &&
       r.y - previous.y > 0 &&
       r.y - previous.y <= previous.h * 2.2 &&
-      previous.x1 >= rightEdge(previous) - previous.h * 2 &&
-      !ENDS.test(previous.text) &&
+      (quoted || (previous.x1 >= rightEdge(previous) - previous.h * 2 && !ENDS.test(previous.text))) &&
       !OPENS.test(r.text);
     if (continues && lines.length) {
       const line = lines[lines.length - 1];

@@ -1,11 +1,13 @@
 //! Visual novels: the catalog and library (`jp_tv_core::visual_novels`) and,
-//! on iOS, playing a game with the built-in KiriKiri engine (KrKr2, linked as
-//! a static library: see gen/apple/project.yml).
+//! on iOS, playing a game with the built-in engine for it: KiriKiri games
+//! with KrKr2, NScripter games with ONScripter (both linked as static
+//! libraries: see gen/apple/project.yml).
 //!
-//! The engine runs on a thread of its own (every engine call must come from
-//! one thread). It advances one frame of game time per display frame, keeps
-//! the latest picture for the page (`vn_frame`) and reports the message
-//! window's text as `vn-text` events.
+//! KrKr2 runs on a thread of its own (every engine call must come from one
+//! thread) and advances one frame of game time per display frame;
+//! ONScripter runs on its own thread inside its library, and a thread here
+//! follows it. Either way the latest picture is kept for the page
+//! (`vn_frame`) and the text on screen is reported as `vn-screen` events.
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -13,14 +15,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jp_tv_core::extra::{CancelFlag, VnCandidate, VnProgress, VnQuery};
-use jp_tv_core::visual_novels::{VisualNovels, VnEntry, VnTitle};
+use jp_tv_core::visual_novels::{CatalogTitle, Engine, VisualNovels, VnEntry, VnTitle};
 use serde::Serialize;
 use tauri::{AppHandle, Emitter};
 
 pub struct VnState {
     library: VisualNovels,
     data_dir: PathBuf,
-    engine: Mutex<Option<engine::Handle>>,
+    engine: Mutex<Option<Running>>,
     /// Cancel flags of the downloads running now, by game id.
     download_cancels: Mutex<HashMap<String, CancelFlag>>,
 }
@@ -59,21 +61,28 @@ struct DownloadProgress {
 }
 
 #[tauri::command]
-pub async fn vn_catalog(state: tauri::State<'_, VnState>) -> Result<Vec<VnTitle>, String> {
+pub async fn vn_catalog(state: tauri::State<'_, VnState>) -> Result<Vec<CatalogTitle>, String> {
     let (mut titles, base_error) = match state.library.catalog().await {
         Ok(titles) => (titles, None),
         Err(err) => (Vec::new(), Some(format!("{err:#}"))),
     };
     // Catalogs from this build's extra sources (none in the public build):
     // Japanese visual novels to browse, each game listed once.
-    let answers = futures_util::future::join_all(jp_tv_core::extra::vn_sources().iter().map(|source| source.catalog())).await;
+    let answers = futures_util::future::join_all(jp_tv_core::extra::vn_sources().iter().map(|source| {
+        let source = source.clone();
+        async move {
+            let answer = source.catalog().await;
+            (source, answer)
+        }
+    })).await;
     let mut errors = Vec::new();
-    for answer in answers {
+    for (source, answer) in answers {
         match answer {
             Ok(mut found) => {
                 for title in found.drain(..) {
-                    if !titles.iter().any(|t| t.id == title.id) {
-                        titles.push(title);
+                    if !titles.iter().any(|t| t.title.id == title.id) {
+                        let engine = source.engine_of(&title.id);
+                        titles.push(CatalogTitle { title, engine });
                     }
                 }
             }
@@ -237,19 +246,25 @@ pub async fn vn_extra_search(query: String) -> VnExtraResults {
 /// Catalog entries from this build's extra sources that match the typed
 /// search (poster cards for games not in the loaded catalog).
 #[tauri::command]
-pub async fn vn_extra_catalog_search(query: String) -> Result<Vec<VnTitle>, String> {
-    let answers = futures_util::future::join_all(
-        jp_tv_core::extra::vn_sources().iter().map(|source| source.search(query.clone())),
-    )
+pub async fn vn_extra_catalog_search(query: String) -> Result<Vec<CatalogTitle>, String> {
+    let answers = futures_util::future::join_all(jp_tv_core::extra::vn_sources().iter().map(|source| {
+        let source = source.clone();
+        let query = query.clone();
+        async move {
+            let answer = source.search(query).await;
+            (source, answer)
+        }
+    }))
     .await;
-    let mut titles = Vec::new();
+    let mut titles: Vec<CatalogTitle> = Vec::new();
     let mut errors = Vec::new();
-    for answer in answers {
+    for (source, answer) in answers {
         match answer {
             Ok(mut found) => {
                 for title in found.drain(..) {
-                    if !titles.iter().any(|t: &VnTitle| t.id == title.id) {
-                        titles.push(title);
+                    if !titles.iter().any(|t| t.title.id == title.id) {
+                        let engine = source.engine_of(&title.id);
+                        titles.push(CatalogTitle { title, engine });
                     }
                 }
             }
@@ -328,9 +343,9 @@ pub async fn vn_extra_download(
     result
 }
 
-/// Check a torrent before download: does it hold a KiriKiri game's data.xp3
-/// (directly, or inside a zip, rar or 7z file)? Only the torrent's file list
-/// is read; the game is not downloaded.
+/// Check a torrent before download: does it hold a KiriKiri or NScripter
+/// game (directly, or inside a zip, rar or 7z file)? Only the torrent's file
+/// list is read; the game is not downloaded.
 #[tauri::command]
 pub async fn vn_check_torrent(link: String) -> Result<jp_tv_core::vn_probe::VnCheck, String> {
     jp_tv_core::vn_probe::check_torrent(&link).await.map_err(|err| format!("{err:#}"))
@@ -539,6 +554,20 @@ pub fn vn_remove(state: tauri::State<'_, VnState>, id: String) -> Result<(), Str
 pub async fn vn_play(app: AppHandle, state: tauri::State<'_, VnState>, id: String) -> Result<(), String> {
     let entry = state.library.library().into_iter().find(|e| e.title.id == id).ok_or("That game isn't in the library")?;
     let target = state.library.target_path(&entry);
+    if entry.engine == Engine::Nscripter {
+        if let Some(old) = state.engine.lock().map_err(|_| "engine lock")?.take() {
+            old.stop();
+        }
+        let handle = match ons::start(app.clone(), target.clone()).await {
+            Ok(handle) => handle,
+            Err(err) => {
+                log(&state.data_dir, &format!("play {} ({}): {err}", entry.title.title, target.display()));
+                return Err(err);
+            }
+        };
+        *state.engine.lock().map_err(|_| "engine lock")? = Some(Running::Nscripter(handle));
+        return Ok(());
+    }
     if target.is_file() {
         use std::io::Read;
         let mut head = [0u8; 16];
@@ -561,7 +590,7 @@ pub async fn vn_play(app: AppHandle, state: tauri::State<'_, VnState>, id: Strin
             return Err(err);
         }
     };
-    *state.engine.lock().map_err(|_| "engine lock")? = Some(handle);
+    *state.engine.lock().map_err(|_| "engine lock")? = Some(Running::Kirikiri(handle));
     Ok(())
 }
 
@@ -570,7 +599,7 @@ pub async fn vn_play(app: AppHandle, state: tauri::State<'_, VnState>, id: Strin
 /// empty when nothing new.
 #[tauri::command]
 pub fn vn_frame(state: tauri::State<'_, VnState>, serial: u64) -> tauri::ipc::Response {
-    let frame = state.engine.lock().ok().and_then(|engine| engine.as_ref().map(|e| e.frame.clone()));
+    let frame = state.engine.lock().ok().and_then(|engine| engine.as_ref().map(|e| e.frame()));
     let mut out = Vec::new();
     if let Some(frame) = frame {
         if let Ok(frame) = frame.lock() {
@@ -625,6 +654,10 @@ pub struct MenuEntry {
 /// The game's menu bar, two levels deep, without what it hides.
 #[tauri::command]
 pub async fn vn_menu(state: tauri::State<'_, VnState>) -> Result<Vec<MenuEntry>, String> {
+    // NScripter games have no menu bar (their menu is the right click's).
+    if state.engine.lock().map_err(|_| "engine lock")?.as_ref().is_some_and(|e| matches!(e, Running::Nscripter(_))) {
+        return Ok(Vec::new());
+    }
     // One line per item: path, caption, enabled, children (tab-separated).
     const SCRIPT: &str = r#"(typeof global.kag == "undefined" || kag.menu === void) ? "" : (function(){ var out = []; var top = kag.menu.children; for (var i = 0; i < top.count; i++) { var m = top[i]; if (!m.visible) continue; out.add(i + "\t" + m.caption + "\t" + (m.enabled ? 1 : 0) + "\t" + m.children.count); for (var j = 0; j < m.children.count; j++) { var c = m.children[j]; if (!c.visible) continue; out.add(i + "." + j + "\t" + c.caption + "\t" + (c.enabled ? 1 : 0) + "\t" + c.children.count); } } return out.join("\n"); })()"#;
     let (reply_tx, reply_rx) = std::sync::mpsc::channel();
@@ -681,7 +714,7 @@ pub struct EditState {
 /// Send a control command to the running game's engine thread.
 fn run(state: &VnState, method: &str, params: serde_json::Value, reply: Option<std::sync::mpsc::Sender<Option<serde_json::Value>>>) -> Result<(), String> {
     let engine = state.engine.lock().map_err(|_| "engine lock")?;
-    engine.as_ref().ok_or("No game is running")?.send(engine::Command::Run(method.to_string(), params.to_string(), reply));
+    engine.as_ref().ok_or("No game is running")?.send(Command::Run(method.to_string(), params.to_string(), reply));
     Ok(())
 }
 
@@ -700,6 +733,41 @@ fn log(data_dir: &std::path::Path, line: &str) {
     let stamp = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or_default();
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(data_dir.join("vn.log")) {
         let _ = writeln!(file, "{stamp} {line}");
+    }
+}
+
+/// A request to the running game's engine thread.
+#[allow(dead_code)]
+pub enum Command {
+    /// A control command (method, JSON params) and where its result goes.
+    Run(String, String, Option<std::sync::mpsc::Sender<Option<serde_json::Value>>>),
+    Stop,
+}
+
+/// The game playing now, and which engine plays it.
+enum Running {
+    Kirikiri(engine::Handle),
+    Nscripter(ons::Handle),
+}
+
+impl Running {
+    fn send(&self, command: Command) {
+        match self {
+            Running::Kirikiri(handle) => handle.send(command),
+            Running::Nscripter(handle) => handle.send(command),
+        }
+    }
+    fn stop(self) {
+        match self {
+            Running::Kirikiri(handle) => handle.stop(),
+            Running::Nscripter(handle) => handle.stop(),
+        }
+    }
+    fn frame(&self) -> Arc<Mutex<Frame>> {
+        match self {
+            Running::Kirikiri(handle) => handle.frame.clone(),
+            Running::Nscripter(handle) => handle.frame.clone(),
+        }
     }
 }
 
@@ -730,12 +798,6 @@ mod engine {
         fn krkr2_ios_stop();
         fn krkr2_ios_abort();
         fn krkr2_ios_free(text: *mut c_char);
-    }
-
-    pub enum Command {
-        /// A control command (method, JSON params) and where its result goes.
-        Run(String, String, Option<mpsc::Sender<Option<serde_json::Value>>>),
-        Stop,
     }
 
     pub struct Handle {
@@ -976,14 +1038,185 @@ mod engine {
 
 }
 
+/// NScripter games: ONScripter (its library runs the game on a thread of its
+/// own; a thread here follows it: frames, text, ending).
+#[cfg(target_os = "ios")]
+mod ons {
+    use super::*;
+    use std::ffi::{c_char, c_int, c_void, CStr, CString};
+    use tauri::Manager;
+    use std::sync::mpsc;
+    use std::time::{Duration, Instant};
+
+    unsafe extern "C" {
+        fn ons_kofu_start(game: *const c_char, saves: *const c_char, font: *const c_char) -> *mut c_char;
+        fn ons_kofu_command(method: *const c_char, params: *const c_char) -> *mut c_char;
+        fn ons_kofu_frame(width: *mut u32, height: *mut u32, serial: *mut u64) -> *const c_void;
+        fn ons_kofu_live() -> c_int;
+        fn ons_kofu_error() -> *mut c_char;
+        fn ons_kofu_stop(wait_ms: c_int) -> c_int;
+        fn ons_kofu_free(text: *mut c_char);
+    }
+
+    /// How long a game may take to close (it saves first).
+    const STOP_WAIT_MS: c_int = 3000;
+
+    pub struct Handle {
+        sender: mpsc::Sender<Command>,
+        pub frame: Arc<Mutex<Frame>>,
+    }
+
+    impl Handle {
+        pub fn send(&self, command: Command) {
+            let _ = self.sender.send(command);
+        }
+        pub fn stop(self) {
+            let _ = self.sender.send(Command::Stop);
+        }
+    }
+
+    fn take(text: *mut c_char) -> Option<String> {
+        if text.is_null() {
+            return None;
+        }
+        let out = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
+        unsafe { ons_kofu_free(text) };
+        Some(out)
+    }
+
+    fn command(method: &str, params: &str) -> Option<serde_json::Value> {
+        let method = CString::new(method).ok()?;
+        let params = CString::new(params).ok()?;
+        let reply = take(unsafe { ons_kofu_command(method.as_ptr(), params.as_ptr()) })?;
+        let value: serde_json::Value = serde_json::from_str(&reply).ok()?;
+        value.get("result").cloned()
+    }
+
+    /// Start `game` (its folder; saves go there too, as on Windows).
+    pub async fn start(app: AppHandle, game: PathBuf) -> Result<Handle, String> {
+        // The font the game's text is drawn with (bundled with KrKr2's
+        // resources; Windows games ask for MS Gothic and the like).
+        let font = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|dir| dir.join("krkr2").join("NotoSansCJK-Regular.ttc")))
+            .filter(|font| font.exists())
+            .ok_or("the engine's font isn't in the app")?;
+        let data_dir = app.path().app_data_dir().ok();
+        let started = tauri::async_runtime::spawn_blocking(move || {
+            // A game still closing (another one was just opened) ends first.
+            if unsafe { ons_kofu_live() } != 0 {
+                unsafe { ons_kofu_stop(STOP_WAIT_MS) };
+            }
+            let path = |p: &PathBuf| CString::new(p.to_string_lossy().as_bytes()).unwrap_or_default();
+            let (game, font) = (path(&game), path(&font));
+            match take(unsafe { ons_kofu_start(game.as_ptr(), game.as_ptr(), font.as_ptr()) }) {
+                Some(error) => Err(error),
+                None => Ok(()),
+            }
+        })
+        .await
+        .map_err(|err| err.to_string())?;
+        started?;
+        let frame = Arc::new(Mutex::new(Frame::default()));
+        let (sender, commands) = mpsc::channel::<Command>();
+        let shared = frame.clone();
+        std::thread::Builder::new()
+            .name("onscripter".into())
+            .spawn(move || follow(app, commands, shared, data_dir))
+            .map_err(|err| err.to_string())?;
+        Ok(Handle { sender, frame })
+    }
+
+    fn follow(app: AppHandle, commands: mpsc::Receiver<Command>, frame: Arc<Mutex<Frame>>, data_dir: Option<PathBuf>) {
+        let step = Duration::from_micros(16_667);
+        let mut next = Instant::now();
+        let mut last_serial = u64::MAX;
+        let mut last_text = String::new();
+        let mut tick = 0u64;
+        loop {
+            loop {
+                match commands.try_recv() {
+                    Ok(Command::Run(method, params, reply)) => {
+                        let result = command(&method, &params);
+                        if let Some(reply) = reply {
+                            let _ = reply.send(result);
+                        }
+                    }
+                    Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
+                        unsafe { ons_kofu_stop(STOP_WAIT_MS) };
+                        return;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                }
+            }
+            if unsafe { ons_kofu_live() } == 0 {
+                // The game quit (its own menu), or an error ended it: why.
+                let error = take(unsafe { ons_kofu_error() });
+                if let (Some(error), Some(dir)) = (&error, &data_dir) {
+                    super::log(dir, &format!("game ended: {error}"));
+                }
+                let _ = app.emit("vn-ended", error);
+                unsafe { ons_kofu_stop(0) };
+                return;
+            }
+            let (mut width, mut height, mut serial) = (0u32, 0u32, 0u64);
+            let pixels = unsafe { ons_kofu_frame(&mut width, &mut height, &mut serial) };
+            if !pixels.is_null() && serial != last_serial {
+                last_serial = serial;
+                let bytes = unsafe { std::slice::from_raw_parts(pixels as *const u8, width as usize * height as usize * 4) };
+                if let Ok(mut shared) = frame.lock() {
+                    shared.width = width;
+                    shared.height = height;
+                    shared.serial = serial;
+                    shared.rgba.clear();
+                    shared.rgba.extend_from_slice(bytes);
+                    for pixel in shared.rgba.chunks_exact_mut(4) {
+                        pixel[3] = 255;
+                    }
+                }
+            }
+            tick += 1;
+            if tick % 6 == 0 {
+                if let Some(glyphs) = command("screen_text", "{}").and_then(|v| v.get("glyphs").cloned()) {
+                    let text = glyphs.to_string();
+                    if text != last_text {
+                        last_text = text;
+                        let _ = app.emit("vn-screen", glyphs);
+                    }
+                }
+            }
+            next += step;
+            let now = Instant::now();
+            if next > now {
+                std::thread::sleep(next - now);
+            } else {
+                next = now;
+            }
+        }
+    }
+}
+
+#[cfg(not(target_os = "ios"))]
+mod ons {
+    use super::*;
+
+    pub struct Handle {
+        pub frame: Arc<Mutex<Frame>>,
+    }
+
+    impl Handle {
+        pub fn send(&self, _command: Command) {}
+        pub fn stop(self) {}
+    }
+
+    pub async fn start(_app: AppHandle, _game: PathBuf) -> Result<Handle, String> {
+        Err("Playing visual novels works on iPhone and iPad for now".into())
+    }
+}
+
 #[cfg(not(target_os = "ios"))]
 mod engine {
     use super::*;
-
-    #[allow(dead_code)]
-    pub enum Command {
-        Run(String, String, Option<std::sync::mpsc::Sender<Option<serde_json::Value>>>),
-    }
 
     pub struct Handle {
         pub frame: Arc<Mutex<Frame>>,

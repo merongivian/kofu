@@ -8094,3 +8094,14 @@ kbd {
   line-height: 1.6;
   white-space: pre-wrap;
 }
+
+/* A game's engine (the same names as the engine filter). */
+.vn-engine-tag {
+  display: inline-block;
+  margin: 2px 0 4px;
+  padding: 1px 8px;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  font-size: 12px;
+  color: var(--muted);
+}

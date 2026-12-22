@@ -1,14 +1,17 @@
-//! Checking a torrent before download: does it hold a KiriKiri game?
+//! Checking a torrent before download: does it hold a KiriKiri or NScripter
+//! game?
 //!
-//! The app only plays KiriKiri (XP3) games: the game's data is a `data.xp3`
-//! file (or a folder with `startup.tjs`). Before a game is downloaded, its
-//! page checks the torrent's file list. That list is part of the torrent's
-//! metadata (a few KB from its peers), so no game data is downloaded.
+//! The app plays KiriKiri (XP3) games (the game's data is a `data.xp3` file,
+//! or a folder with `startup.tjs`) and NScripter games (its script,
+//! `nscript.dat` or `0.txt`…). Before a game is downloaded, its page checks
+//! the torrent's file list. That list is part of the torrent's metadata (a
+//! few KB from its peers), so no game data is downloaded.
 //!
 //! When the game is inside a zip, rar or 7z file, the app reads just that
 //! archive's file list (its table of contents) with small random reads from
-//! the torrent, and looks for `data.xp3` there. Only the pieces holding the
-//! archive's file list are fetched; the archive itself is not downloaded.
+//! the torrent, and looks for those game files there. Only the pieces
+//! holding the archive's file list are fetched; the archive itself is not
+//! downloaded.
 //!
 //! Each torrent is checked once per app run and the answer is kept.
 
@@ -32,11 +35,11 @@ const MAX_ARCHIVES: usize = 4;
 /// What a check found in a torrent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VnCheck {
-    /// `true`: the game's KiriKiri data is there; `false`: it is not; `null`:
-    /// the archive could not be read.
+    /// `true`: the game's KiriKiri or NScripter files are there; `false`: they
+    /// are not; `null`: the archive could not be read.
     pub supported: Option<bool>,
     /// What was found, for the game's page: "data.xp3",
-    /// "data.xp3 inside game.zip", "no data.xp3 in the torrent"…
+    /// "data.xp3 inside game.zip", "no game files in the torrent"…
     pub detail: String,
     /// Parts of the game's archive when it is multi-part (a RAR volume set
     /// or a split file like `.7z.001`, `.7z.002`…).
@@ -64,8 +67,8 @@ fn key_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// Check a magnet link's torrent for a KiriKiri game, without downloading
-/// the game. Kept for the app run: a torrent is checked only once.
+/// Check a magnet link's torrent for a KiriKiri or NScripter game, without
+/// downloading the game. Kept for the app run: a torrent is checked only once.
 pub async fn check_torrent(link: &str) -> Result<VnCheck> {
     let link = link.trim();
     if !link.starts_with("magnet:") {
@@ -199,9 +202,9 @@ async fn inspect_torrent(session: &std::sync::Arc<librqbit::Session>, handle: &s
     let groups = crate::visual_novels::archive_groups(&names);
     if groups.is_empty() {
         let detail = if names.iter().any(|name| is_console_file(name)) {
-            "no data.xp3 in the torrent (a Switch game file)".into()
+            "no KiriKiri or NScripter game files in the torrent (a Switch game file)".into()
         } else {
-            "no data.xp3 in the torrent".into()
+            "no KiriKiri or NScripter game files in the torrent".into()
         };
         return Ok(VnCheck { supported: Some(false), detail, parts: None, encrypted: false });
     }
@@ -271,7 +274,7 @@ async fn inspect_torrent(session: &std::sync::Arc<librqbit::Session>, handle: &s
         return Ok(VnCheck { supported: None, detail, parts: None, encrypted: false });
     }
     let looked: Vec<&str> = groups.iter().take(MAX_ARCHIVES).map(|group| base_name(&group.archive)).collect();
-    Ok(VnCheck { supported: Some(false), detail: format!("no data.xp3 inside {}", looked.join(", ")), parts: None, encrypted: false })
+    Ok(VnCheck { supported: Some(false), detail: format!("no KiriKiri or NScripter game files inside {}", looked.join(", ")), parts: None, encrypted: false })
 }
 
 /// The file's name without its folders.
@@ -279,10 +282,10 @@ fn base_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// A file the app can start a KiriKiri game with.
+/// A file the app can start a KiriKiri or NScripter game with.
 fn is_game_file(path: &str) -> bool {
     let name = base_name(path).to_lowercase();
-    name == "data.xp3" || name == "startup.tjs"
+    name == "data.xp3" || name == "startup.tjs" || crate::visual_novels::NSCRIPTER_SCRIPTS.contains(&name.as_str())
 }
 
 /// The game's main data file.
@@ -689,6 +692,8 @@ mod tests {
         assert!(is_game_file("ゲーム/data.xp3"));
         assert!(is_game_file("DATA.XP3"));
         assert!(is_game_file("startup.tjs"));
+        assert!(is_game_file("narcissu/nscript.dat"));
+        assert!(is_game_file("NSCRIPTER/0.txt"));
         assert!(!is_game_file("game.exe"));
         assert_eq!(archive_ext("folder/Game.zip"), Some("zip"));
         assert_eq!(archive_ext("Game.RAR"), Some("rar"));

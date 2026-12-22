@@ -138,6 +138,10 @@ pub trait VnSource: Send + Sync {
     fn search(&self, _text: String) -> BoxFuture<'static, Result<Vec<crate::visual_novels::VnTitle>>> {
         Box::pin(async { Ok(Vec::new()) })
     }
+    /// The engine a catalog game is made with, when the source knows it.
+    fn engine_of(&self, _vn_id: &str) -> Option<crate::visual_novels::Engine> {
+        None
+    }
 }
 
 #[cfg(kotoba_private)]

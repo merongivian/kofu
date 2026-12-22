@@ -177,14 +177,14 @@
 			path = desktop;
 			sourceTree = "<group>";
 		};
-		"TEMP_9E37FE96-7AAF-4295-AF69-04017EFD2068" /* x86_64 */ = {
+		"TEMP_36DA2ED1-1C42-4CAF-9C01-7854D2B0EA1A" /* x86_64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
 			path = x86_64;
 			sourceTree = "<group>";
 		};
-		"TEMP_C5EFCF47-A30A-4632-9A53-57BF0DC6B6BC" /* arm64 */ = {
+		"TEMP_4FDBFC8B-487A-4981-B380-49977161268E" /* arm64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
@@ -450,7 +450,7 @@
 				);
 				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
 				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
-				OTHER_LDFLAGS = "$(inherited) -force_load $(PROJECT_DIR)/Externals/krkr2/libkrkr2_plugins.a $(PROJECT_DIR)/Externals/krkr2/libkrkr2_ios.a -lc++ -liconv -lz -lbz2 -framework AudioToolbox -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework GameController -framework CoreHaptics -framework CoreMotion -framework UniformTypeIdentifiers -framework CoreFoundation -framework CoreBluetooth";
+				OTHER_LDFLAGS = "$(inherited) -force_load $(PROJECT_DIR)/Externals/krkr2/libkrkr2_plugins.a $(PROJECT_DIR)/Externals/krkr2/libkrkr2_ios.a $(PROJECT_DIR)/Externals/onscripter/libons_kofu.a -lc++ -liconv -lz -lbz2 -framework AudioToolbox -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework GameController -framework CoreHaptics -framework CoreMotion -framework UniformTypeIdentifiers -framework CoreFoundation -framework CoreBluetooth";
 				PRODUCT_BUNDLE_IDENTIFIER = com.kotoba.player;
 				PRODUCT_NAME = "Kotoba";
 				SDKROOT = iphoneos;
@@ -484,7 +484,7 @@
 				);
 				"LIBRARY_SEARCH_PATHS[arch=arm64]" = "$(inherited) $(PROJECT_DIR)/Externals/arm64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
 				"LIBRARY_SEARCH_PATHS[arch=x86_64]" = "$(inherited) $(PROJECT_DIR)/Externals/x86_64/$(CONFIGURATION) $(SDKROOT)/usr/lib/swift $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift/$(PLATFORM_NAME) $(DEVELOPER_DIR)/Toolchains/XcodeDefault.xctoolchain/usr/lib/swift-5.0/$(PLATFORM_NAME)";
-				OTHER_LDFLAGS = "$(inherited) -force_load $(PROJECT_DIR)/Externals/krkr2/libkrkr2_plugins.a $(PROJECT_DIR)/Externals/krkr2/libkrkr2_ios.a -lc++ -liconv -lz -lbz2 -framework AudioToolbox -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework GameController -framework CoreHaptics -framework CoreMotion -framework UniformTypeIdentifiers -framework CoreFoundation -framework CoreBluetooth";
+				OTHER_LDFLAGS = "$(inherited) -force_load $(PROJECT_DIR)/Externals/krkr2/libkrkr2_plugins.a $(PROJECT_DIR)/Externals/krkr2/libkrkr2_ios.a $(PROJECT_DIR)/Externals/onscripter/libons_kofu.a -lc++ -liconv -lz -lbz2 -framework AudioToolbox -framework AVFoundation -framework CoreAudio -framework CoreMedia -framework CoreVideo -framework VideoToolbox -framework GameController -framework CoreHaptics -framework CoreMotion -framework UniformTypeIdentifiers -framework CoreFoundation -framework CoreBluetooth";
 				PRODUCT_BUNDLE_IDENTIFIER = com.kotoba.player;
 				PRODUCT_NAME = "Kotoba";
 				SDKROOT = iphoneos;

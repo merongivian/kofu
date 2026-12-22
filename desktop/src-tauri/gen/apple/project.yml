@@ -94,11 +94,13 @@ targets:
         ALWAYS_EMBED_SWIFT_STANDARD_LIBRARIES: true
         # The KrKr2 engine (visual novels; scripts/install-krkr2.sh): its
         # plugins register themselves at startup, hence -force_load; the
-        # frameworks are SDL3's, FFmpeg's and OpenAL's.
+        # frameworks are SDL3's, FFmpeg's and OpenAL's. ONScripter
+        # (NScripter games; scripts/install-onscripter.sh) needs no more.
         OTHER_LDFLAGS: >-
           $(inherited)
           -force_load $(PROJECT_DIR)/Externals/krkr2/libkrkr2_plugins.a
           $(PROJECT_DIR)/Externals/krkr2/libkrkr2_ios.a
+          $(PROJECT_DIR)/Externals/onscripter/libons_kofu.a
           -lc++ -liconv -lz -lbz2
           -framework AudioToolbox -framework AVFoundation -framework CoreAudio
           -framework CoreMedia -framework CoreVideo -framework VideoToolbox
