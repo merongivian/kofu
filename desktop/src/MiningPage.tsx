@@ -464,11 +464,15 @@ const latestPicture = (cards: MinedCard[], level: "show" | "episode" = "show") =
   return latest ? pictureOf(latest) : null;
 };
 /** A manga's cards: no video time and no audio (songs aren't manga). */
-const isManga = (group: ShowGroup) => cardsOf(group).every((card) => card.start == null && !card.audio && !card.show?.song);
+const isManga = (group: ShowGroup) =>
+  cardsOf(group).every((card) => card.start == null && !card.audio && !card.show?.song && !card.show?.visual_novel);
+/** A visual novel's deck: cards mined while playing it. */
+const isVisualNovel = (group: ShowGroup) => cardsOf(group).some((card) => card.show?.visual_novel);
 /** An artist's deck: cards mined from songs (Now Playing's lyrics). */
 const isMusic = (group: ShowGroup) => cardsOf(group).some((card) => card.show?.song);
 /** Which filter a deck falls under. */
-const deckKind = (group: ShowGroup) => (isMusic(group) ? "music" : isManga(group) ? "manga" : "video");
+const deckKind = (group: ShowGroup) =>
+  isMusic(group) ? "music" : isVisualNovel(group) ? "visual-novels" : isManga(group) ? "manga" : "video";
 
 /**
  * The cards as a list to drill into: shows, manga and films; then seasons
@@ -540,7 +544,7 @@ function CardBrowser({
     }
   };
   /** Which decks to list: all, from videos (series and films), or manga. */
-  const [kind, setKind] = useState<"all" | "video" | "manga" | "music">("all");
+  const [kind, setKind] = useState<"all" | "video" | "manga" | "music" | "visual-novels">("all");
   // Alphabetical, like Anki's decks (numbers in order: "Vol. 2" before
   // "Vol. 10").
   const groups = (kind === "all" ? all : all.filter((g) => deckKind(g) === kind))
@@ -587,13 +591,13 @@ function CardBrowser({
   // What this level lists.
   let level: React.ReactNode;
   // Each show, manga, season, episode or chapter is a deck (as in Anki).
-  let title = kind === "video" ? "Video decks" : kind === "manga" ? "Manga decks" : kind === "music" ? "Music decks" : "All decks";
+  let title = kind === "video" ? "Video decks" : kind === "manga" ? "Manga decks" : kind === "music" ? "Music decks" : kind === "visual-novels" ? "Visual novel decks" : "All decks";
   if (!group) {
     level = groups.map((g) => (
       <BrowserRow
         key={showKey(g)}
         title={g.title}
-        detail={g.movie ? "Film" : isMusic(g) ? "Artist" : isManga(g) ? "Manga" : "Series"}
+        detail={g.movie ? "Film" : isMusic(g) ? "Artist" : isVisualNovel(g) ? "Visual novel" : isManga(g) ? "Manga" : "Series"}
         {...(g.movie
           ? { counts: deckCounts(g.cards) }
           : { count: g.seasons.reduce((sum, s) => sum + s.episodes.length, 0) })}
@@ -664,6 +668,7 @@ function CardBrowser({
             <option value="video">Video</option>
             <option value="manga">Manga</option>
             <option value="music">Music</option>
+            <option value="visual-novels">Visual Novels</option>
           </select>
         )}
         {!group && (

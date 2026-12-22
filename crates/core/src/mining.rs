@@ -265,6 +265,10 @@ pub struct ShowRef {
     /// such cards have no picture of their own.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub song: bool,
+    /// A visual novel's card: the game is the "show"; its picture is the
+    /// game's screen when mined.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub visual_novel: bool,
     /// The show's picture in the deck list (a song's artist photo): a file
     /// in the media directory, shared by its cards.
     #[serde(default, skip_serializing_if = "Option::is_none")]

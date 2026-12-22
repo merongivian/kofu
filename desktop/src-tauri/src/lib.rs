@@ -1435,6 +1435,7 @@ async fn music_mine_card(
         song: true,
         picture,
         episode_picture,
+        ..Default::default()
     });
     let timed = line.end > line.start;
     let audio = async {
@@ -1995,7 +1996,7 @@ async fn ai_explain(
     app: AppHandle,
     state: tauri::State<'_, AppState>,
     request: String,
-    // "manga", "video" or "song".
+    // "manga", "video", "song" or "visual_novel".
     kind: String,
     // The manga or show, and the chapter or episode.
     title: String,
@@ -2007,6 +2008,7 @@ async fn ai_explain(
     use jp_tv_core::secondary;
     let video = kind == "video";
     let song = kind == "song";
+    let novel = kind == "visual_novel";
     // A part picked (character range): it's explained in detail; none (or
     // all of it): the whole line, piece by piece.
     let line = text.replace('\n', "");
@@ -2037,6 +2039,15 @@ async fn ai_explain(
             "Song",
             "Artist",
         )
+    } else if novel {
+        (
+            if title.is_empty() { "a Japanese visual novel".to_string() } else { format!("the visual novel \"{title}\"") },
+            "one line of its text (narration or dialogue)",
+            "line",
+            "the lines read just before it, up to this one (marked >>> <<<)",
+            "Visual novel",
+            "Scene",
+        )
     } else if video {
         (
             if title.is_empty() { "a Japanese show or film".to_string() } else { format!("\"{title}\" (a Japanese show or film)") },
@@ -2059,6 +2070,8 @@ async fn ai_explain(
     let verb = if song { "listen to" } else if video { "watch" } else { "read" };
     let first = if song {
         "Lyrics are often poetic: subjects and particles get dropped, and a line can be a fragment of a sentence running into the next. Say so briefly when that's the case."
+    } else if novel {
+        "The text comes straight from the game, so it's exact. A line can be a fragment of a sentence that runs on from the one before; say so briefly when that's the case."
     } else if video {
         "If the line looks mistranscribed or cut off mid-sentence (subtitles sometimes are), say so first, briefly."
     } else {
@@ -2690,6 +2703,33 @@ async fn manga_mine(
         .await
         .map_err(|err| format!("{err:#}"))?;
     outcome.warnings.extend(picture_warning);
+    // No time in a video.
+    outcome.card.start = None;
+    outcome.card.end = None;
+    with_word_audio(&state, &mut outcome.card).await;
+    let mut store = state.mining.lock().await;
+    store.cards.push(outcome.card.clone());
+    store.save(&state.cards_path()).map_err(|err| format!("saving card: {err:#}"))?;
+    let _ = app.emit("mined-card", &outcome);
+    Ok(outcome)
+}
+
+/// Mine a visual novel's line: the word (or just the sentence), with the
+/// game's screen as the picture (taken by the page); no audio.
+#[tauri::command]
+async fn vn_mine(
+    app: AppHandle,
+    state: tauri::State<'_, AppState>,
+    title: String,
+    mut line: LineSelection,
+    image: Option<CapturedFile>,
+) -> Result<MineOutcome, String> {
+    with_word_details(&state, &mut line).await?;
+    line.show = Some(jp_tv_core::mining::ShowRef { title: title.clone(), visual_novel: true, ..Default::default() });
+    let image = image.map(CapturedFile::decode).transpose()?;
+    let mut outcome = mining::mine_captured(line, image, None, &state.media_dir(), Some(title))
+        .await
+        .map_err(|err| format!("{err:#}"))?;
     // No time in a video.
     outcome.card.start = None;
     outcome.card.end = None;
@@ -3860,6 +3900,7 @@ pub fn run() {
             manga_delete,
             manga_jobs,
             manga_mine,
+            vn_mine,
             word_audio,
             manga_read,
             manga_read_close,

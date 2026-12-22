@@ -895,18 +895,6 @@ mod engine {
                         }
                     }
                     Command::Stop => {
-                        // Which language and which file the scene came from
-                        // (vn.log), to see why a game shows another language.
-                        if let (Some(dir), Some(state)) = (
-                            &data_dir,
-                            command(
-                                "eval",
-                                r#"{"script":"(typeof global.kag == \"undefined\") ? \"no kag\" : (\"language=\" + kag.sflags.language + \" scene=\" + kag.conductor.curStorage + \" from=\" + Storages.getPlacedPath(kag.conductor.curStorage))"}"#,
-                            )
-                            .and_then(|v| v.get("value").and_then(|t| t.as_str()).map(str::to_string)),
-                        ) {
-                            super::log(dir, &format!("game closed: {state}"));
-                        }
                         // As when the player closes the game's window: KAG
                         // games keep their settings (language, text speed,
                         // read marks) by saving them then.
@@ -947,7 +935,7 @@ mod engine {
                     }
                 }
             }
-            // The message window's text, a few times a second.
+            // The text field and the text on screen, a few times a second.
             tick += 1;
             if tick % 6 == 0 {
                 // A text field focused: "1" and its text, else "0".
@@ -965,10 +953,13 @@ mod engine {
                     last_edit = edit.clone();
                     let _ = app.emit("vn-edit", edit);
                 }
-                if let Some(text) = command("text", "").and_then(|v| v.get("text").and_then(|t| t.as_str()).map(str::to_string)) {
+                // The game's own text on screen (each character and its
+                // box), for reading and looking up: sent when it changes.
+                if let Some(glyphs) = command("screen_text", "{}").and_then(|v| v.get("glyphs").cloned()) {
+                    let text = glyphs.to_string();
                     if text != last_text {
-                        last_text = text.clone();
-                        let _ = app.emit("vn-text", text);
+                        last_text = text;
+                        let _ = app.emit("vn-screen", glyphs);
                     }
                 }
             }

@@ -2,6 +2,13 @@ import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { PosterArt } from "./PosterArt";
+import { DictionaryPopup, type Coverage, type LookupResult, type TermGroup } from "./dictionary";
+import SubtitleLines from "./overlay/SubtitleLines";
+import { hoverOffset, useLookup } from "./overlay/useLookup";
+import type { Cue } from "./overlay/types";
+import { playWord } from "./wordAudio";
+import { AiExplanation, EMPTY_EXPLANATION, useAiExplain, type Focus } from "./AiExplain";
+import { hitTest, screenLines, type Glyph, type ScreenLine } from "./vnText";
 
 /** A game in the catalog (see `jp_tv_core::visual_novels`). */
 type VnTitle = {
@@ -50,6 +57,7 @@ type CandidateCheck = { loading: boolean; result?: VnCheck; error?: string };
 
 type Props = {
   onError: (message: string | null) => void;
+  onNotice?: (message: string) => void;
   /** A game's page is open: how to go back to the list (the app's top-left
    * button does it). */
   onBackChange?: (back: (() => void) | null) => void;
@@ -80,7 +88,7 @@ type Sort = (typeof SORTS)[number][0];
 /** Visual novels: free KiriKiri games (VNDB's catalog, downloaded from their
  * official page when picked) and the library; plays them with the built-in
  * engine (iPhone and iPad). */
-export default function VisualNovelsPage({ onError, onBackChange }: Props) {
+export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Props) {
   const [tab, setTab] = useState<"browse" | "library">("browse");
   const [catalog, setCatalog] = useState<VnTitle[] | null>(null);
   const [library, setLibrary] = useState<VnEntry[]>([]);
@@ -701,7 +709,7 @@ export default function VisualNovelsPage({ onError, onBackChange }: Props) {
         </>
       )}
 
-      {playing && <VnPlayer entry={playing} onClose={() => setPlaying(null)} onError={onError} />}
+      {playing && <VnPlayer entry={playing} onClose={() => setPlaying(null)} onError={onError} onNotice={onNotice} />}
     </div>
   );
 }
@@ -764,12 +772,42 @@ const offPhone = (caption: string) => /フルスクリーン|ウィンドウ表�
  * game's sliders; a quicker one is a click (as Kirikiroid2 does). */
 const HOLD_MS = 150;
 const MOVE_PX = 8;
+/** On the game's text a finger may wander this far and still pick the
+ * word (fingers shift); further, the touch does nothing. */
+const TEXT_SLOP_PX = 28;
+
+/** A line read, for the panel's list and the AI's context. */
+type ReadLine = { text: string; speaker: string | null };
+const UPRIGHT_QUERY = "(orientation: portrait)";
+
+/** Each line's translation under it (remembered on or off). */
+const TRANSLATE_KEY = "kofu.vn.translate";
+const readOn = (key: string) => {
+  try {
+    return localStorage.getItem(key) !== "0";
+  } catch {
+    return true;
+  }
+};
+
+/** A read line as the dictionary and the AI take it. */
+const cueOf = (index: number, line: ReadLine): Cue => ({ start: index, end: index + 1, text: line.text, style: "", positioned: false });
 
 /** The game, sideways and full screen (as visual novel players do). Touch
  * works as a mouse: a tap clicks, touch and hold drags, two fingers are a
  * right click. One faint ⋯ opens: the game's own menu bar (as Kirikiroid2
  * shows it), the keyboard (games that ask for a name) and close. */
-function VnPlayer({ onClose, onError }: { entry: VnEntry; onClose: () => void; onError: (m: string | null) => void }) {
+function VnPlayer({
+  entry,
+  onClose,
+  onError,
+  onNotice,
+}: {
+  entry: VnEntry;
+  onClose: () => void;
+  onError: (m: string | null) => void;
+  onNotice?: (m: string) => void;
+}) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const keyboardRef = useRef<HTMLInputElement>(null);
   const [gameMenu, setGameMenu] = useState<MenuEntry[] | null>(null);
@@ -781,10 +819,216 @@ function VnPlayer({ onClose, onError }: { entry: VnEntry; onClose: () => void; o
    * so it doesn't move the game's pointer onto something. */
   const lastAt = useRef({ x: 2, y: 2 });
 
-  // Sideways and without the status bar while playing (as videos); the rest
-  // of the app stays upright.
+  // ------------------------------------------------- the game's own text --
+  // What the game shows (the engine says which characters are where), the
+  // lines read so far, and the panel beside the game: the lines, a word
+  // looked up (tap it in the game), or the AI's explanation.
+  const [screen, setScreen] = useState<ScreenLine[]>([]);
+  const screenRef = useRef<ScreenLine[]>([]);
+  const [read, setRead] = useState<ReadLine[]>([]);
+  const readRef = useRef<ReadLine[]>([]);
+  readRef.current = read;
+  const [panel, setPanel] = useState(false);
+  /** The phone held upright: the game on top, its lines under it (as the
+   * video player upright); the game's text isn't tapped for words then. */
+  const [upright, setUpright] = useState(() => window.matchMedia(UPRIGHT_QUERY).matches);
   useEffect(() => {
-    invoke("set_orientation", { mode: "landscape" }).catch(() => {});
+    const query = window.matchMedia(UPRIGHT_QUERY);
+    const changed = () => setUpright(query.matches);
+    query.addEventListener("change", changed);
+    return () => query.removeEventListener("change", changed);
+  }, []);
+  const uprightRef = useRef(upright);
+  uprightRef.current = upright;
+  /** The lines show: always upright, beside the game when asked sideways. */
+  const showLines = panel || upright;
+  const panelRef = useRef<HTMLDivElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
+  const [coverage, setCoverage] = useState<Coverage | null>(null);
+  const hasDictionaries = coverage === null || coverage.words || coverage.kanji;
+  const lookupWord = useCallback((text: string) => invoke<LookupResult>("dictionary_lookup", { text }), []);
+  // Positioned against the player, which is always there (the panel may
+  // not be yet: a word tapped in the game opens it).
+  const playerRef = useRef<HTMLDivElement>(null);
+  const { hover, scan, hide } = useLookup({ stage: playerRef, lookup: lookupWord, hasDictionaries });
+  const ai = useAiExplain(useCallback((message: string) => onError(message), [onError]));
+  /** The line the AI explains (its place in `read`). */
+  const [aiFor, setAiFor] = useState<number | null>(null);
+  const [mined, setMined] = useState<Set<string>>(new Set());
+  const [miningWord, setMiningWord] = useState<string | null>(null);
+
+  // Translations of the lines (machine translation, as for lyrics), by
+  // their text: each line once, when it's done appearing.
+  const [translate, setTranslate] = useState(() => readOn(TRANSLATE_KEY));
+  const [translations, setTranslations] = useState<Record<string, string>>({});
+  const [translatedBy, setTranslatedBy] = useState("");
+  const [translateError, setTranslateError] = useState<string | null>(null);
+  const asked = useRef(new Set<string>());
+  useEffect(() => {
+    if (!showLines || !translate || translateError) return;
+    const timer = window.setTimeout(() => {
+      const lines = readRef.current
+        .slice(-40)
+        .map((l) => l.text)
+        .filter((text) => !asked.current.has(text));
+      if (!lines.length) return;
+      lines.forEach((text) => asked.current.add(text));
+      invoke<{ translations: string[]; service: string; language: string }>("manga_translate", { lines })
+        .then((result) => {
+          setTranslatedBy(`${result.service} · ${result.language}`);
+          setTranslations((current) => {
+            const next = { ...current };
+            lines.forEach((text, i) => (next[text] = result.translations[i] ?? ""));
+            return next;
+          });
+        })
+        .catch((err) => {
+          lines.forEach((text) => asked.current.delete(text));
+          setTranslateError(String(err));
+        });
+    }, 700);
+    return () => window.clearTimeout(timer);
+  }, [read, showLines, translate, translateError]);
+
+  const toggleTranslate = () => {
+    const on = !translate;
+    setTranslate(on);
+    setTranslateError(null);
+    try {
+      localStorage.setItem(TRANSLATE_KEY, on ? "1" : "0");
+    } catch {
+      // Remembered for this time only.
+    }
+  };
+  const translationOf = (text: string) => (translate ? translations[text] || null : null);
+
+  // The game's place changes (the panel opens): the marked word follows.
+  const [, setLayout] = useState(0);
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const observer = new ResizeObserver(() => setLayout((n) => n + 1));
+    observer.observe(canvas);
+    return () => observer.disconnect();
+  }, []);
+
+  useEffect(() => {
+    invoke<Coverage>("dictionary_coverage")
+      .then(setCoverage)
+      .catch(() => {});
+  }, []);
+
+  useEffect(() => {
+    const stop = listen<Glyph[]>("vn-screen", (event) => {
+      const now = screenLines(event.payload);
+      screenRef.current = now;
+      setScreen(now);
+      // New lines join the list; one still appearing (letter by letter)
+      // grows in place.
+      setRead((old) => {
+        let next = old;
+        for (const line of now) {
+          const recent = next.slice(-40);
+          if (recent.some((r) => r.text.startsWith(line.text))) continue;
+          const last = next[next.length - 1];
+          const entry = { text: line.text, speaker: line.speaker };
+          next = last && line.text.startsWith(last.text) ? [...next.slice(0, -1), entry] : [...next, entry];
+        }
+        return next.length > 300 ? next.slice(-300) : next;
+      });
+    });
+    return () => void stop.then((fn) => fn());
+  }, []);
+
+  /** A line on screen as read (its place in the list). */
+  const readIndexOf = (text: string) => {
+    const lines = readRef.current;
+    for (let i = lines.length - 1; i >= 0; i--) if (lines[i].text.startsWith(text)) return i;
+    return -1;
+  };
+
+  /** Look up the word at a character of a line on screen (held finger). */
+  const lookUpOnScreen = (lineIndex: number, char: number) => {
+    const line = screenRef.current[lineIndex];
+    const index = readIndexOf(line?.text ?? "");
+    const canvas = canvasRef.current;
+    if (!line || index < 0 || !canvas) return;
+    const entry = readRef.current[index];
+    setAiFor(null);
+    setPanel(true);
+    scan(cueOf(index, entry), 0, entry.text, char, canvas);
+  };
+
+  const closePanel = () => {
+    hide();
+    setAiFor(null);
+    setPanel(false);
+  };
+
+  // The list shows the latest line.
+  useEffect(() => {
+    const list = listRef.current;
+    if (list && showLines && !hover && aiFor === null) list.scrollTop = list.scrollHeight;
+  }, [read, showLines, hover, aiFor]);
+
+  /** Ask the AI about a read line (a part of it: `focus`): what was read
+   * before it is the context, nothing after. */
+  const askAi = (index: number, focus: Focus = null) => {
+    const line = readRef.current[index];
+    if (!line) return;
+    const context = readRef.current
+      .slice(Math.max(0, index - 30), index + 1)
+      .map((l, i, all) => {
+        const text = l.speaker ? `${l.speaker}：${l.text}` : l.text;
+        return i === all.length - 1 ? `>>> ${text} <<<` : text;
+      });
+    hide();
+    setAiFor(index);
+    setPanel(true);
+    ai.ask(`vn-${index}`, { kind: "visual_novel", title: entry.title, part: "", text: line.text, context }, focus);
+  };
+
+  /** Mine the looked-up word: the line as its sentence, the game's screen
+   * as its picture. */
+  async function mineWord(group: TermGroup) {
+    if (!hover) return;
+    const word = hover;
+    setMiningWord(`${group.expression}|${group.reading}`);
+    try {
+      const picture = canvasRef.current?.toDataURL("image/jpeg", 0.85) ?? null;
+      const outcome = await invoke<{ warnings: string[] }>("vn_mine", {
+        title: entry.title,
+        line: {
+          text: word.cue.text,
+          start: 0,
+          end: 0,
+          time: 0,
+          translation: null,
+          target: { word: group.expression, reading: group.reading, entry: group, start: hoverOffset(word), length: group.source_len },
+        },
+        image: picture ? { base64: picture, extension: "jpg" } : null,
+      });
+      setMined((current) => new Set(current).add(group.expression));
+      if (outcome.warnings.length) onError(`Mined with gaps: ${outcome.warnings.join("; ")}`);
+      else onNotice?.(`Mined 「${group.expression}」`);
+    } catch (err) {
+      onError(String(err));
+    } finally {
+      setMiningWord(null);
+    }
+  }
+
+  /** The looked-up word marked on the game, when its line is on screen. */
+  const litBoxes = (() => {
+    if (!hover || !showLines) return [];
+    const line = screen.find((l) => hover.cue.text.startsWith(l.text) && l.boxes.length > hover.start);
+    return line ? line.boxes.slice(hover.start, hover.start + hover.length) : [];
+  })();
+
+  // As the phone is held (upright: the game on top, its lines below), and
+  // without the status bar while playing; the rest of the app stays upright.
+  useEffect(() => {
+    invoke("set_orientation", { mode: "free" }).catch(() => {});
     invoke("set_status_bar_hidden", { hidden: true }).catch(() => {});
     invoke("vn_keyboard_without_tap", { allowed: true }).catch(() => {});
     return () => {
@@ -873,14 +1117,27 @@ function VnPlayer({ onClose, onError }: { entry: VnEntry; onClose: () => void; o
     onClose();
   };
 
+  /** Where the game's picture is in the canvas element (fitted inside it,
+   * centred), in page pixels. */
+  const pictureBox = () => {
+    const canvas = canvasRef.current;
+    const { width, height } = size.current;
+    if (!canvas || !width) return null;
+    const box = canvas.getBoundingClientRect();
+    const scale = Math.min(box.width / width, box.height / height);
+    const left = box.left + (box.width - width * scale) / 2;
+    const top = box.top + (box.height - height * scale) / 2;
+    return { left, top, scale, element: box };
+  };
+
   /** A screen point in game pixels. */
   const toGame = (clientX: number, clientY: number) => {
-    const canvas = canvasRef.current;
-    if (!canvas || !size.current.width) return null;
-    const box = canvas.getBoundingClientRect();
+    const picture = pictureBox();
+    if (!picture) return null;
+    const { width, height } = size.current;
     return {
-      x: Math.round(((clientX - box.left) / box.width) * size.current.width),
-      y: Math.round(((clientY - box.top) / box.height) * size.current.height),
+      x: Math.min(width - 1, Math.max(0, Math.round((clientX - picture.left) / picture.scale))),
+      y: Math.min(height - 1, Math.max(0, Math.round((clientY - picture.top) / picture.scale))),
     };
   };
 
@@ -904,7 +1161,12 @@ function VnPlayer({ onClose, onError }: { entry: VnEntry; onClose: () => void; o
     pressed: boolean;
     right: boolean;
     timer: number;
-  }>({ fingers: new Set(), start: null, pressed: false, right: false, timer: 0 });
+    /** Started on the game's text: the word there is looked up on release
+     * (never a click or a drag: the game's text doesn't move the story on). */
+    onText: { line: number; char: number } | null;
+    /** Slid away from the text: nothing happens on release. */
+    cancelled: boolean;
+  }>({ fingers: new Set(), start: null, pressed: false, right: false, timer: 0, onText: null, cancelled: false });
 
   const press = () => {
     const t = touch.current;
@@ -923,7 +1185,11 @@ function VnPlayer({ onClose, onError }: { entry: VnEntry; onClose: () => void; o
       t.start = { ...at, time: Date.now(), clientX: event.clientX, clientY: event.clientY };
       t.pressed = false;
       t.right = false;
-      t.timer = window.setTimeout(press, HOLD_MS);
+      t.cancelled = false;
+      // On the game's text: the word is looked up when the finger lifts.
+      // Elsewhere holding presses, for sliders.
+      t.onText = uprightRef.current ? null : hitTest(screenRef.current, at.x, at.y);
+      if (!t.onText) t.timer = window.setTimeout(press, HOLD_MS);
     } else if (t.fingers.size === 2) {
       // A second finger: a right click (the first one's press is let go).
       window.clearTimeout(t.timer);
@@ -936,7 +1202,14 @@ function VnPlayer({ onClose, onError }: { entry: VnEntry; onClose: () => void; o
   const onPointerMove = (event: React.PointerEvent<HTMLCanvasElement>) => {
     const t = touch.current;
     if (t.fingers.size !== 1 || t.right || !t.start) return;
-    const moved = Math.hypot(event.clientX - t.start.clientX, event.clientY - t.start.clientY) > MOVE_PX;
+    const distance = Math.hypot(event.clientX - t.start.clientX, event.clientY - t.start.clientY);
+    if (t.onText) {
+      // Text is never dragged: a shifting finger still picks the word; one
+      // slid well away lets go of it without a click.
+      if (distance > TEXT_SLOP_PX) t.cancelled = true;
+      return;
+    }
+    const moved = distance > MOVE_PX;
     if (!t.pressed && moved) {
       window.clearTimeout(t.timer);
       press();
@@ -954,6 +1227,14 @@ function VnPlayer({ onClose, onError }: { entry: VnEntry; onClose: () => void; o
     window.clearTimeout(t.timer);
     const at = toGame(event.clientX, event.clientY) ?? t.start;
     if (!at || !t.start) return;
+    if (t.onText && !t.right) {
+      // The game's text: its word in the dictionary, no click.
+      if (!t.cancelled) lookUpOnScreen(t.onText.line, t.onText.char);
+      t.start = null;
+      t.onText = null;
+      t.cancelled = false;
+      return;
+    }
     // A tap while the game's field is focused brings the keyboard back (iOS
     // shows it during a tap).
     if (editing.current && !t.pressed && !t.right) keyboardRef.current?.focus();
@@ -969,6 +1250,7 @@ function VnPlayer({ onClose, onError }: { entry: VnEntry; onClose: () => void; o
     t.start = null;
     t.pressed = false;
     t.right = false;
+    t.onText = null;
   };
 
   const openGameMenu = async () => {
@@ -1000,7 +1282,7 @@ function VnPlayer({ onClose, onError }: { entry: VnEntry; onClose: () => void; o
   const menuItems = (gameMenu ?? []).filter((item) => !offPhone(cleanCaption(item.caption)));
 
   return (
-    <div className="vn-player land">
+    <div className={`vn-player ${upright ? "upright" : "land"}${panel && !upright ? " with-side" : ""}`} ref={playerRef}>
       <div className="vn-stage">
         <div className="vn-screen">
           <canvas
@@ -1011,6 +1293,23 @@ function VnPlayer({ onClose, onError }: { entry: VnEntry; onClose: () => void; o
             onPointerCancel={onPointerUp}
             onContextMenu={(e) => e.preventDefault()}
           />
+          {litBoxes.length > 0 &&
+            (() => {
+              const picture = pictureBox();
+              if (!picture) return null;
+              return litBoxes.map((box, i) => (
+                <div
+                  key={i}
+                  className="vn-lit"
+                  style={{
+                    left: picture.left - picture.element.left + box.x * picture.scale,
+                    top: picture.top - picture.element.top + box.y * picture.scale,
+                    width: box.w * picture.scale,
+                    height: box.h * picture.scale,
+                  }}
+                />
+              ));
+            })()}
           <button className="vn-more" onClick={openGameMenu} aria-label="Game menu">
             ⋯
           </button>
@@ -1021,6 +1320,20 @@ function VnPlayer({ onClose, onError }: { entry: VnEntry; onClose: () => void; o
               <path d="M6.6 6.6a8 8 0 1 0 10.8 0" />
             </svg>
           </button>
+          {/* Shows or hides the lines beside the game. */}
+          {!upright && (
+          <button
+            className={`vn-media vn-media-lines${panel ? " on" : ""}`}
+            onClick={() => (panel ? closePanel() : setPanel(true))}
+            aria-label={panel ? "Hide the lines" : "Show the lines"}
+          >
+            <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" aria-hidden="true">
+              <path d="M5 7h14" />
+              <path d="M5 12h14" />
+              <path d="M5 17h9" />
+            </svg>
+          </button>
+          )}
           <button className="vn-media vn-media-back" onClick={back} aria-label="Back">
             <svg viewBox="0 0 24 24" width="22" height="22" fill="none" stroke="currentColor" strokeWidth="2.2" strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
               <path d="M9 14 4 9l5-5" />
@@ -1029,6 +1342,132 @@ function VnPlayer({ onClose, onError }: { entry: VnEntry; onClose: () => void; o
           </button>
         </div>
       </div>
+
+      {showLines && (
+        <div className="vn-side" ref={panelRef} lang="ja">
+          {aiFor !== null && read[aiFor] ? (
+            <div className="phone-view">
+              <div className="phone-view-head">
+                <button className="phone-back" onClick={() => setAiFor(null)} lang="en">
+                  ‹ Lines
+                </button>
+              </div>
+              <AiExplanation
+                className="phone-ai"
+                explanation={ai.explanations[`vn-${aiFor}`] ?? EMPTY_EXPLANATION}
+                translation={
+                  translationOf(read[aiFor].text) ? { text: translationOf(read[aiFor].text) ?? "", by: translatedBy } : undefined
+                }
+                onClose={() => setAiFor(null)}
+                choices={ai.choices}
+                onPick={(index) => ai.pick(index, `vn-${aiFor}`)}
+                text={read[aiFor].text}
+                onAsk={(focus) => askAi(aiFor, focus)}
+              />
+            </div>
+          ) : hover ? (
+            <div className="phone-view">
+              <div className="phone-view-head">
+                <button className="phone-back" onClick={hide} lang="en">
+                  ‹ Lines
+                </button>
+                {!upright && (
+                  <button className="vn-side-close" onClick={closePanel} aria-label="Close" lang="en">
+                    ✕
+                  </button>
+                )}
+              </div>
+              {/* The line stays in sight, the word marked; another word in
+                  it can be tapped too. */}
+              <div className="phone-sentence">
+                {read[hover.cue.start]?.speaker && <div className="vn-speaker">{read[hover.cue.start].speaker}</div>}
+                <SubtitleLines cues={[hover.cue]} lit={hover} onScan={scan} tapOnly />
+                {translationOf(hover.cue.text) && (
+                  <div className="phone-line-translation" lang="en">
+                    {translationOf(hover.cue.text)}
+                  </div>
+                )}
+                {ai.ready && hover.result && hover.result.groups.length > 0 && (
+                  <button
+                    className="phone-chip phone-sentence-ai"
+                    lang="en"
+                    onClick={() => {
+                      const at = hoverOffset(hover);
+                      askAi(hover.cue.start, [at, at + hover.length]);
+                    }}
+                  >
+                    ✦ Ask AI
+                  </button>
+                )}
+              </div>
+              <div className="phone-dict">
+                <DictionaryPopup
+                  result={hover.result}
+                  coverage={coverage}
+                  mined={mined}
+                  miningWord={miningWord}
+                  onMine={mineWord}
+                  onPlay={(group) => playWord(group.expression, group.reading)}
+                />
+              </div>
+            </div>
+          ) : (
+            <div className="phone-view">
+              <div className="phone-view-head">
+                <span className="vn-side-title" lang="en">
+                  Lines
+                </span>
+                <span className="vn-side-tools" lang="en">
+                  <button className={`phone-chip vn-translate-chip${translate ? " on" : ""}`} onClick={toggleTranslate}>
+                    English
+                  </button>
+                  {!upright && (
+                    <button className="vn-side-close" onClick={closePanel} aria-label="Close">
+                      ✕
+                    </button>
+                  )}
+                </span>
+              </div>
+              {translate && translateError && <p className="now-translate-error" lang="en">Translation unavailable: {translateError}</p>}
+              {/* As the video's and the song's lines: the newest marked, each
+                  with its translation under it. */}
+              <div className="phone-subs vn-lines" ref={listRef}>
+                {read.length === 0 ? (
+                  <p className="vn-lines-empty" lang="en">
+                    The game's text shows here as you read. Tap a word in the game, or here, to look it up.
+                  </p>
+                ) : (
+                  read.slice(-80).map((line, i, shown) => {
+                    const index = read.length - shown.length + i;
+                    const latest = index === read.length - 1;
+                    const translation = translationOf(line.text);
+                    return (
+                      <div key={index} className={`phone-line${latest ? " now" : ""}`}>
+                        <div className="phone-line-body">
+                          {line.speaker && <div className="vn-speaker">{line.speaker}</div>}
+                          <SubtitleLines cues={[cueOf(index, line)]} lit={null} onScan={scan} tapOnly />
+                          {translation && (
+                            <div className="phone-line-translation" lang="en">
+                              {translation}
+                            </div>
+                          )}
+                          {latest && ai.ready && (
+                            <div className="phone-line-actions" lang="en">
+                              <button className="phone-chip" onClick={() => askAi(index)}>
+                                ✦ Ask AI
+                              </button>
+                            </div>
+                          )}
+                        </div>
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          )}
+        </div>
+      )}
 
       <input
         ref={keyboardRef}
