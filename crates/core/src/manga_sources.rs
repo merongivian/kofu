@@ -1,6 +1,6 @@
-//! Manga sources the user adds: Aidoku-compatible source lists (an
-//! `index.min.json` address) and the sources installed from them. Kotoba
-//! ships none and names none; only Japanese sources are offered.
+//! Manga sources: the Aidoku community's source list (Aidoku-compatible
+//! sources) and the sources installed from it. Only Japanese sources are
+//! offered.
 //!
 //! A source is a package (`.aix`, a zip) with a WebAssembly program and its
 //! description (`source.json`), kept unpacked in its own folder.
@@ -14,6 +14,9 @@ use serde::{Deserialize, Serialize};
 
 /// The language offered.
 const LANGUAGE: &str = "ja";
+
+/// The source list offered.
+pub const SOURCE_LIST: &str = "https://aidoku-community.github.io/sources/index.min.json";
 
 /// A source as a list offers it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -55,66 +58,35 @@ pub struct InstalledSource {
     pub list: String,
 }
 
-#[derive(Debug, Default, Serialize, Deserialize)]
-struct Config {
-    lists: Vec<String>,
-}
-
 pub struct MangaSources {
     dir: PathBuf,
+    list: String,
     client: reqwest::Client,
 }
 
 impl MangaSources {
     pub fn new(dir: PathBuf) -> Result<Self> {
+        Self::with_list(dir, SOURCE_LIST)
+    }
+
+    /// With another source list (for tests).
+    pub fn with_list(dir: PathBuf, list: &str) -> Result<Self> {
         std::fs::create_dir_all(dir.join("installed")).with_context(|| format!("creating {}", dir.display()))?;
         let client = reqwest::Client::builder()
             .user_agent("Kotoba/0.1 (Japanese reader)")
             .timeout(Duration::from_secs(30))
             .build()?;
-        Ok(Self { dir, client })
+        Ok(Self { dir, list: list.to_string(), client })
     }
 
-    fn config(&self) -> Config {
-        std::fs::read(self.dir.join("lists.json")).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default()
-    }
-
-    fn save_config(&self, config: &Config) -> Result<()> {
-        std::fs::write(self.dir.join("lists.json"), serde_json::to_vec_pretty(config)?)?;
-        Ok(())
-    }
-
-    /// The lists added, each read afresh.
+    /// The source list, read afresh.
     pub async fn lists(&self) -> Vec<SourceList> {
-        let urls = self.config().lists;
-        let reads = urls.iter().map(|url| async move {
-            match self.read_list(url).await {
-                Ok((name, sources)) => SourceList { url: url.clone(), name, sources, error: None },
-                Err(err) => SourceList { url: url.clone(), name: url.clone(), sources: Vec::new(), error: Some(format!("{err:#}")) },
-            }
-        });
-        futures_util::future::join_all(reads).await
-    }
-
-    /// Add a list (checked first: it must read as a source list).
-    pub async fn add_list(&self, url: &str) -> Result<SourceList> {
-        let url = url.trim().to_string();
-        if !url.starts_with("http") {
-            bail!("a source list is a web address (…/index.min.json)");
-        }
-        let (name, sources) = self.read_list(&url).await?;
-        let mut config = self.config();
-        if !config.lists.contains(&url) {
-            config.lists.push(url.clone());
-            self.save_config(&config)?;
-        }
-        Ok(SourceList { url, name, sources, error: None })
-    }
-
-    pub fn remove_list(&self, url: &str) -> Result<()> {
-        let mut config = self.config();
-        config.lists.retain(|u| u != url);
-        self.save_config(&config)
+        let url = self.list.clone();
+        let list = match self.read_list(&url).await {
+            Ok((name, sources)) => SourceList { url, name, sources, error: None },
+            Err(err) => SourceList { name: url.clone(), url, sources: Vec::new(), error: Some(format!("{err:#}")) },
+        };
+        vec![list]
     }
 
     /// A list's name and its Japanese sources. Both the current format
@@ -297,8 +269,9 @@ mod tests {
         let base = serve().await;
         let dir = std::env::temp_dir().join(format!("kotoba-sources-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let sources = MangaSources::new(dir.clone()).unwrap();
-        let list = sources.add_list(&format!("{base}/index.min.json")).await.unwrap();
+        let sources = MangaSources::with_list(dir.clone(), &format!("{base}/index.min.json")).unwrap();
+        let list = sources.lists().await.remove(0);
+        assert_eq!(list.error, None);
         assert_eq!(list.name, "Test list");
         // Japanese and multi-language with Japanese; not English only.
         let ids: Vec<&str> = list.sources.iter().map(|s| s.id.as_str()).collect();
@@ -306,8 +279,8 @@ mod tests {
         assert_eq!(list.sources[0].download_url, format!("{base}/sources/ja.example-v3.aix"));
         assert_eq!(list.sources[1].content_rating, 2);
         // Old format: read, nothing Japanese.
-        assert!(sources.add_list(&format!("{base}/old/index.min.json")).await.unwrap().sources.is_empty());
-        assert_eq!(sources.lists().await.len(), 2);
+        let old = MangaSources::with_list(dir.clone(), &format!("{base}/old/index.min.json")).unwrap();
+        assert!(old.lists().await[0].sources.is_empty());
 
         let installed = sources.install(&list.sources[0]).await.unwrap();
         assert_eq!((installed.name.as_str(), installed.version), ("Example JA", 3));
@@ -315,8 +288,6 @@ mod tests {
         assert_eq!(sources.installed(), vec![installed]);
         sources.uninstall("ja.example").unwrap();
         assert!(sources.installed().is_empty());
-        sources.remove_list(&format!("{base}/old/index.min.json")).unwrap();
-        assert_eq!(sources.lists().await.len(), 1);
         let _ = std::fs::remove_dir_all(dir);
     }
 }

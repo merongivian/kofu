@@ -1591,19 +1591,6 @@ async fn manga_source_lists(state: tauri::State<'_, AppState>) -> Result<Vec<jp_
 }
 
 #[tauri::command]
-async fn manga_source_list_add(
-    state: tauri::State<'_, AppState>,
-    url: String,
-) -> Result<jp_tv_core::manga_sources::SourceList, String> {
-    state.manga_sources.add_list(&url).await.map_err(|err| format!("{err:#}"))
-}
-
-#[tauri::command]
-async fn manga_source_list_remove(state: tauri::State<'_, AppState>, url: String) -> Result<(), String> {
-    state.manga_sources.remove_list(&url).map_err(|err| format!("{err:#}"))
-}
-
-#[tauri::command]
 async fn manga_sources_installed(
     state: tauri::State<'_, AppState>,
 ) -> Result<Vec<jp_tv_core::manga_sources::InstalledSource>, String> {
@@ -3916,8 +3903,6 @@ pub fn run() {
             ai_choices,
             ai_make_default,
             manga_source_lists,
-            manga_source_list_add,
-            manga_source_list_remove,
             manga_sources_installed,
             manga_source_install,
             manga_source_uninstall,

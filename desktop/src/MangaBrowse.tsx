@@ -367,7 +367,7 @@ function MangaSheet({
         </button>
         {/* iPhone only (hidden by CSS elsewhere): back (the name is just below). */}
         <div className="sheet-topbar">
-          <button className="sheet-back" onClick={onClose} aria-label="Back">
+          <button className="sheet-back" onClick={onClose} aria-label="Back" data-swipe-back="slide">
             ‹
           </button>
         </div>

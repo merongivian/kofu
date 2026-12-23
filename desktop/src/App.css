@@ -6967,6 +6967,13 @@ kbd {
   .music-hero .music-back {
     display: none;
   }
+
+  /* The artwork runs up under the see-through top bar (no gap between
+     them); the page's own content starts below the bar as before. */
+  .music-hero {
+    margin-top: calc(-14px - env(safe-area-inset-top, 0px) - 56px);
+    padding-top: calc(12px + env(safe-area-inset-top, 0px) + 56px);
+  }
 }
 
 .music-failed {

@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useState, type FormEvent } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 
 /** A source a list offers (see `manga_sources`). */
@@ -26,13 +26,11 @@ type InstalledSource = {
 
 type Props = { onError: (message: string) => void; onNotice: (message: string) => void };
 
-/** The Sources page's manga part: source lists the user adds (Aidoku
- * format) and the Japanese sources installed from them. */
+/** The Sources page's manga part: the Japanese sources of the Aidoku
+ * community's list, to install and remove. */
 export default function MangaSources({ onError, onNotice }: Props) {
   const [lists, setLists] = useState<SourceList[] | null>(null);
   const [installed, setInstalled] = useState<InstalledSource[]>([]);
-  const [listUrl, setListUrl] = useState("");
-  const [adding, setAdding] = useState(false);
   const [busy, setBusy] = useState<string | null>(null);
 
   const reload = useCallback(async () => {
@@ -52,21 +50,6 @@ export default function MangaSources({ onError, onNotice }: Props) {
     reload();
   }, [reload]);
 
-  async function addList(event: FormEvent) {
-    event.preventDefault();
-    setAdding(true);
-    try {
-      const list = await invoke<SourceList>("manga_source_list_add", { url: listUrl });
-      onNotice(`Added ${list.name}: ${list.sources.length} Japanese source${list.sources.length === 1 ? "" : "s"}`);
-      setListUrl("");
-      await reload();
-    } catch (err) {
-      onError(String(err));
-    } finally {
-      setAdding(false);
-    }
-  }
-
   async function act(id: string, action: () => Promise<unknown>, done: string) {
     setBusy(id);
     try {
@@ -80,8 +63,8 @@ export default function MangaSources({ onError, onNotice }: Props) {
     }
   }
 
-  // Every source offered (the newest version when lists overlap), plus
-  // installed ones no list offers any more.
+  // Every source offered (the newest version if one shows twice), plus
+  // installed ones the list doesn't offer any more.
   const offered = useMemo(() => {
     const byId = new Map<string, ListedSource>();
     for (const list of lists ?? []) {
@@ -102,56 +85,19 @@ export default function MangaSources({ onError, onNotice }: Props) {
         <div>
           <p className="eyebrow">Manga</p>
           <h2>Manga sources</h2>
-          <p className="hero-sub">
-            Add a source list (Aidoku format, an <code>index.min.json</code> address) to get its Japanese sources. Browse
-            and download from installed sources in the Manga section.
-          </p>
+          <p className="hero-sub">Japanese sources from the Aidoku community list. Browse installed ones in the Manga section.</p>
         </div>
       </section>
 
-      <form className="install-bar" onSubmit={addList}>
-        <input
-          value={listUrl}
-          onChange={(event) => setListUrl(event.target.value)}
-          placeholder="https://…/index.min.json"
-          spellCheck={false}
-          autoCapitalize="off"
-          autoCorrect="off"
-        />
-        <button type="submit" disabled={adding || !listUrl.trim()}>
-          {adding ? "Adding…" : "Add list"}
-        </button>
-      </form>
-
-      {lists && lists.length > 0 && (
-        <div className="source-lists">
-          {lists.map((list) => (
-            <div key={list.url} className="source-list-row">
-              <div>
-                <strong>{list.name}</strong>
-                <span className="muted">
-                  {list.error ? ` · couldn't read it: ${list.error}` : ` · ${list.sources.length} Japanese`}
-                </span>
-                <p className="addon-url" title={list.url}>{list.url}</p>
-              </div>
-              <button
-                className="ghost"
-                onClick={() => act(list.url, () => invoke("manga_source_list_remove", { url: list.url }), `Removed ${list.name}`)}
-              >
-                Remove
-              </button>
-            </div>
-          ))}
-        </div>
+      {lists?.map((list) =>
+        list.error ? (
+          <p key={list.url} className="muted">
+            Couldn't read the source list: {list.error}
+          </p>
+        ) : null,
       )}
 
-      {lists && lists.length === 0 && installed.length === 0 && (
-        <div className="empty">
-          <div className="empty-mark">本</div>
-          <h3>No manga sources</h3>
-          <p>Paste a source list address above. Kofu comes with none.</p>
-        </div>
-      )}
+      {lists === null && <p className="muted">Loading sources…</p>}
 
       {(shown.length > 0 || orphans.length > 0) && (
         <div className="manga-source-grid">
@@ -199,7 +145,7 @@ export default function MangaSources({ onError, onNotice }: Props) {
               <span className="manga-source-icon" />
               <div className="manga-source-text">
                 <strong>{source.name}</strong>
-                <span className="muted">v{source.version} · no longer in your lists</span>
+                <span className="muted">v{source.version} · no longer in the list</span>
               </div>
               <div className="manga-source-actions">
                 <button

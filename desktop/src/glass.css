@@ -1,0 +1,209 @@
+/* Liquid Glass (iOS 26's look), for iPhone and iPad.
+ *
+ * Apple's rule: glass is for the controls that float over the content (bars,
+ * floating buttons, menus, pop-ups, sheets), never for the content itself
+ * (lists, posters, pages). So only those get it here: a see-through tint
+ * with blur and more colour from what's under it, a thin bright edge (the
+ * light catching the glass, brighter on top) and a soft shadow; buttons and
+ * chips become capsules.
+ *
+ * Looks only: no sizes, positions or layout change here, so every screen
+ * works as before. Loaded after App.css (it overrides it). With Reduce
+ * Transparency on, the glass turns solid. */
+
+:root {
+  --glass: rgba(28, 33, 46, 0.52);
+  --glass-strong: rgba(22, 27, 38, 0.72);
+  --glass-blur: blur(22px) saturate(170%);
+  --glass-edge: rgba(255, 255, 255, 0.12);
+  --glass-shine: inset 0 1px 0 rgba(255, 255, 255, 0.16), inset 0 -1px 0 rgba(255, 255, 255, 0.04);
+  --glass-shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  --glass-tint: rgba(124, 108, 255, 0.28);
+}
+
+/* ---------- floating bars and buttons ---------- */
+
+.menu-btn,
+.mobile-header,
+.sheet-topbar,
+.music-player,
+.app-alert,
+.dict-popup,
+.player-btn,
+.manga-float,
+.music-back {
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+}
+
+/* iPhone: the ☰ / ‹ button, a round glass button. */
+.menu-btn {
+  border-radius: 999px;
+  background: var(--glass);
+  border: 1px solid var(--glass-edge);
+  box-shadow: var(--glass-shine), var(--glass-shadow);
+}
+
+/* iPhone: the page's top bar, and a show's or manga's. */
+.mobile-header,
+.sheet-topbar {
+  background: var(--glass);
+  border-bottom-color: var(--glass-edge);
+  box-shadow: var(--glass-shine);
+}
+
+.sheet-back {
+  border-radius: 999px;
+}
+
+/* The music player along the bottom. */
+.music-player {
+  background: var(--glass-strong);
+  border-top-color: var(--glass-edge);
+  box-shadow: var(--glass-shine), 0 -8px 28px rgba(0, 0, 0, 0.3);
+}
+
+/* Floating alerts (errors, notices): glass capsules, tinted by their kind. */
+.app-alert {
+  border-radius: 20px;
+  border-color: var(--glass-edge);
+  box-shadow: var(--glass-shine), var(--glass-shadow);
+}
+
+.app-alert.banner.error {
+  background: rgba(70, 20, 32, 0.72);
+}
+
+.app-alert.banner.notice {
+  background: rgba(12, 54, 48, 0.72);
+}
+
+/* The dictionary pop-up. */
+.dict-popup {
+  border-radius: 20px;
+  background: var(--glass-strong);
+  border-color: var(--glass-edge);
+  box-shadow: var(--glass-shine), 0 18px 50px rgba(0, 0, 0, 0.5);
+}
+
+/* The video player's buttons, over the picture. */
+.player-btn {
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.12);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18);
+}
+
+.player-btn:hover {
+  background: rgba(255, 255, 255, 0.22);
+}
+
+/* Buttons floating over pictures: the manga reader's ‹ Back, Music's. */
+.manga-float,
+.music-back {
+  border-radius: 999px;
+  box-shadow: var(--glass-shine);
+}
+
+/* ---------- sheets (iPad: shows open as panels) ---------- */
+
+/* iPad only: on iPhone a show is a full page (no panel). */
+@media (min-width: 761px) {
+  .sheet {
+    border-radius: 28px;
+    background: rgba(16, 21, 30, 0.86);
+    border-color: var(--glass-edge);
+    box-shadow: var(--glass-shine), 0 30px 80px rgba(0, 0, 0, 0.55);
+  }
+
+  /* The page behind it, blurred more. */
+  .sheet-backdrop {
+    -webkit-backdrop-filter: blur(8px);
+    backdrop-filter: blur(8px);
+  }
+}
+
+/* ---------- the sidebar (iPad; the iPhone's menu) ---------- */
+
+.sidebar {
+  background: linear-gradient(180deg, rgba(24, 29, 41, 0.9), rgba(14, 18, 26, 0.9));
+  border-right-color: var(--glass-edge);
+  box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.03);
+}
+
+/* The section you're in: a glass capsule. */
+.nav-item {
+  border-radius: 999px;
+}
+
+.nav-item.active {
+  background: var(--glass-tint);
+  color: #ece9ff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16), 0 4px 14px rgba(124, 108, 255, 0.18);
+}
+
+/* ---------- controls: capsules ---------- */
+
+.play,
+.ghost {
+  border-radius: 999px;
+}
+
+.play {
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.1);
+}
+
+.view-chip.on,
+.day-chip.on {
+  background: var(--glass-tint);
+  color: #ece9ff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+}
+
+/* All | Series | Movies: a glass track with a raised capsule. */
+.segmented {
+  border-radius: 999px;
+  border-color: var(--glass-edge);
+  box-shadow: inset 0 1px 2px rgba(0, 0, 0, 0.25);
+}
+
+.segmented button {
+  border-radius: 999px;
+}
+
+.segmented button.on {
+  background: var(--glass-tint);
+  color: #ece9ff;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 2px 8px rgba(0, 0, 0, 0.25);
+}
+
+/* ---------- Reduce Transparency: solid instead of glass ---------- */
+
+@media (prefers-reduced-transparency: reduce) {
+  .menu-btn,
+  .mobile-header,
+  .sheet-topbar,
+  .music-player,
+  .dict-popup {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: var(--panel);
+  }
+
+  .sheet {
+    background: var(--bg);
+  }
+
+  @media (min-width: 761px) {
+    .sheet {
+      background: #0d1219;
+    }
+  }
+
+  .app-alert.banner.error {
+    background: #2a1218;
+  }
+
+  .app-alert.banner.notice {
+    background: #0f2622;
+  }
+}

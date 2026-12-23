@@ -652,7 +652,7 @@ function CardBrowser({
     <div className="card-browser">
       <div className="card-browser-head">
         {group && (
-          <button className="card-browser-back" onClick={up} aria-label="Back">
+          <button className="card-browser-back" onClick={up} aria-label="Back" data-swipe-back>
             ‹
           </button>
         )}

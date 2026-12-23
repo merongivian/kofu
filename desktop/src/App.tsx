@@ -22,6 +22,7 @@ import { PosterArt } from "./PosterArt";
 import SearchPage from "./SearchPage";
 import type { CatalogEntry, MetaPreview, SearchGroup } from "./types";
 import "./App.css";
+import "./glass.css";
 
 type FileView = {
   id: number;
@@ -294,6 +295,160 @@ export default function App() {
   const topBack = menuOpen ? null : section === "music" ? sectionBack : section === "visual-novels" ? visualNovelsBack : null;
   const hideMenuButton = !menuOpen && section === "mining" && !!miningBack;
   const inputRef = useRef<HTMLInputElement>(null);
+
+  // iPhone: a swipe right from the screen's left edge goes back where a page
+  // has a back button (a page open over another slides away under the
+  // finger, like a card; one with nothing loaded under it just goes back),
+  // else it pulls the menu out (where ☰ is); a swipe left pushes the open
+  // menu back. Not in the players and the reader (their own touches), nor
+  // on wider screens (shows open there as panels, the menu is always out).
+  const edgeSwipe = useRef({ back: null as (() => void) | null, menuOpen: false });
+  edgeSwipe.current = { back: topBack ?? (section === "mining" ? miningBack : null), menuOpen };
+  useEffect(() => {
+    const EDGE = 24;
+    const MENU = 250;
+    const phone = window.matchMedia("(max-width: 760px)");
+    type Drag = {
+      x: number;
+      y: number;
+      t: number;
+      dx: number;
+      locked: boolean;
+      mode: "back" | "open" | "close";
+      card?: HTMLElement;
+      action?: () => void;
+    };
+    let drag: Drag | null = null;
+    const menuParts = () =>
+      [".main", ".menu-btn", ".sidebar"].map((selector) => document.querySelector<HTMLElement>(selector)).filter((el): el is HTMLElement => !!el);
+
+    // The page's own back button on top (a show's page over the list…).
+    const pageBack = () => {
+      const buttons = [...document.querySelectorAll<HTMLElement>("[data-swipe-back]")].filter((el) => {
+        const box = el.getBoundingClientRect();
+        return box.width > 0 && box.height > 0;
+      });
+      const uncovered = buttons.filter((el) => {
+        const box = el.getBoundingClientRect();
+        const hit = document.elementFromPoint(box.left + box.width / 2, box.top + box.height / 2);
+        return !!hit && el.contains(hit);
+      });
+      return uncovered[uncovered.length - 1] ?? buttons[buttons.length - 1] ?? null;
+    };
+
+    const setMenu = (offset: number) => {
+      for (const el of menuParts()) {
+        el.style.transition = "none";
+        el.style.transform = el.classList.contains("sidebar") ? `translateX(${offset - MENU}px)` : `translateX(${offset}px)`;
+      }
+    };
+    const releaseMenu = () => {
+      for (const el of menuParts()) {
+        el.style.transition = "";
+        el.style.transform = "";
+      }
+    };
+    const releaseCard = (card: HTMLElement) => {
+      card.style.transition = "";
+      card.style.transform = "";
+      card.style.boxShadow = "";
+    };
+
+    const onStart = (event: TouchEvent) => {
+      drag = null;
+      const touch = event.touches[0];
+      const target = event.target as Element | null;
+      if (!phone.matches || event.touches.length !== 1 || !touch) return;
+      if (target?.closest?.(".player, .vn-player, .manga-reader, .now-playing, input, textarea, [data-no-edge-swipe]")) return;
+      const base = { x: touch.clientX, y: touch.clientY, t: event.timeStamp, dx: 0, locked: false };
+      if (edgeSwipe.current.menuOpen) {
+        drag = { ...base, mode: "close" };
+        return;
+      }
+      if (touch.clientX > EDGE) return;
+      const button = pageBack();
+      if (button) {
+        const card = button.dataset.swipeBack === "slide" ? (button.closest<HTMLElement>(".sheet-backdrop") ?? undefined) : undefined;
+        drag = { ...base, mode: "back", card, action: () => button.click() };
+      } else if (edgeSwipe.current.back) {
+        drag = { ...base, mode: "back", action: edgeSwipe.current.back };
+      } else {
+        drag = { ...base, mode: "open" };
+      }
+    };
+
+    const onMove = (event: TouchEvent) => {
+      const touch = event.touches[0];
+      if (!drag || !touch) return;
+      const dx = touch.clientX - drag.x;
+      const dy = touch.clientY - drag.y;
+      if (!drag.locked) {
+        if (Math.abs(dx) < 8 && Math.abs(dy) < 8) return;
+        // Up or down first: a scroll, not a swipe.
+        if (Math.abs(dy) > Math.abs(dx)) {
+          drag = null;
+          return;
+        }
+        drag.locked = true;
+      }
+      if (event.cancelable) event.preventDefault();
+      drag.dx = dx;
+      if (drag.mode === "back" && drag.card) {
+        drag.card.style.transition = "none";
+        drag.card.style.transform = `translateX(${Math.max(0, dx)}px)`;
+        drag.card.style.boxShadow = "-10px 0 28px rgba(0, 0, 0, 0.35)";
+      } else if (drag.mode === "open") {
+        setMenu(Math.min(MENU, Math.max(0, dx)));
+      } else if (drag.mode === "close") {
+        setMenu(Math.min(MENU, Math.max(0, MENU + dx)));
+      }
+    };
+
+    const onEnd = (event: TouchEvent) => {
+      const done = drag;
+      drag = null;
+      if (!done?.locked) return;
+      const speed = done.dx / Math.max(1, event.timeStamp - done.t); // px per ms
+      if (done.mode === "back") {
+        const card = done.card;
+        const away = done.dx > window.innerWidth * 0.3 || (speed > 0.5 && done.dx > 40);
+        if (!card) {
+          if (away) done.action?.();
+          return;
+        }
+        card.style.transition = "transform 0.2s ease-out";
+        card.style.transform = away ? "translateX(100%)" : "translateX(0)";
+        window.setTimeout(() => {
+          if (away) done.action?.();
+          requestAnimationFrame(() => releaseCard(card));
+        }, 200);
+      } else {
+        const shown = done.mode === "open" ? Math.max(0, done.dx) : MENU + Math.min(0, done.dx);
+        const open = done.mode === "open" ? shown > MENU / 3 || speed > 0.5 : !(shown < (MENU * 2) / 3 || speed < -0.5);
+        releaseMenu();
+        setMenuOpen(open);
+      }
+    };
+
+    const onCancel = () => {
+      const done = drag;
+      drag = null;
+      if (!done?.locked) return;
+      if (done.card) releaseCard(done.card);
+      else releaseMenu();
+    };
+
+    window.addEventListener("touchstart", onStart, { passive: true });
+    window.addEventListener("touchmove", onMove, { passive: false });
+    window.addEventListener("touchend", onEnd, { passive: true });
+    window.addEventListener("touchcancel", onCancel, { passive: true });
+    return () => {
+      window.removeEventListener("touchstart", onStart);
+      window.removeEventListener("touchmove", onMove);
+      window.removeEventListener("touchend", onEnd);
+      window.removeEventListener("touchcancel", onCancel);
+    };
+  }, []);
 
   const [addons, setAddons] = useState<InstalledAddon[]>([]);
   const [catalogs, setCatalogs] = useState<CatalogEntry[]>([]);
@@ -1701,7 +1856,7 @@ export default function App() {
           >
             {/* iPhone only (hidden by CSS elsewhere): the show is a full page. */}
             <div className="sheet-topbar">
-              <button className="sheet-back" onClick={() => setSelected(null)} aria-label="Back">
+              <button className="sheet-back" onClick={() => setSelected(null)} aria-label="Back" data-swipe-back="slide">
                 ‹
               </button>
               <span>{selected.name}</span>
@@ -1790,6 +1945,7 @@ export default function App() {
                   <div className="stream-pane-head">
                     <button
                       className="episodes-back"
+                      data-swipe-back
                       onClick={() => {
                         setEpisodePicked(false);
                         // Back where the tapped episode is in the list.
