@@ -534,32 +534,60 @@ impl YouTubeMusic {
 
     /// A song's audio stream URL. Tries the cached visitor id first, then a
     /// fresh one (YouTube may reject a stale visitor with a bot check).
+    /// With one visitor id it tries every player client in turn.
     pub async fn stream(&self, video_id: &str) -> Result<YtStream> {
         let mut last = None;
         for attempt in 0..2 {
-            let visitor = self.visitor(video_id, attempt > 0).await?;
-            match self.stream_with(video_id, &visitor).await {
-                Ok(stream) => return Ok(stream),
+            let visitor = match self.visitor(video_id, attempt > 0).await {
+                Ok(visitor) => visitor,
+                Err(err) => {
+                    last = Some(err);
+                    continue;
+                }
+            };
+            match self.stream_with_clients(video_id, &visitor).await {
+                Ok(stream) => {
+                    // Keep a fresh id only once it has worked (one that hasn't
+                    // would only make the next song fail again).
+                    self.remember_visitor(&visitor);
+                    return Ok(stream);
+                }
                 Err(err) => last = Some(err),
             }
         }
         Err(last.unwrap_or_else(|| anyhow::anyhow!("couldn't get a stream from YouTube")))
     }
 
-    async fn stream_with(&self, video_id: &str, visitor: &str) -> Result<YtStream> {
+    /// Asks each client YouTube gives direct stream URLs to (Vision Pro,
+    /// Android VR, iPhone) until one plays: YouTube tends to refuse one at a time.
+    async fn stream_with_clients(&self, video_id: &str, visitor: &str) -> Result<YtStream> {
+        let mut first_error = None;
+        for client in stream_clients() {
+            match self.stream_with(video_id, visitor, &client).await {
+                Ok(stream) => return Ok(stream),
+                Err(err) => {
+                    if first_error.is_none() {
+                        first_error = Some(err);
+                    }
+                }
+            }
+        }
+        Err(first_error.unwrap_or_else(|| anyhow::anyhow!("couldn't get a stream from YouTube")))
+    }
+
+    async fn stream_with(&self, video_id: &str, visitor: &str, client: &StreamClient) -> Result<YtStream> {
+        let mut player_client = json!({
+            "clientName": client.name,
+            "clientVersion": client.version,
+            "hl": "ja",
+            "gl": "JP",
+        });
+        for (key, value) in client.extra {
+            player_client[key] = json!(value);
+        }
         let body = json!({
             "videoId": video_id,
-            "context": { "client": {
-                "clientName": "VISIONOS",
-                "clientVersion": VISIONOS_VERSION,
-                "deviceMake": "Apple",
-                "deviceModel": "RealityDevice17,1",
-                "userAgent": VISIONOS_UA,
-                "osName": "visionOS",
-                "osVersion": "26.5.23O471",
-                "hl": "ja",
-                "gl": "JP",
-            }},
+            "context": { "client": player_client },
             "playbackContext": { "contentPlaybackContext": { "html5Preference": "HTML5_PREF_WANTS" } },
             "contentCheckOk": true,
             "racyCheckOk": true,
@@ -567,7 +595,7 @@ impl YouTubeMusic {
         let response = self
             .client
             .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
-            .headers(player_headers(visitor))
+            .headers(player_headers(visitor, client))
             .json(&body)
             .send()
             .await
@@ -604,8 +632,9 @@ impl YouTubeMusic {
         bail!("nothing found on YouTube Music for “{query}”")
     }
 
-    /// A `visitorData` value from YouTube's watch page (cached; `refresh`
-    /// asks for a new one).
+    /// A `visitorData` value from YouTube (cached; `refresh` asks for a new
+    /// one). Tries YouTube's own small visitor request first, then its pages;
+    /// YouTube sometimes serves a bare page without one.
     async fn visitor(&self, video_id: &str, refresh: bool) -> Result<String> {
         if !refresh {
             if let Ok(guard) = self.visitor.lock() {
@@ -616,6 +645,134 @@ impl YouTubeMusic {
                 }
             }
         }
+        let value = self.fetch_visitor(video_id).await?;
+        if !refresh {
+            self.remember_visitor(&value);
+        }
+        Ok(value)
+    }
+
+    fn remember_visitor(&self, value: &str) {
+        if let Ok(mut guard) = self.visitor.lock() {
+            let same = guard.as_ref().is_some_and(|(kept, _)| kept == value);
+            if !same {
+                *guard = Some((value.to_string(), Instant::now()));
+            }
+        }
+    }
+
+    /// One fresh visitor id from the first source that gives one.
+    async fn fetch_visitor(&self, video_id: &str) -> Result<String> {
+        let mut errors: Vec<String> = Vec::new();
+        match self.visitor_from_endpoint().await {
+            Ok(value) => return Ok(value),
+            Err(err) => errors.push(format!("{err:#}")),
+        }
+        match self.visitor_from_home().await {
+            Ok(value) => return Ok(value),
+            Err(err) => errors.push(format!("{err:#}")),
+        }
+        match self.visitor_from_sw().await {
+            Ok(value) => return Ok(value),
+            Err(err) => errors.push(format!("{err:#}")),
+        }
+        // YouTube sometimes serves a bare watch page without it: every YouTube
+        // Music answer carries one too (its response details), so the same
+        // song's "up next" request gives it then.
+        match self.visitor_from_watch(video_id).await {
+            Ok(value) => return Ok(value),
+            Err(err) => errors.push(format!("{err:#}")),
+        }
+        if let Some(value) = self
+            .up_next(video_id)
+            .await?
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+            .filter(|v| looks_like_visitor(v))
+        {
+            return Ok(value.to_string());
+        }
+        bail!("YouTube gave no visitor id ({})", errors.join("; "))
+    }
+
+    /// YouTube Music's own small `visitor_id` request.
+    async fn visitor_from_endpoint(&self) -> Result<String> {
+        let body = json!({
+            "context": { "client": {
+                "clientName": WEB_REMIX_NAME,
+                "clientVersion": WEB_REMIX_VERSION,
+                "hl": "ja",
+                "gl": "JP",
+            }},
+        });
+        let mut headers = search_headers();
+        headers.insert("x-goog-fieldmask", reqwest::header::HeaderValue::from_static("responseContext.visitorData"));
+        let response = self
+            .client
+            .post("https://music.youtube.com/youtubei/v1/visitor_id?prettyPrint=false")
+            .headers(headers)
+            .json(&body)
+            .send()
+            .await
+            .context("couldn't reach YouTube Music")?;
+        let status = response.status();
+        if !status.is_success() {
+            bail!("YouTube Music answered {status}");
+        }
+        let value: Value = response.json().await.context("reading YouTube Music's answer")?;
+        value
+            .pointer("/responseContext/visitorData")
+            .and_then(Value::as_str)
+            .filter(|v| looks_like_visitor(v))
+            .map(str::to_string)
+            .context("YouTube Music's visitor request gave no visitor id")
+    }
+
+    /// The signed-out YouTube Music home page.
+    async fn visitor_from_home(&self) -> Result<String> {
+        let html = self
+            .client
+            .get("https://music.youtube.com/")
+            .header("Accept-Language", "ja-JP,ja;q=0.9")
+            .send()
+            .await
+            .context("couldn't open YouTube Music's home page")?
+            .error_for_status()
+            .context("YouTube Music refused the home page")?
+            .text()
+            .await
+            .context("reading YouTube Music's home page")?;
+        visitor_from_text(&html).context("YouTube Music's home page had no visitor id")
+    }
+
+    /// YouTube's service worker data: a small list with a visitor id in it.
+    async fn visitor_from_sw(&self) -> Result<String> {
+        let text = self
+            .client
+            .get("https://www.youtube.com/sw.js_data")
+            .send()
+            .await
+            .context("couldn't open YouTube's service worker data")?
+            .error_for_status()
+            .context("YouTube refused the service worker data")?
+            .text()
+            .await
+            .context("reading YouTube's service worker data")?;
+        let body = text.trim_start_matches(")]}'").trim();
+        let value: Value = serde_json::from_str(body).context("reading YouTube's service worker data")?;
+        let list = value
+            .get(0)
+            .and_then(|a| a.get(2))
+            .and_then(Value::as_array)
+            .context("YouTube's service worker data had no visitor list")?;
+        list.iter()
+            .filter_map(Value::as_str)
+            .find(|s| looks_like_visitor(s))
+            .map(str::to_string)
+            .context("YouTube's service worker data had no visitor id")
+    }
+
+    async fn visitor_from_watch(&self, video_id: &str) -> Result<String> {
         let html = self
             .client
             .get(format!("https://www.youtube.com/watch?v={video_id}"))
@@ -626,24 +783,7 @@ impl YouTubeMusic {
             .text()
             .await
             .context("reading YouTube's watch page")?;
-        // YouTube sometimes serves a bare page without it: every YouTube Music
-        // answer carries one too (its response details), so the same song's
-        // "up next" request gives it then.
-        let value = match visitor_from_page(&html) {
-            Some(value) => value,
-            None => self
-                .up_next(video_id)
-                .await?
-                .pointer("/responseContext/visitorData")
-                .and_then(Value::as_str)
-                .filter(|v| !v.is_empty())
-                .map(str::to_string)
-                .context("YouTube gave no visitor id")?,
-        };
-        if let Ok(mut guard) = self.visitor.lock() {
-            *guard = Some((value.clone(), Instant::now()));
-        }
-        Ok(value)
+        visitor_from_text(&html).context("YouTube's page had no visitor id")
     }
 }
 
@@ -659,12 +799,114 @@ fn search_headers() -> reqwest::header::HeaderMap {
     headers
 }
 
-fn player_headers(visitor: &str) -> reqwest::header::HeaderMap {
+/// A player client YouTube gives direct stream URLs to.
+struct StreamClient {
+    name: &'static str,
+    version: &'static str,
+    id: &'static str,
+    user_agent: &'static str,
+    extra: &'static [(&'static str, &'static str)],
+}
+
+/// In the order they are asked: Vision Pro first (the one the app has used),
+/// then Android VR and iPhone. YouTube tends to break one client at a time.
+fn stream_clients() -> Vec<StreamClient> {
+    const VR_UA_1: &str = "com.google.android.apps.youtube.vr.oculus/1.65.10 (Linux; U; Android 12L; eureka-user Build/SQ3A.220605.009.A1) gzip";
+    const VR_UA_2: &str = "com.google.android.apps.youtube.vr.oculus/1.43.32 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/107.0.5284.2)";
+    const VR_UA_3: &str = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12; en_US; Oculus Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)";
+    const IOS_UA: &str = "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)";
+    vec![
+        StreamClient {
+            name: "VISIONOS",
+            version: VISIONOS_VERSION,
+            id: VISIONOS_ID,
+            user_agent: VISIONOS_UA,
+            extra: &[
+                ("deviceMake", "Apple"),
+                ("deviceModel", "RealityDevice17,1"),
+                ("userAgent", VISIONOS_UA),
+                ("osName", "visionOS"),
+                ("osVersion", "26.5.23O471"),
+            ],
+        },
+        StreamClient {
+            name: "VISIONOS",
+            version: "0.1",
+            id: VISIONOS_ID,
+            user_agent: VISIONOS_UA,
+            extra: &[
+                ("deviceMake", "Apple"),
+                ("deviceModel", "RealityDevice17,1"),
+                ("userAgent", VISIONOS_UA),
+                ("osName", "visionOS"),
+                ("osVersion", "26.5.23O471"),
+            ],
+        },
+        StreamClient {
+            name: "ANDROID_VR",
+            version: "1.65.10",
+            id: "28",
+            user_agent: VR_UA_1,
+            extra: &[
+                ("osName", "Android"),
+                ("osVersion", "12L"),
+                ("deviceMake", "Oculus"),
+                ("deviceModel", "Quest 3"),
+                ("androidSdkVersion", "32"),
+                ("userAgent", VR_UA_1),
+            ],
+        },
+        StreamClient {
+            name: "ANDROID_VR",
+            version: "1.43.32",
+            id: "28",
+            user_agent: VR_UA_2,
+            extra: &[
+                ("osName", "Android"),
+                ("osVersion", "12"),
+                ("deviceMake", "Oculus"),
+                ("deviceModel", "Quest 3"),
+                ("androidSdkVersion", "32"),
+                ("userAgent", VR_UA_2),
+            ],
+        },
+        StreamClient {
+            name: "ANDROID_VR",
+            version: "1.61.48",
+            id: "28",
+            user_agent: VR_UA_3,
+            extra: &[
+                ("osName", "Android"),
+                ("osVersion", "12"),
+                ("deviceMake", "Oculus"),
+                ("deviceModel", "Quest 3"),
+                ("androidSdkVersion", "32"),
+                ("userAgent", VR_UA_3),
+            ],
+        },
+        StreamClient {
+            name: "IOS",
+            version: "21.03.1",
+            id: "5",
+            user_agent: IOS_UA,
+            extra: &[("osVersion", "18.2.22C152")],
+        },
+    ]
+}
+
+fn player_headers(visitor: &str, client: &StreamClient) -> reqwest::header::HeaderMap {
     let mut headers = reqwest::header::HeaderMap::new();
     headers.insert(reqwest::header::CONTENT_TYPE, reqwest::header::HeaderValue::from_static("application/json"));
-    headers.insert(reqwest::header::USER_AGENT, reqwest::header::HeaderValue::from_static(VISIONOS_UA));
-    headers.insert("x-youtube-client-name", reqwest::header::HeaderValue::from_static(VISIONOS_ID));
-    headers.insert("x-youtube-client-version", reqwest::header::HeaderValue::from_static(VISIONOS_VERSION));
+    headers.insert(
+        reqwest::header::USER_AGENT,
+        reqwest::header::HeaderValue::from_str(client.user_agent).unwrap_or_else(|_| reqwest::header::HeaderValue::from_static(VISIONOS_UA)),
+    );
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(client.id) {
+        headers.insert("x-youtube-client-name", value);
+    }
+    if let Ok(value) = reqwest::header::HeaderValue::from_str(client.version) {
+        headers.insert("x-youtube-client-version", value);
+    }
     if let Ok(value) = reqwest::header::HeaderValue::from_str(visitor) {
         headers.insert("x-goog-visitor-id", value);
     }
@@ -674,14 +916,21 @@ fn player_headers(visitor: &str) -> reqwest::header::HeaderMap {
     headers
 }
 
-/// `"VISITOR_DATA":"…"` inside YouTube's watch page.
-fn visitor_from_page(html: &str) -> Option<String> {
+/// Whether `value` looks like a visitor id (the base64 form YouTube sends).
+fn looks_like_visitor(value: &str) -> bool {
+    value.len() >= 17
+        && value.starts_with("Cg")
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '%' | '='))
+}
+
+/// `"VISITOR_DATA":"…"` inside a YouTube page or YouTube Music answer.
+fn visitor_from_text(text: &str) -> Option<String> {
     for marker in ["\"VISITOR_DATA\":\"", "VISITOR_DATA\":\"", "\"visitorData\":\""] {
-        if let Some(start) = html.find(marker) {
-            let rest = &html[start + marker.len()..];
-            let end = rest.find('"')?;
+        if let Some(start) = text.find(marker) {
+            let rest = &text[start + marker.len()..];
+            let Some(end) = rest.find('"') else { continue };
             let value = &rest[..end];
-            if !value.is_empty() {
+            if looks_like_visitor(value) {
                 return Some(value.to_string());
             }
         }
@@ -1234,8 +1483,18 @@ mod tests {
 
     #[test]
     fn reads_visitor_from_page() {
-        let html = r#"<script>window.WIZ={"VISITOR_DATA":"CgtFa094UlNjSjY5"}</script>"#;
-        assert_eq!(visitor_from_page(html).as_deref(), Some("CgtFa094UlNjSjY5"));
+        let html = r#"<script>window.WIZ={"VISITOR_DATA":"CgtFa094UlNjSjY5AAAA_BBBB%3D%3D"}</script>"#;
+        assert_eq!(visitor_from_text(html).as_deref(), Some("CgtFa094UlNjSjY5AAAA_BBBB%3D%3D"));
+        // A page without a usable id is skipped, not returned.
+        assert_eq!(visitor_from_text(r#"{"VISITOR_DATA":""}"#), None);
+    }
+
+    #[test]
+    fn asks_more_than_one_client() {
+        let clients = stream_clients();
+        assert_eq!(clients[0].name, "VISIONOS");
+        assert!(clients.iter().any(|c| c.name == "ANDROID_VR"));
+        assert!(clients.iter().any(|c| c.name == "IOS"));
     }
 }
 

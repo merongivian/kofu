@@ -174,6 +174,15 @@ const NAV = [
   { key: "settings", label: "Settings", icon: "⚙" },
 ];
 
+/** The tab bar's sections (iPhone); the rest are under More. */
+const TABS = [
+  { key: "mining", short: "Mining", icon: "✎" },
+  { key: "discover", short: "Video", icon: "▶" },
+  { key: "manga", short: "Manga", icon: "本" },
+  { key: "music", short: "Music", icon: "♪" },
+  { key: "visual-novels", short: "Novels", icon: "語" },
+];
+
 // Metadata-only catalogs (titles, posters, episode lists, IDs; no video).
 // Installed automatically on first launch; listed here to re-add if removed.
 /** What the stream add-ons have for a title: the dot on its poster. */
@@ -292,6 +301,35 @@ export default function App() {
     if (section === "music") setMusicOpened(true);
   }, [section]);
   const [menuOpen, setMenuOpen] = useState(false);
+  /** The tab bar shrinks while a page scrolls down (as iOS's does), and
+   * grows back when it scrolls up. */
+  const [tabsSmall, setTabsSmall] = useState(false);
+  useEffect(() => {
+    setTabsSmall(false);
+  }, [section]);
+  useEffect(() => {
+    const last = new WeakMap<EventTarget, number>();
+    const onScroll = (event: Event) => {
+      const target = event.target;
+      const el = target === document ? document.scrollingElement : (target as Element | null);
+      if (!el || !(el instanceof Element) || !el.closest(".main")) return;
+      // Where it was when the bar last changed (or the page started).
+      const top = el.scrollTop;
+      const anchor = last.get(el) ?? 0;
+      if (top < 40) {
+        setTabsSmall(false);
+        last.set(el, top);
+      } else if (top > anchor + 24) {
+        setTabsSmall(true);
+        last.set(el, top);
+      } else if (top < anchor - 24) {
+        setTabsSmall(false);
+        last.set(el, top);
+      }
+    };
+    document.addEventListener("scroll", onScroll, { capture: true, passive: true });
+    return () => document.removeEventListener("scroll", onScroll, { capture: true });
+  }, []);
   const topBack = menuOpen ? null : section === "music" ? sectionBack : section === "visual-novels" ? visualNovelsBack : null;
   const hideMenuButton = !menuOpen && section === "mining" && !!miningBack;
   const inputRef = useRef<HTMLInputElement>(null);
@@ -1384,14 +1422,14 @@ export default function App() {
   };
 
   return (
-    <div className={`app${menuOpen ? " menu-open" : ""}`}>
+    <div className={`app${menuOpen ? " menu-open" : ""}${tabsSmall ? " tabs-small" : ""}`}>
       {hideMenuButton ? null : topBack ? (
         <button className="menu-btn" onClick={topBack} aria-label="Back">
           ‹
         </button>
       ) : (
         <button
-          className="menu-btn"
+          className="menu-btn burger"
           onClick={() => setMenuOpen((open) => !open)}
           aria-label="Menu"
           aria-expanded={menuOpen}
@@ -1810,6 +1848,37 @@ export default function App() {
 
         {section === "settings" && <SettingsPage onError={setError} onNotice={setNotice} />}
       </main>
+
+      {/* iPhone (hidden by CSS elsewhere): the sections in a floating glass
+          bar at the bottom; More opens the menu (Sources, Settings). */}
+      <nav className="tab-bar" aria-label="Sections">
+        {TABS.map((item) => {
+          const active = (section === "search" ? "discover" : section) === item.key;
+          return (
+            <button
+              key={item.key}
+              className={`tab-item${active ? " active" : ""}`}
+              aria-current={active ? "page" : undefined}
+              onClick={() => {
+                setMenuOpen(false);
+                setTabsSmall(false);
+                setSection(item.key);
+              }}
+            >
+              <span className="tab-icon">{item.icon}</span>
+              <span className="tab-label">{item.short}</span>
+            </button>
+          );
+        })}
+        <button
+          className={`tab-item${section === "sources" || section === "settings" ? " active" : ""}`}
+          aria-label="More: Sources, Settings"
+          onClick={() => setMenuOpen((open) => !open)}
+        >
+          <span className="tab-icon">•••</span>
+          <span className="tab-label">More</span>
+        </button>
+      </nav>
 
       {pack && (
         <div className="sheet-backdrop" onClick={closePack}>
