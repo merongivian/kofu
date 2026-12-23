@@ -1,6 +1,7 @@
-//! Visual novels: free Japanese games made with the KiriKiri or NScripter
-//! engines, which the app plays with its built-in engines (iOS: KrKr2 and
-//! ONScripter).
+//! Visual novels: free Japanese games made with the KiriKiri, NScripter or
+//! TyranoScript engines, which the app plays with its built-in engines (iOS:
+//! KrKr2 and ONScripter; TyranoScript games are web pages, played in the
+//! app's web view).
 //!
 //! The catalog comes from VNDB (the visual novel database, public API): its
 //! releases that are freeware, Japanese, for Windows, made with one of those
@@ -94,16 +95,26 @@ pub enum Engine {
     #[default]
     Kirikiri,
     Nscripter,
+    Tyranoscript,
 }
 
 impl Engine {
-    pub const ALL: [Engine; 2] = [Engine::Kirikiri, Engine::Nscripter];
+    pub const ALL: [Engine; 3] = [Engine::Kirikiri, Engine::Nscripter, Engine::Tyranoscript];
 
     /// As VNDB names it.
     fn vndb(self) -> &'static str {
         match self {
             Engine::Kirikiri => "KiriKiri",
             Engine::Nscripter => "NScripter",
+            Engine::Tyranoscript => "TyranoScript",
+        }
+    }
+
+    /// Release pages asked for (100 each).
+    fn pages(self) -> u32 {
+        match self {
+            Engine::Tyranoscript => 8,
+            _ => PAGES,
         }
     }
 }
@@ -126,7 +137,8 @@ pub struct VnEntry {
     pub engine: Engine,
     /// What the engine opens, relative to the library: KiriKiri, the game's
     /// data.xp3, or its folder when it has a startup.tjs instead; NScripter,
-    /// the folder with its script (0.txt, nscript.dat…).
+    /// the folder with its script (0.txt, nscript.dat…); TyranoScript, the
+    /// folder with its index.html.
     pub target: String,
     /// Unix seconds.
     pub added: u64,
@@ -206,14 +218,20 @@ impl VisualNovels {
     /// One engine's games.
     async fn engine_catalog(&self, engine: Engine) -> Result<Vec<CatalogTitle>> {
         let mut by_id: HashMap<String, VnTitle> = HashMap::new();
-        for page in 1..=PAGES {
+        let mut filters = json!(["and",
+            ["engine", "=", engine.vndb()],
+            ["freeware", "=", 1],
+            ["lang", "=", "ja"],
+            ["platform", "=", "win"],
+            ["minage", "<", 18]]);
+        if engine == Engine::Tyranoscript {
+            // Released for browsers too: on ふりーむ！ such games are nearly
+            // always played on its site only, with no download.
+            filters.as_array_mut().expect("an array").push(json!(["platform", "!=", "web"]));
+        }
+        for page in 1..=engine.pages() {
             let body = json!({
-                "filters": ["and",
-                    ["engine", "=", engine.vndb()],
-                    ["freeware", "=", 1],
-                    ["lang", "=", "ja"],
-                    ["platform", "=", "win"],
-                    ["minage", "<", 18]],
+                "filters": filters,
                 "fields": "released,minage,extlinks{url},vns{id,title,alttitle,length,rating,description,image{url,sexual}}",
                 "sort": "released",
                 "reverse": true,
@@ -419,7 +437,7 @@ impl VisualNovels {
             Some(found) => found,
             None => {
                 let _ = std::fs::remove_dir_all(&folder);
-                bail!("this download has no game the app can play (KiriKiri's data.xp3 or NScripter's script)");
+                bail!("this download has no game the app can play (KiriKiri's data.xp3, NScripter's script or a TyranoScript game)");
             }
         };
         if engine == Engine::Kirikiri {
@@ -427,6 +445,11 @@ impl VisualNovels {
                 let _ = std::fs::remove_dir_all(&folder);
                 return Err(err);
             }
+        }
+        if engine == Engine::Tyranoscript {
+            // Only the game's folder is needed (not the Windows player
+            // around it: Electron or NW.js, 200 MB or more).
+            let _ = keep_only(&folder, &target);
         }
         let entry = VnEntry {
             title: title.clone(),
@@ -992,7 +1015,7 @@ fn unpack_nested(folder: &Path) -> Result<()> {
         if find_game(folder).is_some() {
             return Ok(());
         }
-        let Some(set) = find_archive_set(folder) else { return Ok(()) };
+        let Some(set) = find_archive_set(folder) else { return unpack_web_app(folder) };
         if set.join {
             if let Err(err) = join_volumes(&set.files, &set.archive) {
                 let _ = std::fs::remove_file(&set.archive);
@@ -1112,7 +1135,166 @@ fn entry_name(raw: &[u8]) -> String {
 /// The game in `folder` and its engine: KiriKiri's data first (see
 /// `find_target`), else an NScripter script.
 fn find_game(folder: &Path) -> Option<(PathBuf, Engine)> {
-    find_target(folder).map(|t| (t, Engine::Kirikiri)).or_else(|| find_nscripter(folder).map(|t| (t, Engine::Nscripter)))
+    find_target(folder)
+        .map(|t| (t, Engine::Kirikiri))
+        .or_else(|| find_nscripter(folder).map(|t| (t, Engine::Nscripter)))
+        .or_else(|| find_tyrano(folder).map(|t| (t, Engine::Tyranoscript)))
+}
+
+/// The folder of a TyranoScript game (its index.html, the engine in
+/// `tyrano/` and the game in `data/`), the shallowest one.
+fn find_tyrano(folder: &Path) -> Option<PathBuf> {
+    let mut found: Option<(usize, PathBuf)> = None;
+    let mut stack = vec![(folder.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        if dir.join("index.html").is_file() && dir.join("tyrano").is_dir() && dir.join("data").is_dir() {
+            if found.as_ref().is_none_or(|(d, _)| depth < *d) {
+                found = Some((depth, dir.clone()));
+            }
+            continue;
+        }
+        if depth >= 6 {
+            continue;
+        }
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        for item in read.flatten() {
+            if item.file_type().is_ok_and(|t| t.is_dir()) {
+                stack.push((item.path(), depth + 1));
+            }
+        }
+    }
+    found.map(|(_, dir)| dir)
+}
+
+/// A web game packaged for Windows: unpack the package so its files are
+/// there. Electron keeps the game in `resources/app.asar` (or plain in
+/// `resources/app/`, nothing to do); NW.js in a `package.nw` zip, or a zip
+/// joined to the end of the game's .exe.
+fn unpack_web_app(folder: &Path) -> Result<()> {
+    let mut asars = Vec::new();
+    let mut packages = Vec::new();
+    let mut exes = Vec::new();
+    let mut stack = vec![(folder.to_path_buf(), 0usize)];
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(read) = std::fs::read_dir(&dir) else { continue };
+        for item in read.flatten() {
+            let path = item.path();
+            let Ok(kind) = item.file_type() else { continue };
+            if kind.is_dir() {
+                if depth < 4 {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            let name = item.file_name().to_string_lossy().to_lowercase();
+            if name.ends_with(".asar") {
+                asars.push(path);
+            } else if name == "package.nw" {
+                packages.push(path);
+            } else if name.ends_with(".exe") && item.metadata().is_ok_and(|m| m.len() > 1 << 20) {
+                exes.push(path);
+            }
+        }
+    }
+    for asar in asars {
+        // resources/app.asar → resources/app/
+        let out = asar.with_extension("");
+        if out.exists() {
+            continue;
+        }
+        extract_asar(&asar, &out)?;
+        let _ = std::fs::remove_file(&asar);
+        if find_game(folder).is_some() {
+            return Ok(());
+        }
+    }
+    for package in packages.into_iter().chain(exes) {
+        let out = package.with_file_name(format!("{}.app", package.file_name().unwrap_or_default().to_string_lossy()));
+        // An .exe without a zip at its end isn't an error: most aren't.
+        if unzip(&package, &out).is_err() {
+            let _ = std::fs::remove_dir_all(&out);
+            continue;
+        }
+        if find_game(folder).is_some() {
+            return Ok(());
+        }
+        let _ = std::fs::remove_dir_all(&out);
+    }
+    Ok(())
+}
+
+/// Unpack an Electron archive (asar): a JSON index of the files, then their
+/// bytes. Files kept outside it (`app.asar.unpacked/`) are copied in.
+fn extract_asar(path: &Path, out: &Path) -> Result<()> {
+    use std::io::{Seek, SeekFrom};
+    let mut file = std::fs::File::open(path)?;
+    let mut head = [0u8; 16];
+    file.read_exact(&mut head).context("reading the asar archive")?;
+    let word = |i: usize| u32::from_le_bytes(head[i..i + 4].try_into().expect("4 bytes")) as u64;
+    // A pickle holding a pickle holding the JSON string.
+    let header_size = word(4);
+    let json_len = word(12);
+    if word(0) != 4 || json_len > header_size || header_size > 512 << 20 {
+        bail!("not an asar archive");
+    }
+    let mut index = vec![0u8; json_len as usize];
+    file.read_exact(&mut index)?;
+    let index: Value = serde_json::from_slice(&index).context("reading the asar index")?;
+    let base = 8 + header_size;
+    let unpacked = PathBuf::from(format!("{}.unpacked", path.display()));
+    let mut stack = vec![(index, PathBuf::new())];
+    while let Some((node, relative)) = stack.pop() {
+        if let Some(files) = node["files"].as_object() {
+            std::fs::create_dir_all(out.join(&relative))?;
+            for (name, child) in files {
+                let child_path = relative.join(name);
+                if child_path.components().any(|c| !matches!(c, Component::Normal(_))) {
+                    continue;
+                }
+                stack.push((child.clone(), child_path));
+            }
+            continue;
+        }
+        if node.get("link").is_some() {
+            continue;
+        }
+        let target = out.join(&relative);
+        if node["unpacked"].as_bool() == Some(true) {
+            let _ = std::fs::copy(unpacked.join(&relative), &target);
+            continue;
+        }
+        let size = node["size"].as_u64().unwrap_or(0);
+        let offset: u64 = match &node["offset"] {
+            Value::String(text) => text.parse().unwrap_or(0),
+            other => other.as_u64().unwrap_or(0),
+        };
+        file.seek(SeekFrom::Start(base + offset))?;
+        let mut output = std::fs::File::create(&target)?;
+        std::io::copy(&mut (&mut file).take(size), &mut output)?;
+    }
+    Ok(())
+}
+
+/// Remove everything in `folder` but `keep` (a folder inside it).
+fn keep_only(folder: &Path, keep: &Path) -> Result<()> {
+    let Ok(relative) = keep.strip_prefix(folder) else { return Ok(()) };
+    let mut dir = folder.to_path_buf();
+    for part in relative.components() {
+        let next = dir.join(part);
+        for item in std::fs::read_dir(&dir)?.flatten() {
+            let path = item.path();
+            if path == next {
+                continue;
+            }
+            if item.file_type().is_ok_and(|t| t.is_dir()) {
+                std::fs::remove_dir_all(&path)?;
+            } else {
+                std::fs::remove_file(&path)?;
+            }
+        }
+        dir = next;
+    }
+    Ok(())
 }
 
 /// NScripter's script files (what ONScripter looks for).
@@ -1230,6 +1412,85 @@ mod tests {
         import_into(&from, &folder).unwrap();
         let target = find_target(&folder).unwrap();
         assert!(target.ends_with("ゲーム/data.xp3"), "{target:?}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// An asar archive holding `files` (name → bytes, one folder deep).
+    fn asar_with(files: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut tree = serde_json::Map::new();
+        let mut data = Vec::new();
+        for (name, bytes) in files {
+            let mut node = &mut tree;
+            let parts: Vec<&str> = name.split('/').collect();
+            for dir in &parts[..parts.len() - 1] {
+                let entry = node.entry(dir.to_string()).or_insert_with(|| json!({"files": {}}));
+                node = entry["files"].as_object_mut().unwrap();
+            }
+            node.insert(parts[parts.len() - 1].to_string(), json!({"size": bytes.len(), "offset": data.len().to_string()}));
+            data.extend_from_slice(bytes);
+        }
+        let index = serde_json::to_vec(&json!({"files": tree})).unwrap();
+        let padded = (index.len() + 3) / 4 * 4;
+        let mut out = Vec::new();
+        out.extend_from_slice(&4u32.to_le_bytes());
+        out.extend_from_slice(&((padded + 8) as u32).to_le_bytes());
+        out.extend_from_slice(&((padded + 4) as u32).to_le_bytes());
+        out.extend_from_slice(&(index.len() as u32).to_le_bytes());
+        out.extend_from_slice(&index);
+        out.resize(16 + padded, 0);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    #[test]
+    fn imports_an_electron_tyrano_game() {
+        let dir = std::env::temp_dir().join(format!("kofu-vn-asar-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let from = dir.join("download");
+        std::fs::create_dir_all(from.join("game-win32-x64/resources")).unwrap();
+        std::fs::write(from.join("game-win32-x64/game.exe"), b"MZ").unwrap();
+        let asar = asar_with(&[
+            ("index.html", b"<html></html>"),
+            ("tyrano/tyrano.js", b"// engine"),
+            ("data/scenario/first.ks", "はじめ".as_bytes()),
+        ]);
+        std::fs::write(from.join("game-win32-x64/resources/app.asar"), asar).unwrap();
+        let folder = dir.join("out");
+        import_into(&from, &folder).unwrap();
+        let (target, engine) = find_game(&folder).unwrap();
+        assert_eq!(engine, Engine::Tyranoscript);
+        assert!(target.ends_with("resources/app"), "{target:?}");
+        assert_eq!(std::fs::read_to_string(target.join("data/scenario/first.ks")).unwrap(), "はじめ");
+        keep_only(&folder, &target).unwrap();
+        assert!(!folder.join("game-win32-x64/game.exe").exists());
+        assert!(target.join("index.html").exists());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn imports_an_nwjs_game_joined_to_its_exe() {
+        let dir = std::env::temp_dir().join(format!("kofu-vn-nw-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let from = dir.join("download");
+        std::fs::create_dir_all(&from).unwrap();
+        let mut exe = vec![0x4du8; 2 << 20];
+        {
+            let mut cursor = std::io::Cursor::new(Vec::new());
+            let mut zip = zip::ZipWriter::new(&mut cursor);
+            let options = zip::write::SimpleFileOptions::default();
+            for name in ["index.html", "tyrano/tyrano.js", "data/system/Config.tjs"] {
+                zip.start_file(name, options).unwrap();
+                zip.write_all(b"x").unwrap();
+            }
+            zip.finish().unwrap();
+            exe.extend_from_slice(cursor.get_ref());
+        }
+        std::fs::write(from.join("Game.exe"), exe).unwrap();
+        let folder = dir.join("out");
+        import_into(&from, &folder).unwrap();
+        let (target, engine) = find_game(&folder).unwrap();
+        assert_eq!(engine, Engine::Tyranoscript);
+        assert!(target.join("data/system/Config.tjs").exists(), "{target:?}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -1438,3 +1699,20 @@ mod tests {
     }
 }
 
+
+#[cfg(test)]
+mod real_download {
+    /// `KOFU_VN_IMPORT=<zip or folder> KOFU_VN_OUT=<folder> cargo test -- --ignored real_download`
+    #[test]
+    #[ignore]
+    fn imports_a_real_download() {
+        let from = std::path::PathBuf::from(std::env::var("KOFU_VN_IMPORT").unwrap());
+        let out = std::path::PathBuf::from(std::env::var("KOFU_VN_OUT").unwrap());
+        super::import_into(&from, &out).unwrap();
+        let (target, engine) = super::find_game(&out).unwrap();
+        if engine == super::Engine::Tyranoscript {
+            super::keep_only(&out, &target).unwrap();
+        }
+        println!("{engine:?} {}", target.display());
+    }
+}

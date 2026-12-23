@@ -24,6 +24,7 @@ mod web_window;
 #[cfg(target_os = "macos")]
 mod web_audio;
 mod vn;
+mod vn_tyrano;
 use tokio::sync::{Mutex, OnceCell, RwLock};
 
 struct AppState {
@@ -3757,6 +3758,7 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
         .plugin(web_window::plugin()) // experimental, see web_window.rs
+        .register_asynchronous_uri_scheme_protocol(vn_tyrano::SCHEME, vn_tyrano::protocol)
         .setup(|app| {
             web_window::setup(app); // experimental, see web_window.rs
             let data_dir = app.path().app_data_dir()?;
@@ -3867,6 +3869,7 @@ pub fn run() {
             vn::vn_menu_click,
             vn::vn_keyboard_without_tap,
             vn::vn_stop,
+            vn::vn_log,
             engine_info,
             add_torrent,
             list_addons,

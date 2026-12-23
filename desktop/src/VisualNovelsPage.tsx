@@ -28,15 +28,19 @@ type VnTitle = {
   engine?: Engine | null;
 };
 
-type Engine = "kirikiri" | "nscripter";
+type Engine = "kirikiri" | "nscripter" | "tyranoscript";
 
 /** Engine names, as the filter and a game's page show them. */
 const ENGINES: [Engine | null, string][] = [
   [null, "Any engine"],
   ["kirikiri", "KiriKiri"],
   ["nscripter", "NScripter"],
+  ["tyranoscript", "TyranoScript"],
 ];
 const engineName = (engine: Engine | null | undefined) => ENGINES.find(([value]) => value != null && value === engine)?.[1] ?? null;
+
+/** A title written with Japanese (or Chinese) characters. */
+const hasJapaneseTitle = (text: string) => /[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff]/.test(text);
 
 type VnEntry = VnTitle & { engine: Engine; target: string; added: number };
 
@@ -64,7 +68,7 @@ type VnCandidate = {
 type VnExtraResults = { found: VnCandidate[]; errors: string[] };
 
 /** A torrent check before download (see `vn_check_torrent`): does it hold a
- * KiriKiri or NScripter game the app can play? */
+ * KiriKiri, NScripter or TyranoScript game the app can play? */
 type VnCheck = { supported: boolean | null; detail: string; parts?: number | null; encrypted?: boolean };
 type CandidateCheck = { loading: boolean; result?: VnCheck; error?: string };
 
@@ -98,7 +102,7 @@ const SORTS = [
 
 type Sort = (typeof SORTS)[number][0];
 
-/** Visual novels: free KiriKiri games (VNDB's catalog, downloaded from their
+/** Visual novels: free KiriKiri, NScripter and TyranoScript games (VNDB's catalog, downloaded from their
  * official page when picked) and the library; plays them with the built-in
  * engine (iPhone and iPad). */
 export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Props) {
@@ -277,7 +281,12 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
     );
     const sorted = [...list];
     if (tab === "library" && sort === "new") return sorted;
-    if (sort === "rating") sorted.sort((a, b) => (b.rating ?? 0) - (a.rating ?? 0));
+    // Japanese-titled games first, then the best rated.
+    if (sort === "rating")
+      sorted.sort(
+        (a, b) =>
+          Number(hasJapaneseTitle(b.title)) - Number(hasJapaneseTitle(a.title)) || (b.rating ?? 0) - (a.rating ?? 0),
+      );
     else if (sort === "title") sorted.sort((a, b) => a.title.localeCompare(b.title, "ja"));
     else sorted.sort((a, b) => (b.released ?? "").localeCompare(a.released ?? ""));
     return sorted;
@@ -359,7 +368,7 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
 
   const extraNow = open ? extra[open.id] : undefined;
   const foundForCheck = extraNow && !extraNow.loading ? extraNow.found : null;
-  // Only torrents the check confirmed to hold KiriKiri or NScripter game
+  // Only torrents the check confirmed to hold KiriKiri, NScripter or TyranoScript game
   // files are shown: a Switch port, another engine's game, an installer… is
   // not listed. An encrypted data.xp3 is listed but cannot be downloaded.
   const shownCandidates = extraNow
@@ -390,7 +399,7 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
 
   // A game's page: check its torrents before download (four at a time). Each
   // check reads the torrent's file list, and its archives' lists (zip, rar,
-  // 7z), for KiriKiri or NScripter game files. A failed or unreadable check
+  // 7z), for KiriKiri, NScripter or TyranoScript game files. A failed or unreadable check
   // is tried again next time.
   useEffect(() => {
     if (!open || !hasExtraSearch || !foundForCheck || foundForCheck.length === 0) return;
@@ -836,6 +845,22 @@ const readOn = (key: string) => {
 /** A read line as the dictionary and the AI take it. */
 const cueOf = (index: number, line: ReadLine): Cue => ({ start: index, end: index + 1, text: line.text, style: "", positioned: false });
 
+/** A TyranoScript game's address (served by the app: see vn_tyrano.rs);
+ * each game a site of its own. */
+function gameAddress(id: string): string {
+  const site = id.replace(/[^A-Za-z0-9]/g, "").toLowerCase();
+  return /Windows|Android/.test(navigator.userAgent) ? `http://vngame.localhost/${site}/index.html` : `vngame://${site}/index.html`;
+}
+
+/** What a TyranoScript game's page tells the player (see vn_tyrano.js). */
+type FrameMessage =
+  | { kofu: "screen"; glyphs: Glyph[]; speaker: string | null }
+  | { kofu: "tap"; x: number; y: number }
+  | { kofu: "size"; width: number; height: number }
+  | { kofu: "picture"; id: number; data: string | null }
+  | { kofu: "ended" }
+  | { kofu: "log"; text: string };
+
 /** The game, sideways and full screen (as visual novel players do). Touch
  * works as a mouse: a tap clicks, touch and hold drags, two fingers are a
  * right click. One faint ⋯ opens: the game's own menu bar (as Kirikiroid2
@@ -852,6 +877,19 @@ function VnPlayer({
   onNotice?: (m: string) => void;
 }) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  /** TyranoScript games are web pages: shown in a frame (touches go to the
+   * game itself), not drawn on the canvas. */
+  const web = entry.engine === "tyranoscript";
+  const frameRef = useRef<HTMLIFrameElement>(null);
+  const [gameSize, setGameSize] = useState<{ width: number; height: number } | null>(null);
+  /** The game's page is up but the game hasn't started: on phones TyranoScript
+   * waits on a black screen for a first tap (it may only start sound then). */
+  /** The game's page never answered (it didn't load). */
+  const [silent, setSilent] = useState(false);
+  const answered = useRef(false);
+  /** The element showing the game. */
+  const stageElement = (): HTMLElement | null => (web ? frameRef.current : canvasRef.current);
+  const toFrame = (message: object) => frameRef.current?.contentWindow?.postMessage(message, "*");
   const keyboardRef = useRef<HTMLInputElement>(null);
   const [gameMenu, setGameMenu] = useState<MenuEntry[] | null>(null);
   /** The game has a text field focused (a name to type): the keyboard. */
@@ -948,11 +986,12 @@ function VnPlayer({
   // The game's place changes (the panel opens): the marked word follows.
   const [, setLayout] = useState(0);
   useEffect(() => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
+    const element = stageElement();
+    if (!element) return;
     const observer = new ResizeObserver(() => setLayout((n) => n + 1));
-    observer.observe(canvas);
+    observer.observe(element);
     return () => observer.disconnect();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   useEffect(() => {
@@ -961,26 +1000,30 @@ function VnPlayer({
       .catch(() => {});
   }, []);
 
-  useEffect(() => {
-    const stop = listen<Glyph[]>("vn-screen", (event) => {
-      const now = screenLines(event.payload);
-      screenRef.current = now;
-      setScreen(now);
-      // New lines join the list; one still appearing (letter by letter)
-      // grows in place.
-      setRead((old) => {
-        let next = old;
-        for (const line of now) {
-          const recent = next.slice(-40);
-          if (recent.some((r) => r.text.startsWith(line.text))) continue;
-          const last = next[next.length - 1];
-          const entry = { text: line.text, speaker: line.speaker };
-          next = last && line.text.startsWith(last.text) ? [...next.slice(0, -1), entry] : [...next, entry];
-        }
-        return next.length > 300 ? next.slice(-300) : next;
-      });
+  /** The text on screen now (from the engine or the game's page). */
+  const showScreen = (now: ScreenLine[]) => {
+    screenRef.current = now;
+    setScreen(now);
+    // New lines join the list; one still appearing (letter by letter)
+    // grows in place.
+    setRead((old) => {
+      let next = old;
+      for (const line of now) {
+        const recent = next.slice(-40);
+        if (recent.some((r) => r.text.startsWith(line.text))) continue;
+        const last = next[next.length - 1];
+        const entry = { text: line.text, speaker: line.speaker };
+        next = last && line.text.startsWith(last.text) ? [...next.slice(0, -1), entry] : [...next, entry];
+      }
+      return next.length > 300 ? next.slice(-300) : next;
     });
+  };
+
+  useEffect(() => {
+    if (web) return;
+    const stop = listen<Glyph[]>("vn-screen", (event) => showScreen(screenLines(event.payload)));
     return () => void stop.then((fn) => fn());
+    // eslint-disable-next-line react-hooks/exhaustive-deps
   }, []);
 
   /** A line on screen as read (its place in the list). */
@@ -994,12 +1037,82 @@ function VnPlayer({
   const lookUpOnScreen = (lineIndex: number, char: number) => {
     const line = screenRef.current[lineIndex];
     const index = readIndexOf(line?.text ?? "");
-    const canvas = canvasRef.current;
-    if (!line || index < 0 || !canvas) return;
+    const element = stageElement();
+    if (!line || index < 0 || !element) return;
     const entry = readRef.current[index];
     setAiFor(null);
     setPanel(true);
-    scan(cueOf(index, entry), 0, entry.text, char, canvas);
+    scan(cueOf(index, entry), 0, entry.text, char, element);
+  };
+  const lookUpRef = useRef(lookUpOnScreen);
+  lookUpRef.current = lookUpOnScreen;
+
+  // A TyranoScript game's page: its text, taps on it, its size, pictures.
+  const pictures = useRef(new Map<number, (data: string | null) => void>());
+  const closeRef = useRef(onClose);
+  closeRef.current = onClose;
+  useEffect(() => {
+    if (!web) return;
+    const received = (event: MessageEvent) => {
+      if (!frameRef.current || event.source !== frameRef.current.contentWindow) return;
+      const message = event.data as FrameMessage;
+      if (!message || typeof message !== "object") return;
+      answered.current = true;
+      setSilent(false);
+      if (message.kofu === "log") {
+        invoke("vn_log", { line: message.text }).catch(() => {});
+      } else if (message.kofu === "screen") {
+        const lines = screenLines(message.glyphs ?? []);
+        // The game's name box: the speaker of its text.
+        if (message.speaker && lines.length) lines[0] = { ...lines[0], speaker: message.speaker };
+        showScreen(lines);
+      } else if (message.kofu === "tap") {
+        const hit = hitTest(screenRef.current, message.x, message.y);
+        if (hit) lookUpRef.current(hit.line, hit.char);
+      } else if (message.kofu === "size") {
+        if (message.width > 0 && message.height > 0) setGameSize({ width: message.width, height: message.height });
+      } else if (message.kofu === "picture") {
+        pictures.current.get(message.id)?.(message.data);
+        pictures.current.delete(message.id);
+      } else if (message.kofu === "ended") {
+        closeRef.current();
+      }
+    };
+    window.addEventListener("message", received);
+    // Nothing from the game's page in a while: it didn't load.
+    const timer = window.setTimeout(() => {
+      if (answered.current) return;
+      setSilent(true);
+      invoke("vn_log", { line: `no answer from ${gameAddress(entry.id)}` }).catch(() => {});
+    }, 8000);
+    return () => {
+      window.removeEventListener("message", received);
+      window.clearTimeout(timer);
+    };
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  // Upright, taps on the game's text go to the game (as for the others).
+  useEffect(() => {
+    if (web) toFrame({ kofu: "lookup", on: !upright });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [upright]);
+
+  /** The game's picture (JPEG data URL) for a mined card. */
+  const gamePicture = (): Promise<string | null> => {
+    if (!web) return Promise.resolve(canvasRef.current?.toDataURL("image/jpeg", 0.85) ?? null);
+    return new Promise((resolve) => {
+      const id = Date.now() + Math.random();
+      const timer = window.setTimeout(() => {
+        pictures.current.delete(id);
+        resolve(null);
+      }, 5000);
+      pictures.current.set(id, (data) => {
+        window.clearTimeout(timer);
+        resolve(data);
+      });
+      toFrame({ kofu: "picture", id });
+    });
   };
 
   const closePanel = () => {
@@ -1038,7 +1151,7 @@ function VnPlayer({
     const word = hover;
     setMiningWord(`${group.expression}|${group.reading}`);
     try {
-      const picture = canvasRef.current?.toDataURL("image/jpeg", 0.85) ?? null;
+      const picture = await gamePicture();
       const outcome = await invoke<{ warnings: string[] }>("vn_mine", {
         title: entry.title,
         line: {
@@ -1083,6 +1196,7 @@ function VnPlayer({
 
   // The latest picture, fetched whenever it changed.
   useEffect(() => {
+    if (web) return;
     let alive = true;
     let serial = 0;
     let busy = false;
@@ -1163,6 +1277,13 @@ function VnPlayer({
   /** Where the game's picture is in the canvas element (fitted inside it,
    * centred), in page pixels. */
   const pictureBox = () => {
+    if (web) {
+      // The game's page: its own coordinates are the frame's.
+      const frame = frameRef.current;
+      if (!frame) return null;
+      const box = frame.getBoundingClientRect();
+      return { left: box.left, top: box.top, scale: 1, element: box };
+    }
     const canvas = canvasRef.current;
     const { width, height } = size.current;
     if (!canvas || !width) return null;
@@ -1192,6 +1313,10 @@ function VnPlayer({
   /** Back: a right click, which KiriKiri games mostly treat as cancel / back
    * (as Esc): close a menu or the history, leave settings. */
   const back = () => {
+    if (web) {
+      toFrame({ kofu: "back" });
+      return;
+    }
     const at = lastAt.current;
     pointer("down", at, "right");
     pointer("up", at, "right", true);
@@ -1328,14 +1453,34 @@ function VnPlayer({
     <div className={`vn-player ${upright ? "upright" : "land"}${panel && !upright ? " with-side" : ""}`} ref={playerRef}>
       <div className="vn-stage">
         <div className="vn-screen">
-          <canvas
-            ref={canvasRef}
-            onPointerDown={onPointerDown}
-            onPointerMove={onPointerMove}
-            onPointerUp={onPointerUp}
-            onPointerCancel={onPointerUp}
-            onContextMenu={(e) => e.preventDefault()}
-          />
+          {web ? (
+            <iframe
+              ref={frameRef}
+              className="vn-frame"
+              src={gameAddress(entry.id)}
+              title={entry.title}
+              allow="autoplay; fullscreen"
+              onLoad={() => {
+                invoke("vn_log", { line: `frame loaded ${gameAddress(entry.id)}` }).catch(() => {});
+                toFrame({ kofu: "lookup", on: !uprightRef.current });
+              }}
+              style={gameSize ? { aspectRatio: `${gameSize.width} / ${gameSize.height}` } : undefined}
+            />
+          ) : (
+            <canvas
+              ref={canvasRef}
+              onPointerDown={onPointerDown}
+              onPointerMove={onPointerMove}
+              onPointerUp={onPointerUp}
+              onPointerCancel={onPointerUp}
+              onContextMenu={(e) => e.preventDefault()}
+            />
+          )}
+          {web && silent && (
+            <div className="vn-frame-hint" lang="en">
+              The game didn't load.
+            </div>
+          )}
           {litBoxes.length > 0 &&
             (() => {
               const picture = pictureBox();
@@ -1353,9 +1498,9 @@ function VnPlayer({
                 />
               ));
             })()}
-          {/* KiriKiri games' menu bar; NScripter games have none (their menu
-              is the right click's: the back button). */}
-          {entry.engine !== "nscripter" && (
+          {/* KiriKiri games' menu bar; the others have none (their menu is
+              the right click's, or on screen: the back button). */}
+          {entry.engine === "kirikiri" && (
             <button className="vn-more" onClick={openGameMenu} aria-label="Game menu">
               ⋯
             </button>

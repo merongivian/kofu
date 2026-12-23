@@ -1,7 +1,8 @@
 //! Visual novels: the catalog and library (`jp_tv_core::visual_novels`) and,
 //! on iOS, playing a game with the built-in engine for it: KiriKiri games
 //! with KrKr2, NScripter games with ONScripter (both linked as static
-//! libraries: see gen/apple/project.yml).
+//! libraries: see gen/apple/project.yml). TyranoScript games are web pages:
+//! the player page shows them itself (see vn_tyrano.rs), on any platform.
 //!
 //! KrKr2 runs on a thread of its own (every engine call must come from one
 //! thread) and advances one frame of game time per display frame;
@@ -36,6 +37,23 @@ impl VnState {
             download_cancels: Mutex::new(HashMap::new()),
         })
     }
+
+    pub fn library(&self) -> &VisualNovels {
+        &self.library
+    }
+
+    /// A line in the games' log (`vn.log` in the app's data).
+    pub fn log(&self, line: &str) {
+        log(&self.data_dir, line);
+    }
+}
+
+/// A line from the player page for the games' log (what a TyranoScript
+/// game's page reports: it started, its errors).
+#[tauri::command]
+pub fn vn_log(state: tauri::State<'_, VnState>, line: String) {
+    let line: String = line.chars().take(600).collect();
+    state.log(&format!("page: {line}"));
 }
 
 /// Mark a download as cancellable. Remove it when the download ends.
@@ -554,6 +572,13 @@ pub fn vn_remove(state: tauri::State<'_, VnState>, id: String) -> Result<(), Str
 pub async fn vn_play(app: AppHandle, state: tauri::State<'_, VnState>, id: String) -> Result<(), String> {
     let entry = state.library.library().into_iter().find(|e| e.title.id == id).ok_or("That game isn't in the library")?;
     let target = state.library.target_path(&entry);
+    if entry.engine == Engine::Tyranoscript {
+        // Played by the page (a frame showing the game: vn_tyrano.rs).
+        if let Some(old) = state.engine.lock().map_err(|_| "engine lock")?.take() {
+            old.stop();
+        }
+        return Ok(());
+    }
     if entry.engine == Engine::Nscripter {
         if let Some(old) = state.engine.lock().map_err(|_| "engine lock")?.take() {
             old.stop();

@@ -1,9 +1,10 @@
-//! Checking a torrent before download: does it hold a KiriKiri or NScripter
-//! game?
+//! Checking a torrent before download: does it hold a KiriKiri, NScripter or
+//! TyranoScript game?
 //!
 //! The app plays KiriKiri (XP3) games (the game's data is a `data.xp3` file,
 //! or a folder with `startup.tjs`) and NScripter games (its script,
-//! `nscript.dat` or `0.txt`…). Before a game is downloaded, its page checks
+//! `nscript.dat` or `0.txt`…) and TyranoScript games (`tyrano/` with the
+//! game, often inside an Electron `app.asar`). Before a game is downloaded, its page checks
 //! the torrent's file list. That list is part of the torrent's metadata (a
 //! few KB from its peers), so no game data is downloaded.
 //!
@@ -35,7 +36,7 @@ const MAX_ARCHIVES: usize = 4;
 /// What a check found in a torrent.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VnCheck {
-    /// `true`: the game's KiriKiri or NScripter files are there; `false`: they
+    /// `true`: the game's KiriKiri, NScripter or TyranoScript files are there; `false`: they
     /// are not; `null`: the archive could not be read.
     pub supported: Option<bool>,
     /// What was found, for the game's page: "data.xp3",
@@ -67,7 +68,7 @@ fn key_lock(key: &str) -> std::sync::Arc<tokio::sync::Mutex<()>> {
         .clone()
 }
 
-/// Check a magnet link's torrent for a KiriKiri or NScripter game, without
+/// Check a magnet link's torrent for a KiriKiri, NScripter or TyranoScript game, without
 /// downloading the game. Kept for the app run: a torrent is checked only once.
 pub async fn check_torrent(link: &str) -> Result<VnCheck> {
     let link = link.trim();
@@ -202,9 +203,9 @@ async fn inspect_torrent(session: &std::sync::Arc<librqbit::Session>, handle: &s
     let groups = crate::visual_novels::archive_groups(&names);
     if groups.is_empty() {
         let detail = if names.iter().any(|name| is_console_file(name)) {
-            "no KiriKiri or NScripter game files in the torrent (a Switch game file)".into()
+            "no KiriKiri, NScripter or TyranoScript game files in the torrent (a Switch game file)".into()
         } else {
-            "no KiriKiri or NScripter game files in the torrent".into()
+            "no KiriKiri, NScripter or TyranoScript game files in the torrent".into()
         };
         return Ok(VnCheck { supported: Some(false), detail, parts: None, encrypted: false });
     }
@@ -274,7 +275,7 @@ async fn inspect_torrent(session: &std::sync::Arc<librqbit::Session>, handle: &s
         return Ok(VnCheck { supported: None, detail, parts: None, encrypted: false });
     }
     let looked: Vec<&str> = groups.iter().take(MAX_ARCHIVES).map(|group| base_name(&group.archive)).collect();
-    Ok(VnCheck { supported: Some(false), detail: format!("no KiriKiri or NScripter game files inside {}", looked.join(", ")), parts: None, encrypted: false })
+    Ok(VnCheck { supported: Some(false), detail: format!("no KiriKiri, NScripter or TyranoScript game files inside {}", looked.join(", ")), parts: None, encrypted: false })
 }
 
 /// The file's name without its folders.
@@ -282,10 +283,19 @@ fn base_name(path: &str) -> &str {
     path.rsplit(['/', '\\']).next().unwrap_or(path)
 }
 
-/// A file the app can start a KiriKiri or NScripter game with.
+/// A file the app can start a KiriKiri, NScripter or TyranoScript game
+/// with (for TyranoScript: its engine's main file, or the Electron archive
+/// a Windows release keeps the game in).
 fn is_game_file(path: &str) -> bool {
     let name = base_name(path).to_lowercase();
-    name == "data.xp3" || name == "startup.tjs" || crate::visual_novels::NSCRIPTER_SCRIPTS.contains(&name.as_str())
+    let path = path.replace('\\', "/").to_lowercase();
+    name == "data.xp3"
+        || name == "startup.tjs"
+        || crate::visual_novels::NSCRIPTER_SCRIPTS.contains(&name.as_str())
+        || path.ends_with("tyrano/plugins/kag/kag.js")
+        || path.ends_with("tyrano/tyrano.js")
+        || path.ends_with("data/system/config.tjs")
+        || name == "app.asar"
 }
 
 /// The game's main data file.
