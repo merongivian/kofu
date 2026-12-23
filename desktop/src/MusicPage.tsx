@@ -423,11 +423,12 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
     return () => window.removeEventListener("kofu:pause-music", pause);
   }, []);
 
-  // Other sections leave room for the player at the bottom.
+  // The page leaves room for the player at the bottom. Only in Music: in
+  // other sections the player doesn't show (the music plays on).
   useEffect(() => {
-    document.documentElement.classList.toggle("music-playing", !!playing);
+    document.documentElement.classList.toggle("music-playing", !!playing && !hidden);
     return () => document.documentElement.classList.remove("music-playing");
-  }, [playing]);
+  }, [playing, hidden]);
 
   return (
     <OpenArtist.Provider value={openArtist}>
@@ -597,7 +598,7 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
 
       </div>
 
-      {playing && (
+      {playing && !hidden && (
         // Tapping or swiping up the bar (not its buttons) opens Now Playing;
         // the grabber on its top says so.
         <div

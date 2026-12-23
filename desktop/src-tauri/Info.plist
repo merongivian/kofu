@@ -4,5 +4,12 @@
 <dict>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Kofu records the sound of its Netflix window so cards you mine there get an audio clip.</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 </dict>
 </plist>

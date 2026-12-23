@@ -137,12 +137,21 @@ pub struct YtStream {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub duration: Option<u32>,
+    /// The player client that gave this stream (not sent to the page).
+    #[serde(skip)]
+    pub client: String,
+    /// The user agent that goes with the stream address (not sent to the page).
+    #[serde(skip)]
+    pub user_agent: String,
 }
 
 pub struct YouTubeMusic {
     client: reqwest::Client,
     /// The `visitorData` value and when it was fetched.
     visitor: Mutex<Option<(String, Instant)>>,
+    /// The cookies YouTube Music's home page sets, and when: its search and
+    /// pages refuse a request with no cookies at all (403, since 2026-12).
+    cookies: Mutex<Option<(String, Instant)>>,
 }
 
 impl YouTubeMusic {
@@ -151,13 +160,65 @@ impl YouTubeMusic {
             .user_agent(WEB_REMIX_UA)
             .timeout(Duration::from_secs(20))
             .build()?;
-        Ok(Self { client, visitor: Mutex::new(None) })
+        Ok(Self { client, visitor: Mutex::new(None), cookies: Mutex::new(None) })
     }
 
     /// Search YouTube Music for `query` (songs and videos: anything with a
     /// play button that watches a video id).
     pub async fn search(&self, query: &str) -> Result<Vec<YtTrack>> {
         self.search_with(query, false).await
+    }
+
+    /// The headers for YouTube Music's own requests (search, pages), with
+    /// the cookies a browser would have from its home page.
+    async fn music_headers(&self) -> reqwest::header::HeaderMap {
+        let mut headers = search_headers();
+        let cookies = self.music_cookies().await;
+        if let Ok(value) = reqwest::header::HeaderValue::from_str(&cookies) {
+            headers.insert(reqwest::header::COOKIE, value);
+        }
+        headers
+    }
+
+    /// The cookies from YouTube Music's home page (kept a few hours), or
+    /// just the consent one (`SOCS`) when the page doesn't give any.
+    async fn music_cookies(&self) -> String {
+        if let Ok(guard) = self.cookies.lock() {
+            if let Some((cookies, at)) = guard.as_ref() {
+                if at.elapsed() < VISITOR_TTL {
+                    return cookies.clone();
+                }
+            }
+        }
+        let fetched = self
+            .client
+            .get("https://music.youtube.com/")
+            .header(reqwest::header::ACCEPT_LANGUAGE, "ja-JP,ja;q=0.9")
+            .send()
+            .await
+            .ok()
+            .map(|response| {
+                response
+                    .headers()
+                    .get_all(reqwest::header::SET_COOKIE)
+                    .iter()
+                    .filter_map(|value| value.to_str().ok())
+                    .filter_map(|value| value.split(';').next())
+                    .map(str::trim)
+                    .filter(|pair| pair.contains('='))
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            })
+            .filter(|cookies| !cookies.is_empty());
+        match fetched {
+            Some(cookies) => {
+                if let Ok(mut guard) = self.cookies.lock() {
+                    *guard = Some((cookies.clone(), Instant::now()));
+                }
+                cookies
+            }
+            None => "SOCS=CAI".to_string(),
+        }
     }
 
     /// A search's raw answer, with a filter (`params`) if given.
@@ -172,7 +233,7 @@ impl YouTubeMusic {
         let response = self
             .client
             .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
-            .headers(search_headers())
+            .headers(self.music_headers().await)
             .json(&body)
             .send()
             .await
@@ -201,7 +262,7 @@ impl YouTubeMusic {
         let response = self
             .client
             .post("https://music.youtube.com/youtubei/v1/search?prettyPrint=false")
-            .headers(search_headers())
+            .headers(self.music_headers().await)
             .json(&body)
             .send()
             .await
@@ -235,7 +296,7 @@ impl YouTubeMusic {
         let response = self
             .client
             .post("https://music.youtube.com/youtubei/v1/browse?prettyPrint=false")
-            .headers(search_headers())
+            .headers(self.music_headers().await)
             .json(&body)
             .send()
             .await
@@ -402,6 +463,11 @@ impl YouTubeMusic {
             self.search_raw(query, Some(ALBUMS_FILTER)),
             self.search_with(query, true),
         );
+        // All refused (YouTube blocking the app, no connection): say so,
+        // rather than "nothing found".
+        if let (Err(err), Err(_), Err(_)) = (&artists, &albums, &songs) {
+            bail!("{err:#}");
+        }
         let mut found = YtFound::default();
         if let Ok(answer) = artists {
             let mut rows = Vec::new();
@@ -520,7 +586,7 @@ impl YouTubeMusic {
         let response = self
             .client
             .post("https://music.youtube.com/youtubei/v1/next?prettyPrint=false")
-            .headers(search_headers())
+            .headers(self.music_headers().await)
             .json(&body)
             .send()
             .await
@@ -581,6 +647,9 @@ impl YouTubeMusic {
             "clientVersion": client.version,
             "hl": "ja",
             "gl": "JP",
+            // YouTube needs the visitor id in the body too, not only in the
+            // header: without it it answers "confirm you're not a bot".
+            "visitorData": visitor,
         });
         for (key, value) in client.extra {
             player_client[key] = json!(value);
@@ -594,7 +663,7 @@ impl YouTubeMusic {
         });
         let response = self
             .client
-            .post("https://www.youtube.com/youtubei/v1/player?prettyPrint=false")
+            .post(format!("https://{}/youtubei/v1/player?prettyPrint=false", client.host))
             .headers(player_headers(visitor, client))
             .json(&body)
             .send()
@@ -605,7 +674,10 @@ impl YouTubeMusic {
             bail!("YouTube answered {status}");
         }
         let value: Value = response.json().await.context("reading YouTube's answer")?;
-        parse_stream(video_id, &value)
+        let mut stream = parse_stream(video_id, &value)?;
+        stream.client = format!("{} {}", client.name, client.version);
+        stream.user_agent = client.user_agent.to_string();
+        Ok(stream)
     }
 
     /// Search YouTube Music for a song ("artist title") and stream the best
@@ -688,9 +760,9 @@ impl YouTubeMusic {
             .await?
             .pointer("/responseContext/visitorData")
             .and_then(Value::as_str)
-            .filter(|v| looks_like_visitor(v))
+            .and_then(normalize_visitor)
         {
-            return Ok(value.to_string());
+            return Ok(value);
         }
         bail!("YouTube gave no visitor id ({})", errors.join("; "))
     }
@@ -705,7 +777,7 @@ impl YouTubeMusic {
                 "gl": "JP",
             }},
         });
-        let mut headers = search_headers();
+        let mut headers = self.music_headers().await;
         headers.insert("x-goog-fieldmask", reqwest::header::HeaderValue::from_static("responseContext.visitorData"));
         let response = self
             .client
@@ -723,8 +795,7 @@ impl YouTubeMusic {
         value
             .pointer("/responseContext/visitorData")
             .and_then(Value::as_str)
-            .filter(|v| looks_like_visitor(v))
-            .map(str::to_string)
+            .and_then(normalize_visitor)
             .context("YouTube Music's visitor request gave no visitor id")
     }
 
@@ -767,8 +838,7 @@ impl YouTubeMusic {
             .context("YouTube's service worker data had no visitor list")?;
         list.iter()
             .filter_map(Value::as_str)
-            .find(|s| looks_like_visitor(s))
-            .map(str::to_string)
+            .find_map(normalize_visitor)
             .context("YouTube's service worker data had no visitor id")
     }
 
@@ -804,6 +874,7 @@ struct StreamClient {
     name: &'static str,
     version: &'static str,
     id: &'static str,
+    host: &'static str,
     user_agent: &'static str,
     extra: &'static [(&'static str, &'static str)],
 }
@@ -815,11 +886,13 @@ fn stream_clients() -> Vec<StreamClient> {
     const VR_UA_2: &str = "com.google.android.apps.youtube.vr.oculus/1.43.32 (Linux; U; Android 12; en_US; Quest 3; Build/SQ3A.220605.009.A1; Cronet/107.0.5284.2)";
     const VR_UA_3: &str = "com.google.android.apps.youtube.vr.oculus/1.61.48 (Linux; U; Android 12; en_US; Oculus Quest 3; Build/SQ3A.220605.009.A1; Cronet/132.0.6808.3)";
     const IOS_UA: &str = "com.google.ios.youtube/21.03.1 (iPhone16,2; U; CPU iOS 18_2 like Mac OS X;)";
+    const IOS_PRODUCER_UA: &str = "com.google.ios.youtubeproducer/0.147.945 (iPhone16,2; U; CPU iOS 18_3_2 like Mac OS X;)";
     vec![
         StreamClient {
             name: "VISIONOS",
             version: VISIONOS_VERSION,
             id: VISIONOS_ID,
+            host: "music.youtube.com",
             user_agent: VISIONOS_UA,
             extra: &[
                 ("deviceMake", "Apple"),
@@ -833,6 +906,7 @@ fn stream_clients() -> Vec<StreamClient> {
             name: "VISIONOS",
             version: "0.1",
             id: VISIONOS_ID,
+            host: "music.youtube.com",
             user_agent: VISIONOS_UA,
             extra: &[
                 ("deviceMake", "Apple"),
@@ -843,9 +917,24 @@ fn stream_clients() -> Vec<StreamClient> {
             ],
         },
         StreamClient {
+            name: "IOS_PRODUCER",
+            version: "0.147.945",
+            id: "92",
+            host: "www.youtube.com",
+            user_agent: IOS_PRODUCER_UA,
+            extra: &[
+                ("deviceMake", "Apple"),
+                ("deviceModel", "iPhone16,2"),
+                ("osName", "iPhone"),
+                ("osVersion", "18.3.2.22D82"),
+                ("userAgent", IOS_PRODUCER_UA),
+            ],
+        },
+        StreamClient {
             name: "ANDROID_VR",
             version: "1.65.10",
             id: "28",
+            host: "music.youtube.com",
             user_agent: VR_UA_1,
             extra: &[
                 ("osName", "Android"),
@@ -860,6 +949,7 @@ fn stream_clients() -> Vec<StreamClient> {
             name: "ANDROID_VR",
             version: "1.43.32",
             id: "28",
+            host: "music.youtube.com",
             user_agent: VR_UA_2,
             extra: &[
                 ("osName", "Android"),
@@ -874,6 +964,7 @@ fn stream_clients() -> Vec<StreamClient> {
             name: "ANDROID_VR",
             version: "1.61.48",
             id: "28",
+            host: "music.youtube.com",
             user_agent: VR_UA_3,
             extra: &[
                 ("osName", "Android"),
@@ -888,6 +979,7 @@ fn stream_clients() -> Vec<StreamClient> {
             name: "IOS",
             version: "21.03.1",
             id: "5",
+            host: "music.youtube.com",
             user_agent: IOS_UA,
             extra: &[("osVersion", "18.2.22C152")],
         },
@@ -910,17 +1002,46 @@ fn player_headers(visitor: &str, client: &StreamClient) -> reqwest::header::Head
     if let Ok(value) = reqwest::header::HeaderValue::from_str(visitor) {
         headers.insert("x-goog-visitor-id", value);
     }
-    headers.insert(reqwest::header::ORIGIN, reqwest::header::HeaderValue::from_static("https://www.youtube.com"));
-    headers.insert(reqwest::header::REFERER, reqwest::header::HeaderValue::from_static("https://www.youtube.com/"));
+    headers.insert(reqwest::header::ORIGIN, reqwest::header::HeaderValue::from_static(match client.host {
+        "music.youtube.com" => "https://music.youtube.com",
+        _ => "https://www.youtube.com",
+    }));
+    headers.insert(
+        reqwest::header::REFERER,
+        reqwest::header::HeaderValue::from_static(match client.host {
+            "music.youtube.com" => "https://music.youtube.com/",
+            _ => "https://www.youtube.com/",
+        }),
+    );
     headers.insert(reqwest::header::ACCEPT_LANGUAGE, reqwest::header::HeaderValue::from_static("ja-JP,ja;q=0.9"));
     headers
 }
 
-/// Whether `value` looks like a visitor id (the base64 form YouTube sends).
-fn looks_like_visitor(value: &str) -> bool {
-    value.len() >= 17
+/// A visitor id in the raw form YouTube expects (`%3D` decoded).
+fn normalize_visitor(raw: &str) -> Option<String> {
+    let value = percent_decode(raw)?;
+    (value.len() >= 17
         && value.starts_with("Cg")
-        && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '%' | '='))
+        && value.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '=')))
+        .then_some(value)
+}
+
+/// Decodes `%XX` escapes (a visitor id from YouTube's API is URL-encoded).
+fn percent_decode(value: &str) -> Option<String> {
+    let bytes = value.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            let hex = value.get(i + 1..i + 3)?;
+            out.push(u8::from_str_radix(hex, 16).ok()?);
+            i += 3;
+        } else {
+            out.push(bytes[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8(out).ok()
 }
 
 /// `"VISITOR_DATA":"…"` inside a YouTube page or YouTube Music answer.
@@ -929,9 +1050,8 @@ fn visitor_from_text(text: &str) -> Option<String> {
         if let Some(start) = text.find(marker) {
             let rest = &text[start + marker.len()..];
             let Some(end) = rest.find('"') else { continue };
-            let value = &rest[..end];
-            if looks_like_visitor(value) {
-                return Some(value.to_string());
+            if let Some(value) = normalize_visitor(&rest[..end]) {
+                return Some(value);
             }
         }
     }
@@ -1116,7 +1236,7 @@ pub fn parse_stream(video_id: &str, value: &Value) -> Result<YtStream> {
         let url = format.get("url").and_then(Value::as_str).unwrap_or_default().to_string();
         let mime = format.get("mimeType").and_then(Value::as_str).unwrap_or("audio/mp4").to_string();
         let bitrate = format.get("bitrate").and_then(Value::as_u64).map(|n| n as u32);
-        YtStream { video_id: video_id.to_string(), url, mime, bitrate, title: title.clone(), artist: artist.clone(), duration }
+        YtStream { video_id: video_id.to_string(), url, mime, bitrate, title: title.clone(), artist: artist.clone(), duration, client: String::new(), user_agent: String::new() }
     };
     // AAC first (plays everywhere), then HLS (Apple's own streaming).
     if let Some(format) = audio("audio/mp4") {
@@ -1131,6 +1251,8 @@ pub fn parse_stream(video_id: &str, value: &Value) -> Result<YtStream> {
             title,
             artist,
             duration,
+            client: String::new(),
+            user_agent: String::new(),
         });
     }
     // WebM (Opus) last, and never on iOS: its web view can't play it (the
@@ -1349,6 +1471,47 @@ fn squash(text: &str) -> String {
 mod tests {
     use super::*;
 
+    /// Against YouTube Music itself: `cargo test -p jp_tv_core live_search -- --ignored --nocapture`.
+    #[tokio::test]
+    #[ignore]
+    async fn live_search() {
+        let yt = YouTubeMusic::new().unwrap();
+        for (name, params) in [("artists", Some(ARTISTS_FILTER)), ("albums", Some(ALBUMS_FILTER)), ("any", None)] {
+            match yt.search_raw("YOASOBI", params).await {
+                Ok(answer) => {
+                    let mut rows = Vec::new();
+                    find_all(&answer, "musicResponsiveListItemRenderer", &mut rows);
+                    println!("{name}: {} rows", rows.len());
+                }
+                Err(err) => println!("{name}: {err:#}"),
+            }
+        }
+        match yt.search_with("YOASOBI", true).await {
+            Ok(songs) => println!("songs: {}", songs.len()),
+            Err(err) => println!("songs: {err:#}"),
+        }
+        let found = yt.search_everything("YOASOBI").await.unwrap();
+        println!("everything: {} artists, {} albums, {} songs", found.artists.len(), found.albums.len(), found.songs.len());
+        if let Some(artist) = found.artists.first() {
+            match yt.artist_page(&artist.id).await {
+                Ok(page) => println!("artist page: {} songs, {} albums", page.songs.len(), page.albums.len()),
+                Err(err) => println!("artist page: {err:#}"),
+            }
+        }
+        if let Some(album) = found.albums.first() {
+            match yt.album_page(&album.id).await {
+                Ok(page) => println!("album page: {} tracks", page.tracks.len()),
+                Err(err) => println!("album page: {err:#}"),
+            }
+        }
+        if let Some(song) = found.songs.first() {
+            match yt.stream(&song.video_id).await {
+                Ok(_) => println!("stream: ok"),
+                Err(err) => println!("stream: {err:#}"),
+            }
+        }
+    }
+
     #[test]
     fn reads_song_and_skips_artist_rows() {
         let answer = json!({
@@ -1484,7 +1647,7 @@ mod tests {
     #[test]
     fn reads_visitor_from_page() {
         let html = r#"<script>window.WIZ={"VISITOR_DATA":"CgtFa094UlNjSjY5AAAA_BBBB%3D%3D"}</script>"#;
-        assert_eq!(visitor_from_text(html).as_deref(), Some("CgtFa094UlNjSjY5AAAA_BBBB%3D%3D"));
+        assert_eq!(visitor_from_text(html).as_deref(), Some("CgtFa094UlNjSjY5AAAA_BBBB=="));
         // A page without a usable id is skipped, not returned.
         assert_eq!(visitor_from_text(r#"{"VISITOR_DATA":""}"#), None);
     }

@@ -30,16 +30,28 @@ pub struct AudioSource {
     pub headers: Vec<(String, String)>,
 }
 
+type LogFn = Arc<dyn Fn(String) + Send + Sync>;
+
 pub struct AudioRelay {
     port: AtomicU16,
     task: Mutex<Option<tokio::task::JoinHandle<()>>>,
     sources: Mutex<HashMap<u64, AudioSource>>,
     next: AtomicU64,
     client: reqwest::Client,
+    log: Option<LogFn>,
 }
 
 impl AudioRelay {
     pub async fn start() -> Result<Arc<Self>> {
+        Self::start_inner(None).await
+    }
+
+    /// Like `start`, sending each request and YouTube's answer to `log`.
+    pub async fn start_logging(log: impl Fn(String) + Send + Sync + 'static) -> Result<Arc<Self>> {
+        Self::start_inner(Some(Arc::new(log))).await
+    }
+
+    async fn start_inner(log: Option<LogFn>) -> Result<Arc<Self>> {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.context("binding the audio relay")?;
         let relay = Arc::new(Self {
             port: AtomicU16::new(listener.local_addr()?.port()),
@@ -47,9 +59,16 @@ impl AudioRelay {
             sources: Mutex::new(HashMap::new()),
             next: AtomicU64::new(1),
             client: reqwest::Client::builder().build()?,
+            log,
         });
         relay.serve(listener);
         Ok(relay)
+    }
+
+    fn note(&self, line: String) {
+        if let Some(log) = &self.log {
+            log(line);
+        }
     }
 
     fn serve(self: &Arc<Self>, listener: tokio::net::TcpListener) {
@@ -75,6 +94,7 @@ impl AudioRelay {
         if crate::engine::local_http_answers(self.port(), "/ping").await {
             return Ok(());
         }
+        self.note("relay restarted (was not answering)".into());
         let old = self.task.lock().ok().and_then(|mut t| t.take());
         if let Some(old) = old {
             old.abort();
@@ -129,14 +149,26 @@ async fn relay(State(relay): State<Arc<AudioRelay>>, Path(id): Path<u64>, header
         return (StatusCode::NOT_FOUND, "no such song").into_response();
     };
     let asked = headers.get(header::RANGE).and_then(|v| v.to_str().ok());
-    let mut request = relay.client.get(&source.url).header(header::RANGE, bounded_range(asked));
+    let wanted = bounded_range(asked);
+    relay.note(format!("relay {id}: asked={asked:?} -> {wanted}"));
+    let mut request = relay.client.get(&source.url).header(header::RANGE, &wanted);
     for (name, value) in &source.headers {
         request = request.header(name, value);
     }
     let upstream = match request.send().await {
         Ok(upstream) => upstream,
-        Err(err) => return (StatusCode::BAD_GATEWAY, format!("{err}")).into_response(),
+        Err(err) => {
+            relay.note(format!("relay {id}: YouTube unreachable: {err}"));
+            return (StatusCode::BAD_GATEWAY, format!("{err}")).into_response();
+        }
     };
+    relay.note(format!(
+        "relay {id}: YouTube answered {} ct={:?} cl={:?} cr={:?}",
+        upstream.status(),
+        upstream.headers().get(header::CONTENT_TYPE).and_then(|v| v.to_str().ok()),
+        upstream.headers().get(header::CONTENT_LENGTH).and_then(|v| v.to_str().ok()),
+        upstream.headers().get(header::CONTENT_RANGE).and_then(|v| v.to_str().ok()),
+    ));
     // Asked for the whole file (no range): a plain answer.
     let status = if asked.is_none() && upstream.status().as_u16() == 206 { 200 } else { upstream.status().as_u16() };
     let mut response = Response::builder().status(status);

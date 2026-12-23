@@ -1297,8 +1297,11 @@ fn music_note(state: tauri::State<'_, AppState>, line: String) {
 /// A line in `music.log` (in the app's data folder), to see why a song
 /// didn't play.
 fn music_log(state: &AppState, line: &str) {
+    append_music_log(&state.data_dir.join("music.log"), line);
+}
+
+fn append_music_log(path: &std::path::Path, line: &str) {
     use std::io::Write;
-    let path = state.data_dir.join("music.log");
     if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open(path) {
         let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(0);
         let _ = writeln!(file, "{now} {line}");
@@ -1352,6 +1355,7 @@ async fn music_youtube_stream(state: tauri::State<'_, AppState>, video_id: Strin
         music_log(&state, &format!("youtube stream {video_id}: {message}"));
         message
     })?;
+    music_log(&state, &format!("youtube stream {video_id}: {} gave {} ({:?})", stream.client, stream.mime, stream.bitrate));
     relayed(&state, stream).await
 }
 
@@ -1493,16 +1497,24 @@ async fn relayed(state: &AppState, mut stream: jp_tv_core::youtube_music::YtStre
     if stream.mime.contains("mpegurl") {
         return Ok(stream);
     }
+    let log_path = state.data_dir.join("music.log");
     let relay = state
         .audio_relay
-        .get_or_try_init(jp_tv_core::audio_relay::AudioRelay::start)
+        .get_or_try_init(|| async {
+            jp_tv_core::audio_relay::AudioRelay::start_logging(move |line| append_music_log(&log_path, &line)).await
+        })
         .await
         .map_err(|err| format!("{err:#}"))?
         .clone();
     relay.ensure_listening().await.map_err(|err| format!("{err:#}"))?;
+    let user_agent = if stream.user_agent.is_empty() {
+        jp_tv_core::youtube_music::VISIONOS_UA.to_string()
+    } else {
+        stream.user_agent.clone()
+    };
     stream.url = relay.register(jp_tv_core::audio_relay::AudioSource {
         url: stream.url.clone(),
-        headers: vec![("User-Agent".into(), jp_tv_core::youtube_music::VISIONOS_UA.into())],
+        headers: vec![("User-Agent".into(), user_agent)],
     });
     Ok(stream)
 }
