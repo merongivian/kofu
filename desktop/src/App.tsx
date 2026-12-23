@@ -23,6 +23,7 @@ import SearchPage from "./SearchPage";
 import type { CatalogEntry, MetaPreview, SearchGroup } from "./types";
 import "./App.css";
 import "./glass.css";
+import GlassSelect from "./GlassSelect";
 
 type FileView = {
   id: number;
@@ -174,6 +175,9 @@ const NAV = [
   { key: "settings", label: "Settings", icon: "⚙" },
 ];
 
+/** Two sections are one tab (Video's search is Video's). */
+const sameTab = (a: string, b: string) => (a === "search" ? "discover" : a) === (b === "search" ? "discover" : b);
+
 /** The tab bar's sections (iPhone); the rest are under More. */
 const TABS = [
   { key: "mining", short: "Mining", icon: "✎" },
@@ -246,7 +250,7 @@ const SUGGESTED_ADDONS = [
 ];
 
 export default function App() {
-  const [info, setInfo] = useState<EngineInfo | null>(null);
+  const [, setInfo] = useState<EngineInfo | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   /** The show or episode whose sources are listed. */
@@ -307,12 +311,37 @@ export default function App() {
   useEffect(() => {
     setTabsSmall(false);
   }, [section]);
+  /** iPhone: the search fields sit at the bottom, so they follow the
+   * keyboard up. The keyboard's height (what it covers of the page) goes in
+   * --kb, the visible height in --vvh, and "kb-open" while it's up. */
+  useEffect(() => {
+    const view = window.visualViewport;
+    if (!view) return;
+    const root = document.documentElement;
+    const update = () => {
+      const covered = Math.max(0, Math.round(window.innerHeight - view.height - view.offsetTop));
+      root.style.setProperty("--kb", `${covered}px`);
+      root.style.setProperty("--vvh", `${Math.round(view.height)}px`);
+      root.classList.toggle("kb-open", covered > 80);
+    };
+    update();
+    view.addEventListener("resize", update);
+    view.addEventListener("scroll", update);
+    return () => {
+      view.removeEventListener("resize", update);
+      view.removeEventListener("scroll", update);
+      root.classList.remove("kb-open");
+    };
+  }, []);
   useEffect(() => {
     const last = new WeakMap<EventTarget, number>();
     const onScroll = (event: Event) => {
       const target = event.target;
       const el = target === document ? document.scrollingElement : (target as Element | null);
-      if (!el || !(el instanceof Element) || !el.closest(".main")) return;
+      if (!el || !(el instanceof Element)) return;
+      // The top bars frost over once their page scrolls under them (glass.css).
+      el.classList.toggle("is-scrolled", el.scrollTop > 4);
+      if (!el.closest(".main")) return;
       // Where it was when the bar last changed (or the page started).
       const top = el.scrollTop;
       const anchor = last.get(el) ?? 0;
@@ -533,6 +562,15 @@ export default function App() {
   const [openingFile, setOpeningFile] = useState<string | null>(null);
   /** A pasted torrent with several videos (e.g. a season pack): pick one. */
   const [pack, setPack] = useState<TorrentView | null>(null);
+  /** The section a show's page (or a torrent's) was opened in: it shows
+   * there only, and is still open on coming back (another tab tapped
+   * meanwhile). */
+  const [openedIn, setOpenedIn] = useState(section);
+  useEffect(() => {
+    if (selected || pack) setOpenedIn(section);
+    // Only when one opens, not on each section change.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [selected, pack]);
 
   const refresh = useCallback(async () => {
     try {
@@ -1469,11 +1507,6 @@ export default function App() {
           )}
         </nav>
 
-        <div className="sidebar-footer">
-          <div className="path" title={info?.download_dir}>
-            {info?.download_dir ?? ""}
-          </div>
-        </div>
       </aside>
 
       <main className="main">
@@ -1576,7 +1609,7 @@ export default function App() {
                       // The add-on sorts server-side: true ordering of the whole list.
                       <label className="toolbar-field">
                         <span>Sort</span>
-                        <select
+                        <GlassSelect
                           className="filter-select"
                           value={sort ?? activeCatalogEntry.sorts[0]}
                           onChange={(event) => {
@@ -1590,14 +1623,14 @@ export default function App() {
                               {option}
                             </option>
                           ))}
-                        </select>
+                        </GlassSelect>
                       </label>
                     ) : (
                       sortSiblings.length > 1 && (
                         // Add-ons like Cinemeta expose each order as its own catalog.
                         <label className="toolbar-field">
                           <span>Sort</span>
-                          <select
+                          <GlassSelect
                             className="filter-select"
                             value={activeCatalog ?? ""}
                             onChange={(event) => setActiveCatalog(event.target.value)}
@@ -1607,7 +1640,7 @@ export default function App() {
                                 {entry.name}
                               </option>
                             ))}
-                          </select>
+                          </GlassSelect>
                         </label>
                       )
                     )}
@@ -1615,7 +1648,7 @@ export default function App() {
                     {activeCatalogEntry.genres.length > 0 && (
                       <label className="toolbar-field">
                         <span>Show</span>
-                        <select
+                        <GlassSelect
                           className="filter-select"
                           value={genre ?? ""}
                           onChange={(event) => {
@@ -1630,14 +1663,14 @@ export default function App() {
                               {option}
                             </option>
                           ))}
-                        </select>
+                        </GlassSelect>
                       </label>
                     )}
 
                     {activeCatalogEntry.filters.map((menu) => (
                       <label className="toolbar-field" key={menu.name}>
                         <span>{FILTER_LABELS[menu.name] ?? menu.name.charAt(0).toUpperCase() + menu.name.slice(1)}</span>
-                        <select
+                        <GlassSelect
                           className="filter-select"
                           value={filters[menu.name] ?? ""}
                           onChange={(event) => {
@@ -1654,7 +1687,7 @@ export default function App() {
                               {option}
                             </option>
                           ))}
-                        </select>
+                        </GlassSelect>
                       </label>
                     ))}
                   </div>
@@ -1844,7 +1877,7 @@ export default function App() {
           />
         )}
         {section === "visual-novels" && <VisualNovelsPage onError={setError} onNotice={setNotice} onBackChange={onVisualNovelsBack} />}
-        {section === "mining" && <MiningPage onError={setError} onNotice={setNotice} onBackChange={onMiningBack} />}
+        {section === "mining" && <MiningPage onError={setError} onBackChange={onMiningBack} />}
 
         {section === "settings" && <SettingsPage onError={setError} onNotice={setNotice} />}
       </main>
@@ -1861,7 +1894,18 @@ export default function App() {
               aria-current={active ? "page" : undefined}
               onClick={() => {
                 setMenuOpen(false);
-                setTabsSmall(false);
+                // Shrunk to the current tab: a tap just opens the bar again.
+                if (tabsSmall) {
+                  setTabsSmall(false);
+                  return;
+                }
+                // The tab you're in, tapped again: back to its first page
+                // (as iOS does), closing what's open over it.
+                if (active) {
+                  setSelected(null);
+                  if (pack) closePack();
+                  document.querySelectorAll<HTMLElement>('[data-swipe-back="slide"]').forEach((back) => back.click());
+                }
                 setSection(item.key);
               }}
             >
@@ -1873,14 +1917,20 @@ export default function App() {
         <button
           className={`tab-item${section === "sources" || section === "settings" ? " active" : ""}`}
           aria-label="More: Sources, Settings"
-          onClick={() => setMenuOpen((open) => !open)}
+          onClick={() => {
+            if (tabsSmall) {
+              setTabsSmall(false);
+              return;
+            }
+            setMenuOpen((open) => !open);
+          }}
         >
           <span className="tab-icon">•••</span>
           <span className="tab-label">More</span>
         </button>
       </nav>
 
-      {pack && (
+      {pack && sameTab(openedIn, section) && (
         <div className="sheet-backdrop" onClick={closePack}>
           <div className="sheet" onClick={(event) => event.stopPropagation()}>
             <header className="sheet-head">
@@ -1917,7 +1967,7 @@ export default function App() {
         </div>
       )}
 
-      {selected && (
+      {selected && sameTab(openedIn, section) && (
         <div className="sheet-backdrop" onClick={() => setSelected(null)}>
           <div
             className={`sheet${videos.length > 0 ? " wide" : ""}`}
@@ -1969,7 +2019,7 @@ export default function App() {
               <div className={`sheet-split${episodePicked ? " picked" : ""}`}>
                 <div className="episode-pane">
                   <div className="episode-pane-head">
-                    <select
+                    <GlassSelect
                       className="season-select"
                       value={season}
                       onChange={(event) => setSeason(Number(event.target.value))}
@@ -1979,7 +2029,7 @@ export default function App() {
                           {value === 0 ? "Specials" : `Season ${value}`}
                         </option>
                       ))}
-                    </select>
+                    </GlassSelect>
                     <span className="muted">
                       {seasonVideos.length} episode
                       {seasonVideos.length === 1 ? "" : "s"}

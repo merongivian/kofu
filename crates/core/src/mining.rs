@@ -9,7 +9,7 @@
 //! └── media/            # <card-id>.jpg / <card-id>.mp3
 //! ```
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use anyhow::{anyhow, bail, Context, Result};
@@ -18,9 +18,6 @@ use serde_json::Value;
 
 use crate::dictionary::{glossary_plain, Frequency, KanjiEntry, Pitch, TermGroup};
 
-
-/// Bumped whenever the exported card shape changes incompatibly.
-pub const EXPORT_SCHEMA: &str = "kotoba.cards/v2";
 
 /// Audio padding around the line, so clips don't start mid-syllable.
 const AUDIO_PAD_SECS: f64 = 0.25;
@@ -92,6 +89,10 @@ pub struct MinedCard {
     /// the latest state).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub history: Vec<CardReview>,
+    /// When its fields were last changed by hand (Add / Edit), in Unix
+    /// seconds; none: never edited since it was made.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modified_at: Option<u64>,
 }
 
 /// One answer in a card's study history.
@@ -174,6 +175,9 @@ pub struct TargetWord {
 pub struct MiningStore {
     #[serde(default)]
     pub cards: Vec<MinedCard>,
+    /// Decks made by hand, by name (listed even while they have no cards).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub decks: Vec<String>,
 }
 
 impl MiningStore {
@@ -269,6 +273,9 @@ pub struct ShowRef {
     /// game's screen when mined.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub visual_novel: bool,
+    /// A deck made by hand (Add deck): its cards are added by hand too.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub custom: bool,
     /// The show's picture in the deck list (a song's artist photo): a file
     /// in the media directory, shared by its cards.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -355,6 +362,7 @@ fn card(
         word_audio: None,
         review: None,
         history: Vec::new(),
+        modified_at: None,
         show: line.show,
         details: line.target.and_then(|t| t.details),
     }
@@ -445,6 +453,162 @@ async fn store_as(file: Captured, media_dir: &Path, id: &str, target: &str) -> R
     Ok(name)
 }
 
+/// A card added or edited by hand (the Add and Edit screens), field by
+/// field as the form shows them.
+#[derive(Debug, Clone, Deserialize)]
+pub struct CardFields {
+    pub show: ShowRef,
+    /// The front: the word (a sentence-only card has none).
+    pub word: Option<String>,
+    pub reading: Option<String>,
+    pub definition: Option<String>,
+    /// The sentence (a sentence-only card's front).
+    pub text: String,
+    pub translation: Option<String>,
+    pub note: String,
+    pub image: MediaEdit,
+    pub audio: MediaEdit,
+    pub word_audio: MediaEdit,
+    /// The dictionary entry Autofill used (its first definition the one
+    /// picked): saved as the card's details, as when mining. None: the
+    /// details stay (unless the word changed).
+    #[serde(default)]
+    pub entry: Option<TermGroup>,
+}
+
+/// What happens to a card's picture or audio when it's saved.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "lowercase")]
+pub enum MediaEdit {
+    Keep,
+    Remove,
+    /// A file picked on the device: its bytes and type ("jpg", "png", "m4a"…).
+    File {
+        #[serde(with = "base64_bytes")]
+        bytes: Vec<u8>,
+        extension: String,
+    },
+    /// A recording already fetched (a word's pronunciation): an MP3.
+    Mp3 {
+        #[serde(with = "base64_bytes")]
+        bytes: Vec<u8>,
+    },
+}
+
+mod base64_bytes {
+    use base64::Engine;
+    use serde::{Deserialize, Deserializer};
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        // A data URL or plain base64.
+        let data = text.split_once(',').map_or(text.as_str(), |(_, data)| data);
+        base64::engine::general_purpose::STANDARD.decode(data.trim()).map_err(serde::de::Error::custom)
+    }
+}
+
+/// A new card from the Add screen (no video time, no history).
+pub fn new_card(media_dir: &Path) -> Result<MinedCard> {
+    std::fs::create_dir_all(media_dir)?;
+    let elapsed = now();
+    Ok(MinedCard {
+        id: new_card_id(media_dir, elapsed),
+        created_at: elapsed.as_secs(),
+        text: String::new(),
+        ass_text: String::new(),
+        source_title: None,
+        media_title: None,
+        start: None,
+        end: None,
+        time_pos: 0.0,
+        image: None,
+        audio: None,
+        note: String::new(),
+        word: None,
+        reading: None,
+        definition: None,
+        dictionary: None,
+        details: None,
+        show: None,
+        word_start: None,
+        word_length: None,
+        translation: None,
+        word_audio: None,
+        review: None,
+        history: Vec::new(),
+        modified_at: None,
+    })
+}
+
+/// Fill `card` from the form. New pictures and audio get new file names
+/// (so nothing shows a stale copy), and the files they replace are deleted.
+pub async fn apply_fields(card: &mut MinedCard, fields: CardFields, media_dir: &Path) -> Result<()> {
+    let clean = |value: Option<String>| value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+    card.modified_at = Some(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or_default(),
+    );
+    let word = clean(fields.word);
+    if word.is_none() && fields.text.trim().is_empty() {
+        bail!("the card needs a front");
+    }
+    // Another word: what was looked up for the old one no longer fits.
+    if word != card.word {
+        card.details = None;
+        card.word_start = None;
+        card.word_length = None;
+        card.dictionary = None;
+    }
+    card.word = word;
+    card.reading = clean(fields.reading);
+    card.definition = clean(fields.definition);
+    card.text = fields.text.trim().to_string();
+    card.translation = clean(fields.translation);
+    card.note = fields.note.trim().to_string();
+    card.show = Some(fields.show);
+
+    let stamp = now().as_millis();
+    let id = card.id.clone();
+    card.image = edit_media(card.image.take(), fields.image, media_dir, &format!("{id}-{stamp}"), "jpg").await?;
+    card.audio = edit_media(card.audio.take(), fields.audio, media_dir, &format!("{id}-{stamp}"), AUDIO_EXTENSION).await?;
+    card.word_audio = edit_media(card.word_audio.take(), fields.word_audio, media_dir, &format!("{id}-{stamp}.word"), "mp3").await?;
+    Ok(())
+}
+
+async fn edit_media(current: Option<String>, edit: MediaEdit, media_dir: &Path, stem: &str, target: &str) -> Result<Option<String>> {
+    // A name no file has yet (two saves in the same millisecond).
+    let mut stem = stem.to_string();
+    while media_dir.join(format!("{stem}.{target}")).exists() {
+        stem.push('a');
+    }
+    let stem = stem.as_str();
+    let remove_current = || {
+        if let Some(name) = &current {
+            let _ = std::fs::remove_file(media_dir.join(name));
+        }
+    };
+    match edit {
+        MediaEdit::Keep => Ok(current),
+        MediaEdit::Remove => {
+            remove_current();
+            Ok(None)
+        }
+        MediaEdit::File { bytes, extension } => {
+            let name = store_as(Captured { bytes, extension }, media_dir, stem, target).await?;
+            remove_current();
+            Ok(Some(name))
+        }
+        MediaEdit::Mp3 { bytes } => {
+            let name = format!("{stem}.mp3");
+            std::fs::write(media_dir.join(&name), bytes)?;
+            remove_current();
+            Ok(Some(name))
+        }
+    }
+}
+
 /// Result of a mining attempt. Missing media is reported, not fatal: a card
 /// with just the sentence is still worth keeping.
 #[derive(Debug, Clone, Serialize)]
@@ -492,47 +656,6 @@ pub async fn extract_audio(
     Ok(())
 }
 
-/// Shape written by [`export`]; this is the contract with the flashcard app.
-#[derive(Serialize)]
-struct ExportFile<'a> {
-    schema: &'static str,
-    exported_at: u64,
-    /// Relative to the export directory.
-    media_dir: &'static str,
-    cards: &'a [MinedCard],
-}
-
-/// Write `cards.json` plus the referenced media into a new directory inside
-/// `parent`, and return that directory.
-pub fn export(cards: &[MinedCard], media_dir: &Path, parent: &Path) -> Result<PathBuf> {
-    let stamp = now().as_secs();
-    let out = parent.join(format!("kotoba-export-{stamp}"));
-    let out_media = out.join("media");
-    std::fs::create_dir_all(&out_media)
-        .with_context(|| format!("creating {}", out_media.display()))?;
-
-    for name in cards
-        .iter()
-        .flat_map(|card| [card.image.as_ref(), card.audio.as_ref(), card.word_audio.as_ref()])
-        .flatten()
-    {
-        let from = media_dir.join(name);
-        if from.exists() {
-            std::fs::copy(&from, out_media.join(name))
-                .with_context(|| format!("copying {}", from.display()))?;
-        }
-    }
-
-    let file = ExportFile {
-        schema: EXPORT_SCHEMA,
-        exported_at: stamp,
-        media_dir: "media",
-        cards,
-    };
-    std::fs::write(out.join("cards.json"), serde_json::to_vec_pretty(&file)?)?;
-    Ok(out)
-}
-
 /// Guard for file names that come back from the frontend.
 pub fn is_safe_media_name(name: &str) -> bool {
     !name.is_empty()
@@ -571,5 +694,56 @@ mod tests {
         assert!(card.audio.is_none());
         assert_eq!(outcome.warnings.len(), 1);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn cards_added_and_edited_by_hand() {
+        let dir = std::env::temp_dir().join(format!("kotoba-edit-test-{}", std::process::id()));
+        let show = ShowRef { title: "My deck".into(), movie: true, custom: true, ..Default::default() };
+        let fields = |word: &str, image: MediaEdit, word_audio: MediaEdit| CardFields {
+            show: show.clone(),
+            word: Some(word.into()),
+            reading: Some(" たべる ".into()),
+            definition: Some("to eat".into()),
+            text: String::new(),
+            translation: Some("".into()),
+            note: String::new(),
+            image,
+            audio: MediaEdit::Keep,
+            word_audio,
+            entry: None,
+        };
+        let mut card = new_card(&dir).unwrap();
+        let image = MediaEdit::File { bytes: b"jpeg".to_vec(), extension: "jpg".into() };
+        let audio = MediaEdit::Mp3 { bytes: b"mp3".to_vec() };
+        apply_fields(&mut card, fields("食べる", image, audio), &dir).await.unwrap();
+        assert_eq!(card.word.as_deref(), Some("食べる"));
+        assert_eq!(card.reading.as_deref(), Some("たべる"));
+        assert_eq!(card.translation, None);
+        assert!(card.show.as_ref().unwrap().custom);
+        let first_image = card.image.clone().unwrap();
+        assert!(is_safe_media_name(&first_image) && dir.join(&first_image).exists());
+        assert!(card.word_audio.as_deref().unwrap().ends_with(".word.mp3"));
+
+        // Edited: a new picture replaces the old file; the pronunciation removed.
+        let image = MediaEdit::File { bytes: b"jpeg2".to_vec(), extension: "jpeg".into() };
+        apply_fields(&mut card, fields("飲む", image, MediaEdit::Remove), &dir).await.unwrap();
+        let second_image = card.image.clone().unwrap();
+        assert_ne!(first_image, second_image);
+        assert!(!dir.join(&first_image).exists());
+        assert_eq!(std::fs::read(dir.join(&second_image)).unwrap(), b"jpeg2");
+        assert_eq!(card.word_audio, None);
+
+        // No front: refused.
+        let mut empty = fields("", MediaEdit::Keep, MediaEdit::Keep);
+        empty.word = None;
+        assert!(apply_fields(&mut card, empty, &dir).await.is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn media_bytes_from_a_data_url() {
+        let edit: MediaEdit = serde_json::from_str(r#"{"kind":"mp3","bytes":"data:audio/mpeg;base64,aGk="}"#).unwrap();
+        assert!(matches!(edit, MediaEdit::Mp3 { bytes } if bytes == b"hi"));
     }
 }

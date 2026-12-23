@@ -62,13 +62,6 @@ export default function MangaPage({ onError, onNotice, onOpenSettings }: Props) 
         />
       </header>
 
-      <section className="hero compact manga-hero">
-        <div>
-          <p className="eyebrow">Manga</p>
-          <h2>Read in Japanese</h2>
-        </div>
-      </section>
-
       {ocrInstalled === false && (
         <div className="manga-ocr-hint">
           <span>
@@ -1020,7 +1013,7 @@ function MangaReader({
             title="Ask AI"
             aria-label="Ask AI"
           >
-            {translating ? <ProgressRing done={0} total={0} size={16} /> : "AI"}
+            {translating ? <ProgressRing done={0} total={0} size={16} /> : "✦ Ask AI"}
           </button>
           <div className="manga-text-lines">
             {/* No dictionary while a bubble (AI or translation) is open: the

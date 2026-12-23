@@ -24,6 +24,10 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSCameraUsageDescription</key>
+	<string>Kofu uses the camera when you take a picture for a card.</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Kofu uses the microphone when you record audio for a card.</string>
 	<key>NSAudioCaptureUsageDescription</key>
 	<string>Kofu records the sound of its Netflix window so cards you mine there get an audio clip.</string>
 	<key>UIBackgroundModes</key>

@@ -282,7 +282,7 @@ export function PitchView({ reading, position }: { reading: string; position: nu
 
 // ---------------------------------------------------------------- popup --
 
-function Furigana({ expression, reading }: { expression: string; reading: string }) {
+export function Furigana({ expression, reading }: { expression: string; reading: string }) {
   if (!reading || reading === expression) return <span className="term-expression">{expression}</span>;
   return (
     <ruby className="term-expression">

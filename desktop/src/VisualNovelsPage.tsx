@@ -9,6 +9,7 @@ import type { Cue } from "./overlay/types";
 import { playWord } from "./wordAudio";
 import { AiExplanation, EMPTY_EXPLANATION, useAiExplain, type Focus } from "./AiExplain";
 import { hitTest, screenLines, type Glyph, type ScreenLine } from "./vnText";
+import GlassSelect from "./GlassSelect";
 
 /** A game in the catalog (see `jp_tv_core::visual_novels`). */
 type VnTitle = {
@@ -628,7 +629,17 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
         </button>
       </div>
       <div className="vn-filters">
-        <input className="vn-search" value={query} onChange={(e) => setQuery(e.target.value)} placeholder="Search" />
+        <input
+          className="vn-search"
+          type="search"
+          value={query}
+          onChange={(e) => setQuery(e.target.value)}
+          placeholder="Search"
+          autoCapitalize="off"
+          autoCorrect="off"
+          spellCheck={false}
+          enterKeyHint="search"
+        />
         <div className="chip-row sub">
           {ENGINES.map(([value, label]) => (
             <button key={label} className={`day-chip${engine === value ? " on" : ""}`} onClick={() => setEngine(value)}>
@@ -649,7 +660,7 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
               {label}
             </button>
           ))}
-          <select
+          <GlassSelect
             className={`day-chip vn-genre-select${genre ? " on" : ""}`}
             value={genre ?? ""}
             onChange={(event) => setGenre(event.target.value || null)}
@@ -661,7 +672,7 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
                 {option}
               </option>
             ))}
-          </select>
+          </GlassSelect>
         </div>
       </div>
 

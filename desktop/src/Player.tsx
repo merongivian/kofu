@@ -16,6 +16,7 @@ import { hoverOffset, useLookup, type Hover } from "./overlay/useLookup";
 import { playWord } from "./wordAudio";
 import { AiExplanation, EMPTY_EXPLANATION, useAiExplain, type Focus } from "./AiExplain";
 import { cueKey, type Cue, type MineOutcome, type RubyPart, type ShowRef } from "./overlay/types";
+import GlassSelect from "./GlassSelect";
 
 export type Track = {
   index: number;
@@ -1486,7 +1487,7 @@ export default function Player({
       : "off";
 
   const audioSelect = (className: string) => (
-    <select
+    <GlassSelect
       className={className}
       value={session.audio ?? ""}
       onChange={(event) => setTracks(Number(event.target.value), session.subtitle ?? null)}
@@ -1497,11 +1498,11 @@ export default function Player({
           🔊 {trackLabel(track)}
         </option>
       ))}
-    </select>
+    </GlassSelect>
   );
 
   const subtitleSelect = (className: string) => (
-    <select
+    <GlassSelect
       className={className}
       value={subtitleChoice}
       onChange={(event) =>
@@ -1521,7 +1522,7 @@ export default function Player({
           💬 {shortName(externalName)}
         </option>
       )}
-    </select>
+    </GlassSelect>
   );
 
   // The panels' contents: popovers on iPad and desktop, pages of the ⚙
@@ -1531,7 +1532,7 @@ export default function Player({
 
           <div className="panel-row">
             <label htmlFor="secondary-language">Language</label>
-            <select
+            <GlassSelect
               id="secondary-language"
               value={secondaryLanguage ?? ""}
               onChange={(event) =>
@@ -1551,7 +1552,7 @@ export default function Player({
                   ))}
                 </optgroup>
               ))}
-            </select>
+            </GlassSelect>
           </div>
 
           {showSecondary && secondary?.source === "machine" && (
@@ -1951,7 +1952,7 @@ export default function Player({
               title="Ask AI about this line"
               aria-label="Ask AI about this line"
             >
-              AI
+              ✦ Ask AI
             </button>
           )}
         </div>

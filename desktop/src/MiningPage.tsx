@@ -1,11 +1,13 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
-import { revealItemInDir } from "@tauri-apps/plugin-opener";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { Glossary, KanjiList, PitchView, type Coverage, type WordDetails } from "./dictionary";
 import type { ShowRef } from "./overlay/types";
 import { loadMedia } from "./miningMedia";
 import { StudyDeck, deckCounts, type StudyCardView } from "./StudyMode";
+import GlassSelect from "./GlassSelect";
+import CardEditor, { type DeckChoice } from "./CardEditor";
+import CardBrowse from "./CardBrowse";
 
 export type MinedCard = {
   id: string;
@@ -33,6 +35,10 @@ export type MinedCard = {
   word_audio?: string | null;
   /** Spaced-repetition schedule set by the study screen (see StudyMode.tsx). */
   review?: unknown;
+  /** Every answer given while studying (Browse sorts by how many). */
+  history?: { at: number; rating: number }[];
+  /** Unix seconds of the last Add / Edit save. */
+  modified_at?: number | null;
 };
 
 /** A mined card as the study screen shows it: short dictionary info only. */
@@ -46,7 +52,8 @@ function studyView(card: MinedCard): StudyCardView {
     image: card.image,
     sentence: card.word ? card.text : null,
     translation: card.translation,
-    meaning: card.details?.definitions[0]?.text ?? card.definition ?? null,
+    // The card's own (edited) meaning, else the dictionary's first.
+    meaning: card.definition ?? card.details?.definitions[0]?.text ?? null,
     review: card.review,
   };
 }
@@ -73,12 +80,63 @@ function showOf(card: MinedCard): ShowRef {
   return { title: tidy(name) || "Unknown", movie: true };
 }
 
-type EpisodeGroup = { key: string; episode: number | null; title: string | null; cards: MinedCard[] };
+type EpisodeGroup = {
+  key: string;
+  episode: number | null;
+  title: string | null;
+  cards: MinedCard[];
+  /** A deck made by hand inside the show (Add Deck there). */
+  custom?: boolean;
+};
 type SeasonGroup = { season: number | null; episodes: EpisodeGroup[] };
-type ShowGroup = { title: string; movie: boolean; latest: number; count: number; seasons: SeasonGroup[]; cards: MinedCard[] };
+type ShowGroup = {
+  title: string;
+  movie: boolean;
+  latest: number;
+  count: number;
+  seasons: SeasonGroup[];
+  cards: MinedCard[];
+  /** Made by hand (Add Deck): one deck, its cards added by hand. */
+  custom?: boolean;
+};
 
-/** Cards by show → season → episode (movies: just the title), newest show first. */
-function groupCards(cards: MinedCard[]): ShowGroup[] {
+/** Decks made by hand are kept by name, a deck inside a show or season
+ * named as Anki names them: "tricot::My deck", "Show::Season 2::My deck". */
+const DECK_SEPARATOR = "::";
+function deckPath(show: string, season: number | null, name: string): string {
+  return [show, ...(season != null ? [`Season ${season}`] : []), name].join(DECK_SEPARATOR);
+}
+function parseDeckPath(path: string): { show: string; season: number | null; name: string | null } {
+  const parts = path.split(DECK_SEPARATOR);
+  if (parts.length === 1) return { show: path, season: null, name: null };
+  const season = parts.length > 2 ? Number(/^Season (\d+)$/.exec(parts[1])?.[1] ?? NaN) : NaN;
+  return {
+    show: parts[0],
+    season: Number.isNaN(season) ? null : season,
+    name: parts.slice(Number.isNaN(season) ? 1 : 2).join(DECK_SEPARATOR),
+  };
+}
+
+/** A card mined from a song. Older versions didn't mark them: those read
+ * "Artist · Song" as their source and have a time in the song, but no
+ * episode number (no video episode is like that). */
+const isSongCard = (card: MinedCard) => {
+  const show = card.show;
+  if (!show) return false;
+  if (show.song) return true;
+  return (
+    !show.movie &&
+    show.season == null &&
+    show.episode == null &&
+    !!show.episode_title &&
+    card.start != null &&
+    !!card.source_title?.endsWith(` · ${show.episode_title}`)
+  );
+};
+
+/** Cards by show → season → episode (movies: just the title), newest show
+ * first; then the decks made by hand that have no cards yet. */
+function groupCards(cards: MinedCard[], customDecks: string[] = []): ShowGroup[] {
   const shows = new Map<string, ShowGroup>();
   for (const card of cards) {
     const show = showOf(card);
@@ -89,6 +147,8 @@ function groupCards(cards: MinedCard[]): ShowGroup[] {
       group = { title: show.title, movie, latest: 0, count: 0, seasons: [], cards: [] };
       shows.set(key, group);
     }
+    // A deck made by hand on its own (one inside a show marks its episode).
+    if (show.custom && movie) group.custom = true;
     group.latest = Math.max(group.latest, card.created_at);
     group.count += 1;
     if (movie) {
@@ -109,6 +169,7 @@ function groupCards(cards: MinedCard[]): ShowGroup[] {
       season.episodes.push(episode);
     }
     episode.title ??= show.episode_title ?? null;
+    if (show.custom) episode.custom = true;
     episode.cards.push(card);
   }
   const byNumber = (a: number | null, b: number | null) => (a ?? 1e9) - (b ?? 1e9);
@@ -124,7 +185,95 @@ function groupCards(cards: MinedCard[]): ShowGroup[] {
       for (const episode of season.episodes) episode.cards.sort(inEpisode);
     }
   }
+  for (const path of customDecks) {
+    const { show, season: seasonNo, name } = parseDeckPath(path);
+    if (name === null) {
+      const key = `${show.toLowerCase()}|true`;
+      const group = shows.get(key);
+      if (group) group.custom = true;
+      else shows.set(key, { title: show, movie: true, latest: 0, count: 0, seasons: [], cards: [], custom: true });
+      continue;
+    }
+    // A deck inside a show (or season): with its cards, or empty.
+    const key = `${show.toLowerCase()}|false`;
+    let group = shows.get(key);
+    if (!group) {
+      group = { title: show, movie: false, latest: 0, count: 0, seasons: [], cards: [] };
+      shows.set(key, group);
+    }
+    let season = group.seasons.find((s) => s.season === seasonNo);
+    if (!season) {
+      season = { season: seasonNo, episodes: [] };
+      group.seasons.push(season);
+      group.seasons.sort((a, b) => byNumber(a.season, b.season));
+    }
+    const episode = season.episodes.find((e) => e.episode == null && (e.title ?? "").toLowerCase() === name.toLowerCase());
+    if (episode) episode.custom = true;
+    else {
+      season.episodes.push({ key: `t:${name}`, episode: null, title: name, cards: [], custom: true });
+      season.episodes.sort(
+        (a, b) => byNumber(a.episode, b.episode) || (a.title ?? "").localeCompare(b.title ?? "", undefined, { numeric: true }),
+      );
+    }
+  }
   return [...shows.values()].sort((a, b) => b.latest - a.latest);
+}
+
+/** The show a deck's new cards carry: the deck's own cards' (so they group
+ * with them), or else `empty` (a hand-made deck's, by default on its own). */
+function deckShow(cards: MinedCard[], title: string, empty?: ShowRef): ShowRef {
+  return cards[0] ? showOf(cards[0]) : (empty ?? { title, movie: true, custom: true });
+}
+
+/** Every deck a card can go in (as the Add screen lists them): films,
+ * manga volumes and hand-made decks, and each episode or chapter. */
+function deckChoices(groups: ShowGroup[]): DeckChoice[] {
+  const choices: DeckChoice[] = [];
+  for (const group of groups) {
+    if (group.movie) {
+      choices.push({ key: showKey(group), label: group.title, show: deckShow(group.cards, group.title) });
+      continue;
+    }
+    const many = group.seasons.length > 1;
+    for (const season of group.seasons) {
+      for (const episode of season.episodes) {
+        choices.push({
+          key: `${showKey(group)}#${season.season ?? ""}#${episode.key}`,
+          label: `${group.title}${many ? ` · Season ${season.season ?? "?"}` : ""} · ${episodeLabel(season.season, episode)}`,
+          show: deckShow(episode.cards, group.title, {
+            title: group.title,
+            season: season.season,
+            episode_title: episode.title,
+            movie: false,
+            custom: true,
+          }),
+        });
+      }
+    }
+  }
+  return choices.sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" }));
+}
+
+/** A deck's key in `deckChoices` from where the list is. */
+function choiceKey(groups: ShowGroup[], path: ListPath): string {
+  if (!path.episode) return path.show ?? "";
+  const group = groups.find((g) => showKey(g) === path.show);
+  const season =
+    "season" in path ? path.season : group?.seasons.find((s) => s.episodes.some((e) => e.key === path.episode))?.season;
+  return `${path.show}#${season ?? ""}#${path.episode}`;
+}
+
+/** The cards of the deck at `path` now (a film's or hand-made deck's, or an episode's). */
+function cardsAt(groups: ShowGroup[], path: ListPath): MinedCard[] {
+  const group = groups.find((g) => showKey(g) === path.show);
+  if (!group) return [];
+  if (!path.episode) return group.movie ? group.cards : [];
+  const seasons = "season" in path ? group.seasons.filter((s) => s.season === path.season) : group.seasons;
+  for (const season of seasons) {
+    const episode = season.episodes.find((e) => e.key === path.episode);
+    if (episode) return episode.cards;
+  }
+  return [];
 }
 
 const pad = (n: number) => String(n).padStart(2, "0");
@@ -247,7 +396,6 @@ function StudyPreview({
 
 type Props = {
   onError: (message: string | null) => void;
-  onNotice: (message: string | null) => void;
   /** While studying a deck (the app hides its top-left button: the study
    * screen's own ‹ is in that spot). */
   onBackChange?: (back: (() => void) | null) => void;
@@ -463,16 +611,61 @@ const latestPicture = (cards: MinedCard[], level: "show" | "episode" = "show") =
     .reduce<MinedCard | null>((last, card) => (!last || card.created_at > last.created_at ? card : last), null);
   return latest ? pictureOf(latest) : null;
 };
+/** What a deck with no picture shows instead: its first card's front
+ * (none: "Empty"). */
+const firstFront = (cards: MinedCard[]) => {
+  const card = cards.find((c) => (c.word ?? c.text).trim());
+  return card ? (card.word ?? card.text).trim() : null;
+};
 /** A manga's cards: no video time and no audio (songs aren't manga). */
 const isManga = (group: ShowGroup) =>
-  cardsOf(group).every((card) => card.start == null && !card.audio && !card.show?.song && !card.show?.visual_novel);
+  !group.custom &&
+  !isCustomGroup(group) &&
+  cardsOf(group).every((card) => card.start == null && !card.audio && !isSongCard(card) && !card.show?.visual_novel);
+/** A group of decks made by hand (all its decks are). */
+const isCustomGroup = (group: ShowGroup) =>
+  !group.movie && group.seasons.every((s) => s.episodes.every((e) => e.custom));
 /** A visual novel's deck: cards mined while playing it. */
 const isVisualNovel = (group: ShowGroup) => cardsOf(group).some((card) => card.show?.visual_novel);
 /** An artist's deck: cards mined from songs (Now Playing's lyrics). */
-const isMusic = (group: ShowGroup) => cardsOf(group).some((card) => card.show?.song);
+const isMusic = (group: ShowGroup) => cardsOf(group).some(isSongCard);
 /** Which filter a deck falls under. */
 const deckKind = (group: ShowGroup) =>
-  isMusic(group) ? "music" : isVisualNovel(group) ? "visual-novels" : isManga(group) ? "manga" : "video";
+  group.custom || isCustomGroup(group) ? "custom" : isMusic(group) ? "music" : isVisualNovel(group) ? "visual-novels" : isManga(group) ? "manga" : "video";
+
+/** "My decks": a group's decks made by hand: all of it when it's one (or
+ * a group of them), else the show with only those inside it; none: []. */
+const ownDecks = (group: ShowGroup): ShowGroup[] => {
+  if (group.custom || isCustomGroup(group)) return [group];
+  if (group.movie) return [];
+  const seasons = group.seasons
+    .map((season) => ({ ...season, episodes: season.episodes.filter((e) => e.custom) }))
+    .filter((season) => season.episodes.length > 0);
+  if (!seasons.length) return [];
+  const cards = seasons.flatMap((season) => season.episodes.flatMap((e) => e.cards));
+  return [{ ...group, seasons, count: cards.length }];
+};
+
+/** What a deck list row says it is: where its cards are from (Music,
+ * Series, Film, Manga, Visual novel); made by hand, "Deck", or "Group" when
+ * it holds decks. */
+const groupLabel = (group: ShowGroup) =>
+  group.custom
+    ? "Deck"
+    : isCustomGroup(group)
+      ? "Group"
+      : group.movie
+        ? "Film"
+        : isMusic(group)
+          ? "Music"
+          : isVisualNovel(group)
+            ? "Visual novel"
+            : isManga(group)
+              ? "Manga"
+              : "Series";
+/** A season's or episode's: as its show's, or "Deck" for one made by hand. */
+const innerLabel = (group: ShowGroup, episode?: EpisodeGroup) =>
+  episode?.custom ? "Deck" : isCustomGroup(group) ? "Group" : group.movie ? "Film" : groupLabel(group);
 
 /**
  * The cards as a list to drill into: shows, manga and films; then seasons
@@ -482,72 +675,152 @@ const deckKind = (group: ShowGroup) =>
 function CardBrowser({
   groups: all,
   row,
+  customDecks,
+  onDecksChange,
   onChanged,
   onError,
-  onNotice,
   onBackChange,
 }: {
   groups: ShowGroup[];
   row: (card: MinedCard) => React.ReactNode;
+  /** The decks made by hand, by name. */
+  customDecks: string[];
+  onDecksChange: (names: string[]) => Promise<void>;
   onBackChange?: (back: (() => void) | null) => void;
   /** A deck was renamed or deleted: the cards again. */
   onChanged: () => Promise<void>;
   onError: (message: string) => void;
-  onNotice: (message: string) => void;
 }) {
   const [path, setPath] = useState<ListPath>({});
   /** The deck row swiped open (its actions showing): one at a time. */
   const [swiped, setSwiped] = useState<string | null>(null);
-  /** The deck being studied, full screen (its card list is behind Edit). */
-  const [study, setStudy] = useState<{ cards: MinedCard[]; title: string; path: ListPath } | null>(null);
-  /** Study a deck's cards; `path` is where Edit shows them as a list. */
-  const startStudy = (cards: MinedCard[], name: string, path: ListPath) => setStudy({ cards, title: name, path });
+  /** The deck being studied, full screen: where it is (its cards are read
+   * from there, so added and edited cards show). */
+  const [study, setStudy] = useState<{ title: string; path: ListPath } | null>(null);
+  /** Study a deck's cards; `path` is where they are. */
+  const startStudy = (_cards: MinedCard[], name: string, path: ListPath) => setStudy({ title: name, path });
+  const studyCards = useMemo(() => (study ? cardsAt(all, study.path) : []), [all, study]);
+  /** Bumped to start the study screen again (a card added or moved). */
+  const [studyRun, setStudyRun] = useState(0);
+  /** The Add or Edit screen over it: the card edited (none: adding). */
+  /** The card editor: the card edited (none: adding); `added` counts the
+   * cards added since it opened, each Save starting an empty form again. */
+  const [editor, setEditor] = useState<{ card?: MinedCard; added?: number } | null>(null);
+  /** Browse: the deck's cards as a list, over the study screen. */
+  const [browsing, setBrowsing] = useState(false);
+  const choices = useMemo(() => deckChoices(all), [all]);
+  /** The Add Deck dialog is open. */
+  const [addingDeck, setAddingDeck] = useState(false);
 
   /** Rename a deck: its cards' show (`field`: the show's name, or the
    * episode's or chapter's). */
   const rename = async (cards: MinedCard[], field: "title" | "episode_title", name: string) => {
     try {
-      await invoke("set_mined_shows", { changes: cards.map((card) => [card.id, { ...showOf(card), [field]: name }]) });
+      // (An older song card gets its mark, so it stays one under the new name.)
+      await invoke("set_mined_shows", {
+        changes: cards.map((card) => [card.id, { ...showOf(card), ...(isSongCard(card) ? { song: true } : {}), [field]: name }]),
+      });
       await onChanged();
     } catch (err) {
       onError(String(err));
     }
   };
-  const removeDeck = async (cards: MinedCard[]) => {
+  const removeDeck = async (cards: MinedCard[], customPath?: string) => {
     try {
-      await invoke("delete_mined_cards", { ids: cards.map((card) => card.id) });
+      if (cards.length) await invoke("delete_mined_cards", { ids: cards.map((card) => card.id) });
+      if (customPath) await onDecksChange(customDecks.filter((name) => name.toLowerCase() !== customPath.toLowerCase()));
       await onChanged();
     } catch (err) {
       onError(String(err));
     }
+  };
+  /** A hand-made deck renamed: its cards, and its name in the list (`from`
+   * and `to` its paths there; `field`, `name` what its cards change). */
+  const renameCustom = async (
+    cards: MinedCard[],
+    from: string,
+    to: string,
+    field: "title" | "episode_title",
+    name: string,
+  ) => {
+    try {
+      await onDecksChange(customDecks.map((path) => (path.toLowerCase() === from.toLowerCase() ? to : path)).concat(
+        customDecks.some((path) => path.toLowerCase() === from.toLowerCase()) ? [] : [to],
+      ));
+    } catch (err) {
+      onError(String(err));
+    }
+    if (cards.length) await rename(cards, field, name);
+  };
+  /** The hand-made decks inside show `title` (their paths). */
+  const insideShow = (title: string) =>
+    customDecks.filter((path) => path.toLowerCase().startsWith(`${title.toLowerCase()}${DECK_SEPARATOR}`));
+  /** A show renamed or deleted: the hand-made decks inside it go along. */
+  const moveInside = async (title: string, to: string | null) => {
+    const inside = new Set(insideShow(title));
+    if (!inside.size) return;
+    await onDecksChange(
+      customDecks.flatMap((path) =>
+        inside.has(path) ? (to === null ? [] : [to + path.slice(title.length)]) : [path],
+      ),
+    );
   };
   /** A deck row's swipe actions. */
-  const actions = (key: string, name: string, cards: MinedCard[], field: "title" | "episode_title" | null) => ({
+  const actions = (
+    key: string,
+    name: string,
+    cards: MinedCard[],
+    field: "title" | "episode_title" | null,
+    /** A deck made by hand: its path in the deck list, and the path a new
+     * name gives it. */
+    custom?: { path: string; renamed: (name: string) => string },
+  ) => ({
     open: swiped === key,
     onOpen: (open: boolean) => setSwiped(open ? key : null),
     name,
     count: cards.length,
-    onRename: field ? (newName: string) => rename(cards, field, newName) : undefined,
-    onDelete: () => removeDeck(cards),
+    onRename:
+      custom && field
+        ? (newName: string) => renameCustom(cards, custom.path, custom.renamed(newName), field, newName)
+        : field
+          ? (newName: string) => rename(cards, field, newName)
+          : undefined,
+    onDelete: () => removeDeck(cards, custom?.path),
   });
-  /** Fitting FSRS to this user's answers is running (it takes a moment). */
-  const [training, setTraining] = useState(false);
-  const train = async () => {
-    setTraining(true);
-    try {
-      const result = await invoke<{ weights: number[]; reviews: number }>("optimize_fsrs");
-      onNotice(`Trained on ${result.reviews} answers. The next study session uses them.`);
-    } catch (err) {
-      onError(String(err));
-    } finally {
-      setTraining(false);
-    }
+  /** A show's row: as any deck's, its hand-made decks inside following it. */
+  const showActions = (g: ShowGroup) => {
+    const base = actions(
+      `show|${showKey(g)}`,
+      g.title,
+      cardsOf(g),
+      "title",
+      g.custom ? { path: g.title, renamed: (name) => name } : undefined,
+    );
+    return {
+      ...base,
+      onRename: async (name: string) => {
+        try {
+          await moveInside(g.title, name);
+        } catch (err) {
+          onError(String(err));
+        }
+        await base.onRename?.(name);
+      },
+      onDelete: async () => {
+        try {
+          await moveInside(g.title, null);
+        } catch (err) {
+          onError(String(err));
+        }
+        await base.onDelete();
+      },
+    };
   };
   /** Which decks to list: all, from videos (series and films), or manga. */
-  const [kind, setKind] = useState<"all" | "video" | "manga" | "music" | "visual-novels">("all");
+  const [kind, setKind] = useState<"all" | "custom" | "video" | "manga" | "music" | "visual-novels">("all");
   // Alphabetical, like Anki's decks (numbers in order: "Vol. 2" before
   // "Vol. 10").
-  const groups = (kind === "all" ? all : all.filter((g) => deckKind(g) === kind))
+  const groups = (kind === "all" ? all : kind === "custom" ? all.flatMap(ownDecks) : all.filter((g) => deckKind(g) === kind))
     .slice()
     .sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: "base" }));
   /** Which way the last move went (the new level slides in from there). */
@@ -575,6 +848,8 @@ function CardBrowser({
   /** Leave the study screen (the cards may have new schedules). */
   const closeStudy = () => {
     setStudy(null);
+    setEditor(null);
+    setBrowsing(false);
     void onChanged();
   };
   // Tell the app while the study screen is open: its ‹ is where the app's
@@ -591,21 +866,22 @@ function CardBrowser({
   // What this level lists.
   let level: React.ReactNode;
   // Each show, manga, season, episode or chapter is a deck (as in Anki).
-  let title = kind === "video" ? "Video decks" : kind === "manga" ? "Manga decks" : kind === "music" ? "Music decks" : kind === "visual-novels" ? "Visual novel decks" : "All decks";
+  let title = kind === "custom" ? "My decks" : kind === "video" ? "Video decks" : kind === "manga" ? "Manga decks" : kind === "music" ? "Music decks" : kind === "visual-novels" ? "Visual novel decks" : "All decks";
   if (!group) {
     level = groups.map((g) => (
       <BrowserRow
         key={showKey(g)}
         title={g.title}
-        detail={g.movie ? "Film" : isMusic(g) ? "Artist" : isVisualNovel(g) ? "Visual novel" : isManga(g) ? "Manga" : "Series"}
+        detail={groupLabel(g)}
         {...(g.movie
           ? { counts: deckCounts(g.cards) }
           : { count: g.seasons.reduce((sum, s) => sum + s.episodes.length, 0) })}
         picture={latestPicture(cardsOf(g))}
+        placeholder={firstFront(cardsOf(g))}
         onClick={() =>
           g.movie ? startStudy(g.cards, g.title, { show: showKey(g) }) : go({ show: showKey(g) }, "in")
         }
-        actions={actions(`show|${showKey(g)}`, g.title, cardsOf(g), "title")}
+        actions={showActions(g)}
       />
     ));
   } else if (group.movie) {
@@ -617,8 +893,10 @@ function CardBrowser({
       <BrowserRow
         key={s.season ?? "?"}
         title={`Season ${s.season ?? "?"}`}
+        detail={s.episodes.every((e) => e.custom) ? "Group" : innerLabel(group)}
         count={s.episodes.length}
         picture={latestPicture(s.episodes.flatMap((e) => e.cards))}
+        placeholder={firstFront(s.episodes.flatMap((e) => e.cards))}
         onClick={() => go({ show: path.show, season: s.season }, "in")}
         actions={actions(`season|${s.season}`, `Season ${s.season ?? "?"}`, s.episodes.flatMap((e) => e.cards), null)}
       />
@@ -629,8 +907,10 @@ function CardBrowser({
       <BrowserRow
         key={e.key}
         title={episodeLabel(season.season, e)}
+        detail={innerLabel(group, e)}
         counts={deckCounts(e.cards)}
         picture={latestPicture(e.cards, "episode")}
+        placeholder={firstFront(e.cards)}
         onClick={() =>
           startStudy(
             e.cards,
@@ -638,7 +918,18 @@ function CardBrowser({
             { show: path.show, ...(manySeasons ? { season: path.season } : {}), episode: e.key },
           )
         }
-        actions={actions(`episode|${e.key}`, e.title ?? episodeLabel(season.season, e), e.cards, "episode_title")}
+        actions={actions(
+          `episode|${e.key}`,
+          e.title ?? episodeLabel(season.season, e),
+          e.cards,
+          "episode_title",
+          e.custom && e.title
+            ? {
+                path: deckPath(group.title, season.season, e.title),
+                renamed: (name) => deckPath(group.title, season.season, name),
+              }
+            : undefined,
+        )}
       />
     ));
   } else {
@@ -658,45 +949,197 @@ function CardBrowser({
         )}
         <strong>{title}</strong>
         {!group && (
-          <select
+          <GlassSelect
             className="card-browser-kind"
             value={kind}
             onChange={(event) => setKind(event.target.value as typeof kind)}
             aria-label="Which decks"
           >
             <option value="all">All decks</option>
+            <option value="custom">My decks</option>
             <option value="video">Video</option>
             <option value="manga">Manga</option>
             <option value="music">Music</option>
             <option value="visual-novels">Visual Novels</option>
-          </select>
-        )}
-        {!group && (
-          <button className="ghost" onClick={() => void train()} disabled={training}>
-            {training ? "Training…" : "Train"}
-          </button>
+          </GlassSelect>
         )}
       </div>
       <div key={`${depth}|${path.show ?? ""}|${path.season ?? ""}|${path.episode ?? ""}`} className={`card-browser-level slide-${direction}`}>
         {level}
       </div>
     </div>
+    {/* Add Deck: at the top, or inside a show or season (as a deck there). */}
+    {!study && (!group || (!group.movie && season && !episode)) && (
+      <button
+        className="add-deck-btn"
+        onClick={async () => {
+          // iOS's own alert with a text field; elsewhere the page's dialog.
+          let name: string | null;
+          try {
+            name = await invoke<string | null>("text_prompt", {
+              title: "Add Empty Deck",
+              placeholder: "Deck name",
+              initial: "",
+              ok: "OK",
+            });
+          } catch {
+            setAddingDeck(true);
+            return;
+          }
+          const trimmed = typeof name === "string" ? name.trim() : "";
+          if (!trimmed) return;
+          if (trimmed.includes(DECK_SEPARATOR)) {
+            onError(`A deck's name can't have “${DECK_SEPARATOR}” in it.`);
+            return;
+          }
+          const taken = group && season
+            ? season.episodes.some((e) => (e.title ?? "").toLowerCase() === trimmed.toLowerCase())
+            : all.some((g) => g.title.toLowerCase() === trimmed.toLowerCase());
+          if (taken) {
+            onError(`There's already a deck named “${trimmed}”${group ? ` in ${group.title}` : ""}.`);
+            return;
+          }
+          try {
+            await onDecksChange([...customDecks, group && season ? deckPath(group.title, season.season, trimmed) : trimmed]);
+          } catch (err) {
+            onError(String(err));
+          }
+        }}
+      >
+        <span aria-hidden="true">＋</span> Add Deck
+      </button>
+    )}
+    {addingDeck && (
+      <AddDeckDialog
+        taken={group && season ? season.episodes.map((e) => e.title ?? "") : all.map((g) => g.title)}
+        onAdd={async (name) => {
+          try {
+            await onDecksChange([...customDecks, group && season ? deckPath(group.title, season.season, name) : name]);
+            setAddingDeck(false);
+          } catch (err) {
+            onError(String(err));
+          }
+        }}
+        onClose={() => setAddingDeck(false)}
+      />
+    )}
     {study && (
       <StudyDeck
+        // (Keys unique among these siblings: the same number on two of them
+        // left a stray copy of the study screen over the page.)
+        key={`study-${studyRun}`}
         title={study.title}
-        cards={study.cards.map(studyView)}
+        cards={studyCards.map(studyView)}
         onGrade={(id, rating, review) => {
           invoke("set_mined_review", { id, rating, review }).catch((err) => onError(String(err)));
         }}
         onEdit={() => {
+          // A hand-made or film deck's list is its own level; nothing to
+          // list in an empty one.
+          if (!studyCards.length) return;
           go(study.path, "in");
           setStudy(null);
+        }}
+        onAdd={() => setEditor({})}
+        onEditCard={(id) => {
+          const card = studyCards.find((c) => c.id === id);
+          if (card) setEditor({ card });
+        }}
+        onBrowse={() => {
+          // The schedules just studied, for sorting by them.
+          void onChanged();
+          setBrowsing(true);
         }}
         onBack={closeStudy}
         onError={onError}
       />
     )}
+    {study && browsing && (
+      <CardBrowse
+        title={study.title}
+        cards={studyCards}
+        toView={studyView}
+        onEdit={(card) => setEditor({ card })}
+        onClose={() => setBrowsing(false)}
+      />
+    )}
+    {study && editor && (
+      <CardEditor
+        key={`editor-${editor.added ?? 0}`}
+        card={editor.card}
+        decks={choices}
+        deck={choiceKey(all, study.path)}
+        onSaved={async (saved) => {
+          const before = editor.card;
+          // Added: an empty form again for the next card; edited: back.
+          setEditor(before ? null : { added: (editor.added ?? 0) + 1 });
+          await onChanged();
+          // A new card, or one moved to another deck: study the deck again
+          // (the screen's queue is made when it opens).
+          const moved = before && JSON.stringify(showOf(before)) !== JSON.stringify(showOf(saved));
+          if (!before || moved) setStudyRun((run) => run + 1);
+        }}
+        onClose={() => setEditor(null)}
+        onError={onError}
+      />
+    )}
     </>
+  );
+}
+
+/**
+ * Add Deck: an alert-style dialog with the name (as iOS's alerts with a
+ * text field), Cancel and OK.
+ */
+function AddDeckDialog({
+  taken,
+  onAdd,
+  onClose,
+}: {
+  /** Deck names in use. */
+  taken: string[];
+  onAdd: (name: string) => Promise<void>;
+  onClose: () => void;
+}) {
+  const [name, setName] = useState("");
+  const trimmed = name.trim();
+  const exists = taken.some((t) => t.toLowerCase() === trimmed.toLowerCase());
+  const submit = () => {
+    if (trimmed && !exists) void onAdd(trimmed);
+  };
+  return (
+    <div className="alert-backdrop" onClick={(event) => event.target === event.currentTarget && onClose()}>
+      <form
+        className="alert-box"
+        role="dialog"
+        aria-label="Add Empty Deck"
+        onSubmit={(event) => {
+          event.preventDefault();
+          submit();
+        }}
+      >
+        <div className="alert-body">
+          <strong>Add Empty Deck</strong>
+          <input
+            value={name}
+            onChange={(event) => setName(event.target.value)}
+            placeholder="Deck name"
+            autoFocus
+            enterKeyHint="done"
+            aria-label="Deck name"
+          />
+          {exists && <span className="alert-error">There's a deck with this name.</span>}
+        </div>
+        <div className="alert-buttons">
+          <button type="button" onClick={onClose}>
+            Cancel
+          </button>
+          <button type="submit" className="alert-default" disabled={!trimmed || exists}>
+            OK
+          </button>
+        </div>
+      </form>
+    </div>
   );
 }
 
@@ -725,10 +1168,13 @@ function BrowserRow({
   count,
   counts,
   picture,
+  placeholder,
   onClick,
   actions,
 }: {
   title: string;
+  /** With no picture: this text in its place (none: "Empty"). */
+  placeholder?: string | null;
   detail?: string;
   /** A grouping (a show, a season): how many items are inside it. */
   count?: number;
@@ -770,6 +1216,26 @@ function BrowserRow({
     if (sure) await actions.onDelete();
     else actions.onOpen(false);
   };
+  /** Rename with iOS's own alert (as Add Deck), the name filled in;
+   * elsewhere the row's own field. */
+  const askRename = async () => {
+    if (!actions?.onRename) return;
+    let name: string | null;
+    try {
+      name = await invoke<string | null>("text_prompt", {
+        title: "Rename Deck",
+        placeholder: "Deck name",
+        initial: actions.name,
+        ok: "OK",
+      });
+    } catch {
+      setRenaming(actions.name);
+      return;
+    }
+    const trimmed = typeof name === "string" ? name.trim() : "";
+    if (trimmed && trimmed !== actions.name) await actions.onRename(trimmed);
+    actions.onOpen(false);
+  };
   const offset = drag ?? (open ? -ACTIONS_WIDTH : 0);
 
   const onPointerDown = (event: React.PointerEvent) => {
@@ -800,12 +1266,22 @@ function BrowserRow({
       {actions && (
         <div className="browser-row-actions">
           {actions.onRename && (
-            <button className="browser-action rename" onClick={() => setRenaming(actions.name)}>
-              Rename
+            <button className="browser-action rename" onClick={() => void askRename()}>
+              <svg className="browser-action-icon" viewBox="0 0 24 24" aria-hidden="true">
+                <path d="M4 20h4L18.5 9.5a2.1 2.1 0 0 0-4-4L4 16v4Z" />
+                <path d="m13.5 6.5 4 4" />
+              </svg>
+              <span>Rename</span>
             </button>
           )}
           <button className="browser-action delete" onClick={askDelete}>
-            Delete
+            <svg className="browser-action-icon" viewBox="0 0 24 24" aria-hidden="true">
+              <path d="M4 7h16" />
+              <path d="M10 11v6M14 11v6" />
+              <path d="M6 7l1 12a2 2 0 0 0 2 2h6a2 2 0 0 0 2-2l1-12" />
+              <path d="M9 7V5a1 1 0 0 1 1-1h4a1 1 0 0 1 1 1v2" />
+            </svg>
+            <span>Delete</span>
           </button>
         </div>
       )}
@@ -843,12 +1319,22 @@ function BrowserRow({
             else onClick();
           }}
         >
-          {picture !== undefined && <span className="browser-row-art">{url && <img src={url} alt="" />}</span>}
+          {picture !== undefined && (
+            <span className="browser-row-art">
+              {picture ? (
+                url && <img src={url} alt="" />
+              ) : (
+                <span className={`browser-row-art-text${placeholder ? "" : " empty"}`} lang="ja">
+                  <span>{placeholder ?? "Empty"}</span>
+                </span>
+              )}
+            </span>
+          )}
           <span className="browser-row-text">
             <strong>{title}</strong>
             {detail && <span>{detail}</span>}
-          </span>
-          {counts ? (
+            {/* Under the name, so it has the row's width. */}
+            {counts && (
             <span className="browser-row-counts">
               <span className={`browser-row-count new${counts.new === 0 ? " zero" : ""}`}>
                 <small>New</small>
@@ -863,9 +1349,9 @@ function BrowserRow({
                 <b>{counts.review}</b>
               </span>
             </span>
-          ) : (
-            count != null && <span className="browser-row-count-total">{count}</span>
-          )}
+            )}
+          </span>
+          {!counts && count != null && <span className="browser-row-count-total">{count}</span>}
           <span className="browser-row-chevron" aria-hidden="true">
             ›
           </span>
@@ -875,9 +1361,8 @@ function BrowserRow({
   );
 }
 
-export default function MiningPage({ onError, onNotice, onBackChange }: Props) {
+export default function MiningPage({ onError, onBackChange }: Props) {
   const [cards, setCards] = useState<MinedCard[]>([]);
-  const [exporting, setExporting] = useState(false);
   /** Which kinds of dictionaries are installed, to say what cards will lack. */
   const [coverage, setCoverage] = useState<Coverage | null>(null);
   useEffect(() => {
@@ -891,19 +1376,30 @@ export default function MiningPage({ onError, onNotice, onBackChange }: Props) {
       ].filter((item): item is string => Boolean(item))
     : [];
 
+  /** The decks made by hand (Add Deck). */
+  const [decks, setDecks] = useState<string[]>([]);
   const loadCards = useCallback(async () => {
     try {
-      setCards(await invoke<MinedCard[]>("list_mined_cards"));
+      const [loaded, names] = await Promise.all([
+        invoke<MinedCard[]>("list_mined_cards"),
+        invoke<string[]>("list_mined_decks"),
+      ]);
+      setCards(loaded);
+      setDecks(names);
     } catch (err) {
       onError(String(err));
     }
   }, [onError]);
+  const saveDecks = useCallback(async (names: string[]) => {
+    await invoke("set_mined_decks", { decks: names });
+    setDecks(await invoke<string[]>("list_mined_decks"));
+  }, []);
 
   useEffect(() => {
     loadCards();
   }, [loadCards]);
 
-  const groups = useMemo(() => groupCards(cards), [cards]);
+  const groups = useMemo(() => groupCards(cards, decks), [cards, decks]);
 
   async function save(card: MinedCard, text: string, note: string) {
     try {
@@ -923,40 +1419,8 @@ export default function MiningPage({ onError, onNotice, onBackChange }: Props) {
     }
   }
 
-  async function exportCards() {
-    setExporting(true);
-    onError(null);
-    try {
-      const path = await invoke<string>("export_mined_cards");
-      onNotice(`Exported ${cards.length} card${cards.length === 1 ? "" : "s"} to ${path}`);
-      await revealItemInDir(`${path}/cards.json`).catch(() => {});
-    } catch (err) {
-      onError(String(err));
-    } finally {
-      setExporting(false);
-    }
-  }
-
   return (
     <>
-      <section className="hero compact">
-        <div>
-          <p className="eyebrow">Sentence mining</p>
-          <h2>Mining</h2>
-          <p className="hero-sub">
-            Hover a subtitle in the player and press <strong>＋ Mine</strong> on a word, or press{" "}
-            <kbd>B</kbd> to save the whole line — each card gets a screenshot and an audio
-            clip. Export the deck as JSON for your flashcard app.
-          </p>
-        </div>
-        <div className="hero-stats">
-          <div>
-            <span>Cards</span>
-            <strong>{cards.length}</strong>
-          </div>
-        </div>
-      </section>
-
       {lacking.length > 0 && (
         <div className="banner warn">
           New cards will have no {lacking.join(", no ")}. Sentence, screenshot and audio are saved anyway. Add the
@@ -965,15 +1429,13 @@ export default function MiningPage({ onError, onNotice, onBackChange }: Props) {
       )}
 
       <div className="mining-bar">
-        <div className="mined-actions">
-          <button className="ghost" disabled={!cards.length || exporting} onClick={exportCards}>
-            {exporting ? "Exporting…" : "Export JSON"}
-          </button>
-        </div>
+        <span className="mining-count">
+          {cards.length} card{cards.length === 1 ? "" : "s"}
+        </span>
       </div>
 
       <section className="mined-list">
-        {cards.length === 0 && (
+        {cards.length === 0 && decks.length === 0 && (
           <div className="empty">
             <div className="empty-mark">✎</div>
             <h3>No cards yet</h3>
@@ -983,16 +1445,18 @@ export default function MiningPage({ onError, onNotice, onBackChange }: Props) {
             </p>
           </div>
         )}
-        {cards.length > 0 && (
+        {/* Always: Add Deck is on it (the first deck too). */}
+        {(
           <CardBrowser
             onBackChange={onBackChange}
             groups={groups}
+            customDecks={decks}
+            onDecksChange={saveDecks}
             row={(card) => (
               <CardRow key={card.id} card={card} coverage={coverage} onSave={save} onDelete={remove} onError={onError} />
             )}
             onChanged={loadCards}
             onError={onError}
-            onNotice={onNotice}
           />
         )}
       </section>

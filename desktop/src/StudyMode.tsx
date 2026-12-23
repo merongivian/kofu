@@ -152,6 +152,86 @@ function usePicture(name?: string | null): string | null {
   return url;
 }
 
+/** A card's front, and once revealed its back (reading, meaning, picture,
+ * sentence, translation): the study screen's and Browse's. */
+export function CardFace({
+  view,
+  revealed,
+  translation,
+}: {
+  view: StudyCardView;
+  revealed: boolean;
+  /** A machine translation, for a card saved without one. */
+  translation?: string;
+}) {
+  const picture = usePicture(revealed ? view.image : null);
+  const shownTranslation = view.translation?.trim() || translation;
+  return (
+    <>
+      <div className="study-term">
+        <span className="study-word" lang="ja">
+          {view.front}
+        </span>
+        {revealed && (view.hint || view.meaning) && (
+          <span className="study-sub">
+            {view.hint && view.hint !== view.front && (
+              <span className="study-reading" lang="ja">
+                {view.hint}
+              </span>
+            )}
+            {view.meaning && <span className="study-meaning">{view.meaning}</span>}
+          </span>
+        )}
+      </div>
+      {revealed && picture && (
+        <div className="study-shot">
+          <img src={picture} alt="" />
+        </div>
+      )}
+      {revealed && (
+        <div className="study-answer">
+          {view.sentence && (
+            <p className="study-sentence" lang="ja">
+              {view.sentence}
+            </p>
+          )}
+          {view.back && <p className="study-back-text">{view.back}</p>}
+          {shownTranslation && <p className="study-translation">{shownTranslation}</p>}
+        </div>
+      )}
+    </>
+  );
+}
+
+/** The answer's sound: the word (the dictionary voice or its recording),
+ * then the sentence clip. `stop` cuts it (and any still to come). */
+export function useCardSound() {
+  const run = useRef(0);
+  const clip = useRef<HTMLAudioElement | null>(null);
+  const stop = () => {
+    run.current++;
+    clip.current?.pause();
+    window.speechSynthesis?.cancel();
+  };
+  useEffect(() => stop, []);
+  const play = async (view: StudyCardView) => {
+    stop();
+    const mine = run.current;
+    if (view.say) await playWordThen(view.say, view.hint ?? "");
+    if (run.current !== mine || !view.audio) return;
+    try {
+      const url = await loadMedia(view.audio);
+      if (run.current !== mine) return;
+      const player = new Audio(url);
+      clip.current = player;
+      await player.play().catch(() => {});
+    } catch {
+      // A missing clip just means no sound.
+    }
+  };
+  return { play, stop };
+}
+
 // Sentence → machine translation (Google, else DeepL), so a card is only
 // translated once per app run; the Rust side caches it on disk too.
 const translations = new Map<string, string>();
@@ -174,6 +254,9 @@ export function StudyDeck({
   cards,
   onGrade,
   onEdit,
+  onAdd,
+  onEditCard,
+  onBrowse,
   onBack,
   onError,
 }: {
@@ -181,7 +264,14 @@ export function StudyDeck({
   cards: StudyCardView[];
   /** The card was graded: save its new schedule. */
   onGrade: (id: string, rating: number, review: ReviewState) => void;
+  /** The deck's cards as a list (Edit with no card showing). */
   onEdit: () => void;
+  /** Add a card to this deck. */
+  onAdd?: () => void;
+  /** Edit the card showing. */
+  onEditCard?: (id: string) => void;
+  /** All the deck's cards, as a list to sort and look through. */
+  onBrowse?: () => void;
   onBack: () => void;
   onError: (message: string) => void;
 }) {
@@ -196,14 +286,7 @@ export function StudyDeck({
   // The queue: the cards due now (soonest first), then the new ones.
   useEffect(() => {
     let alive = true;
-    // The weights trained on this user's answers, when there are any.
-    invoke<number[]>("fsrs_weights")
-      .catch(() => [])
-      .then(async (weights) => {
-        if (!weights.length) return DefaultScheduler();
-        // Weights from another FSRS version would not fit: fall back then.
-        return DefaultScheduler({ weights }).catch(() => DefaultScheduler());
-      })
+    DefaultScheduler()
       .then((created) => {
         if (!alive) return;
         const now = new Date();
@@ -225,7 +308,6 @@ export function StudyDeck({
 
   const current = queue?.[0];
   const view = current ? cardsById.get(String(current.cardId)) : undefined;
-  const picture = usePicture(view?.image);
 
   // Get the word's recording and the sentence clip ready while the front
   // shows, so the reveal's audio starts at once.
@@ -246,14 +328,8 @@ export function StudyDeck({
   }, [queue]);
 
   // Audio: the word first (the dictionary voice), then the sentence clip.
-  const run = useRef(0);
-  const clip = useRef<HTMLAudioElement | null>(null);
-  const stopAudio = () => {
-    run.current++;
-    clip.current?.pause();
-    window.speechSynthesis?.cancel();
-  };
-  useEffect(() => stopAudio, []);
+  const sound = useCardSound();
+  const stopAudio = sound.stop;
 
   async function reveal() {
     if (!current || !view || revealed) return;
@@ -274,18 +350,7 @@ export function StudyDeck({
           .catch(() => {});
       }
     }
-    const mine = ++run.current;
-    if (view.say) await playWordThen(view.say, view.hint ?? "");
-    if (run.current !== mine || !view.audio) return;
-    try {
-      const url = await loadMedia(view.audio);
-      if (run.current !== mine) return;
-      const player = new Audio(url);
-      clip.current = player;
-      await player.play().catch(() => {});
-    } catch {
-      // A missing clip just means no sound.
-    }
+    await sound.play(view);
   }
 
   async function grade(rating: number) {
@@ -316,6 +381,8 @@ export function StudyDeck({
   useEffect(() => {
     const onKey = (event: KeyboardEvent) => {
       if (event.metaKey || event.ctrlKey || event.altKey) return;
+      // Typing in a form over it (Add, Edit) isn't studying.
+      if (event.target instanceof HTMLElement && event.target.closest("input, textarea, select, [contenteditable]")) return;
       if (event.code === "Space" || event.key === "Enter") {
         if (revealed) return;
         event.preventDefault();
@@ -335,9 +402,25 @@ export function StudyDeck({
           ‹
         </button>
         <strong>{title}</strong>
-        <button className="ghost" onClick={onEdit}>
-          Edit
-        </button>
+        <div className="study-head-actions">
+          {onAdd && (
+            <button className="link study-head-link" onClick={onAdd}>
+              Add
+            </button>
+          )}
+          {/* The card showing (as Anki's Edit); with none, the deck's list. */}
+          <button
+            className="link study-head-link"
+            onClick={() => (view && onEditCard ? onEditCard(view.id) : onEdit())}
+          >
+            Edit
+          </button>
+          {onBrowse && (
+            <button className="link study-head-link" onClick={onBrowse}>
+              Browse
+            </button>
+          )}
+        </div>
       </header>
 
       {queue === null ? (
@@ -360,39 +443,7 @@ export function StudyDeck({
       ) : (
         <>
           <div className="study-stage" onClick={() => void reveal()}>
-            <div className="study-term">
-              <span className="study-word" lang="ja">
-                {view.front}
-              </span>
-              {revealed && (view.hint || view.meaning) && (
-                <span className="study-sub">
-                  {view.hint && view.hint !== view.front && (
-                    <span className="study-reading" lang="ja">
-                      {view.hint}
-                    </span>
-                  )}
-                  {view.meaning && <span className="study-meaning">{view.meaning}</span>}
-                </span>
-              )}
-            </div>
-            {revealed && picture && (
-              <div className="study-shot">
-                <img src={picture} alt="" />
-              </div>
-            )}
-            {revealed && (
-              <div className="study-answer">
-                {view.sentence && (
-                  <p className="study-sentence" lang="ja">
-                    {view.sentence}
-                  </p>
-                )}
-                {view.back && <p className="study-back-text">{view.back}</p>}
-                {(view.translation?.trim() || translated[view.id]) && (
-                  <p className="study-translation">{view.translation?.trim() || translated[view.id]}</p>
-                )}
-              </div>
-            )}
+            <CardFace view={view} revealed={revealed} translation={translated[view.id]} />
           </div>
 
           <footer className="study-foot">

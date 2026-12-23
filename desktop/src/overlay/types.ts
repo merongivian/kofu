@@ -36,6 +36,8 @@ export type ShowRef = {
   song?: boolean;
   /** A visual novel's card: the game, its screen as the picture. */
   visual_novel?: boolean;
+  /** A deck made by hand (Add Deck). */
+  custom?: boolean;
   /** The deck list's pictures (media files): a song's artist photo, its cover. */
   picture?: string | null;
   episode_picture?: string | null;

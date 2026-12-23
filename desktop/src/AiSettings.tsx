@@ -1,6 +1,7 @@
 import { useEffect, useRef, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { openUrl } from "@tauri-apps/plugin-opener";
+import GlassSelect from "./GlassSelect";
 
 /** A service Settings offers (see `ai::PRESETS`). */
 type Preset = { id: string; name: string; model: string; models: string[]; key_url: string; note: string; keyless: boolean };
@@ -254,13 +255,13 @@ function ProviderForm({
       {!initial && (
         <label className="ai-form-row">
           <span>Service</span>
-          <select value={kind} onChange={(event) => setKind(event.target.value)}>
+          <GlassSelect value={kind} onChange={(event) => setKind(event.target.value)}>
             {presets.map((p) => (
               <option key={p.id} value={p.id}>
                 {p.name} — {p.note}
               </option>
             ))}
-          </select>
+          </GlassSelect>
         </label>
       )}
       {preset?.key_url && (

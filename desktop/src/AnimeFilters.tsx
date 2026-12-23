@@ -1,4 +1,5 @@
 import type { CatalogEntry } from "./types";
+import GlassSelect from "./GlassSelect";
 
 /** Base URL of the built-in anime catalog (its own, simpler filter bar). */
 export const ANIME_CATALOG = "kotoba://anime";
@@ -104,7 +105,7 @@ export default function AnimeFilters({ entry, choice, onChange }: Props) {
           ))}
         </div>
         <span className="player-spacer" />
-        <select
+        <GlassSelect
           className="filter-select"
           value={choice.genre ?? ""}
           onChange={(event) => onChange({ ...choice, genre: event.target.value || null })}
@@ -116,7 +117,7 @@ export default function AnimeFilters({ entry, choice, onChange }: Props) {
               {option}
             </option>
           ))}
-        </select>
+        </GlassSelect>
       </div>
 
       <div className="chip-row" role="tablist" aria-label="List">
@@ -165,7 +166,7 @@ export default function AnimeFilters({ entry, choice, onChange }: Props) {
 
       {choice.view === "Season" && seasons.length > 0 && (
         <div className="chip-row sub">
-          <select
+          <GlassSelect
             className="filter-select"
             value={choice.season ?? seasons[0]}
             onChange={(event) => onChange({ ...choice, season: event.target.value })}
@@ -176,7 +177,7 @@ export default function AnimeFilters({ entry, choice, onChange }: Props) {
                 {index === 0 ? `${option} (now)` : option}
               </option>
             ))}
-          </select>
+          </GlassSelect>
         </div>
       )}
     </div>

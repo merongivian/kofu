@@ -62,6 +62,9 @@ targets:
         LSSupportsOpeningDocumentsInPlace: true
         UILaunchStoryboardName: LaunchScreen
         NSAudioCaptureUsageDescription: Kofu records the sound of its Netflix window so cards you mine there get an audio clip.
+        # Picking a card's picture or audio may offer the camera.
+        NSCameraUsageDescription: Kofu uses the camera when you take a picture for a card.
+        NSMicrophoneUsageDescription: Kofu uses the microphone when you record audio for a card.
         # Music plays on with the screen locked or in another app.
         UIBackgroundModes: [audio]
         UIRequiredDeviceCapabilities: [arm64, metal]

@@ -130,6 +130,24 @@
   box-shadow: inset -1px 0 0 rgba(255, 255, 255, 0.03);
 }
 
+/* iPad: a floating glass panel inset from the screen's edges (iPadOS 26's
+   sidebar) instead of a column against the left edge. */
+@media (min-width: 761px) {
+  .sidebar {
+    margin: 12px 0 calc(12px + env(safe-area-inset-bottom, 0px)) 12px;
+    border-radius: 26px;
+    border: 1px solid var(--glass-edge);
+    background: linear-gradient(180deg, rgba(30, 36, 50, 0.82), rgba(16, 20, 29, 0.86));
+    box-shadow: var(--glass-shine), 0 14px 40px rgba(0, 0, 0, 0.45);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+  }
+
+  .sidebar-footer {
+    border-top-color: var(--glass-edge);
+  }
+}
+
 /* The section you're in: a glass capsule. */
 .nav-item {
   border-radius: 999px;
@@ -174,6 +192,105 @@
   background: var(--glass-tint);
   color: #ece9ff;
   box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.18), 0 2px 8px rgba(0, 0, 0, 0.25);
+}
+
+/* ---------- pressed glass ---------- */
+/* A control under the finger swells and lights up like a glass bubble,
+   then springs back (Liquid Glass's press). `data-pressing` is set by main.tsx
+   from the touch itself, held a moment so even a quick tap shows it (iOS's
+   own :active is unreliable). The scale property, so the transforms some
+   of these get elsewhere stay as they are. */
+.tab-item,
+.nav-item,
+.play,
+.ghost,
+.view-chip,
+.day-chip,
+.segmented button,
+.player-btn,
+.music-player-btn,
+.sheet-back,
+.study-back,
+.manga-float,
+.music-back,
+.episodes-back,
+.card-browser-back {
+  transition: background 0.15s ease, color 0.15s ease, border-color 0.15s ease, box-shadow 0.25s ease,
+    scale 0.35s cubic-bezier(0.2, 0.9, 0.3, 1.4), filter 0.25s ease;
+}
+
+.tab-item[data-pressing],
+.nav-item[data-pressing],
+.play[data-pressing],
+.ghost[data-pressing],
+.view-chip[data-pressing],
+.day-chip[data-pressing],
+.segmented button[data-pressing],
+.player-btn[data-pressing],
+.music-player-btn[data-pressing],
+.sheet-back[data-pressing],
+.study-back[data-pressing],
+.manga-float[data-pressing],
+.music-back[data-pressing],
+.episodes-back[data-pressing],
+.card-browser-back[data-pressing] {
+  scale: 1.12;
+  filter: brightness(1.35);
+  background-color: rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.3), 0 6px 18px rgba(0, 0, 0, 0.35);
+  transition-duration: 0.12s;
+}
+
+/* The tab bar's: a bigger bubble (the bar is the main thing pressed). */
+.tab-item[data-pressing] {
+  scale: 1.16;
+}
+
+.play:disabled[data-pressing],
+.ghost:disabled[data-pressing],
+.view-chip:disabled[data-pressing] {
+  scale: 1;
+  filter: none;
+}
+
+/* ---------- top bars: clear at the top, glass once scrolled ---------- */
+/* iPhone: a page's top bar (and a show's or manga's) shows what's under
+   it until the page scrolls under it, then frosts over. `is-scrolled` is
+   set on the scrolling area by App.tsx. */
+@media (max-width: 760px) {
+  .mobile-header,
+  .sheet-topbar {
+    transition: background 0.2s ease, border-color 0.2s ease, box-shadow 0.2s ease;
+  }
+
+  .main:not(.is-scrolled) > .mobile-header,
+  .sheet:not(.is-scrolled) .sheet-topbar {
+    background: transparent;
+    border-bottom-color: transparent;
+    box-shadow: none;
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .tab-item[data-pressing],
+  .nav-item[data-pressing],
+  .play[data-pressing],
+  .ghost[data-pressing],
+  .view-chip[data-pressing],
+  .day-chip[data-pressing],
+  .segmented button[data-pressing],
+  .player-btn[data-pressing],
+  .music-player-btn[data-pressing],
+  .sheet-back[data-pressing],
+  .study-back[data-pressing],
+  .manga-float[data-pressing],
+  .music-back[data-pressing],
+  .episodes-back[data-pressing],
+  .card-browser-back[data-pressing] {
+    scale: 1;
+  }
 }
 
 /* ---------- Reduce Transparency: solid instead of glass ---------- */

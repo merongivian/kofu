@@ -2748,6 +2748,55 @@ fn subtitles_parse(content: String) -> Vec<Cue> {
     subtitles::parse(&content)
 }
 
+/// iOS's own alert with a text field (prompt_bridge.m): what was typed, or
+/// none when cancelled. Elsewhere an error (the page shows its own dialog).
+#[tauri::command]
+async fn text_prompt(
+    title: String,
+    placeholder: String,
+    #[allow(unused_variables)] initial: Option<String>,
+    ok: String,
+) -> Result<Option<String>, String> {
+    #[cfg(target_os = "ios")]
+    {
+        use std::collections::HashMap;
+        use std::ffi::{c_char, CStr, CString};
+        use std::sync::{Mutex, OnceLock};
+        type Waiters = Mutex<HashMap<u64, tokio::sync::oneshot::Sender<Option<String>>>>;
+        static WAITING: OnceLock<Waiters> = OnceLock::new();
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        unsafe extern "C" {
+            fn kotoba_text_prompt(
+                ticket: u64,
+                title: *const c_char,
+                placeholder: *const c_char,
+                initial: *const c_char,
+                ok: *const c_char,
+                done: extern "C" fn(u64, *const c_char),
+            );
+        }
+        extern "C" fn done(ticket: u64, text: *const c_char) {
+            let text = (!text.is_null()).then(|| unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned());
+            if let Some(waiter) = WAITING.get().and_then(|w| w.lock().ok()?.remove(&ticket)) {
+                let _ = waiter.send(text);
+            }
+        }
+        let ticket = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let (send, receive) = tokio::sync::oneshot::channel();
+        WAITING.get_or_init(Default::default).lock().map_err(|_| "prompt busy")?.insert(ticket, send);
+        let c = |text: String| CString::new(text.replace('\0', "")).unwrap_or_default();
+        let (title, placeholder, initial, ok) = (c(title), c(placeholder), c(initial.unwrap_or_default()), c(ok));
+        // The strings are copied before this returns.
+        unsafe { kotoba_text_prompt(ticket, title.as_ptr(), placeholder.as_ptr(), initial.as_ptr(), ok.as_ptr(), done) };
+        return receive.await.map_err(|_| "the alert closed".to_string());
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = (title, placeholder, ok);
+        Err("no system prompt here".to_string())
+    }
+}
+
 /// iOS: hide the status bar (clock, signal, battery) and the home indicator,
 /// as video apps do while playing (status_bar_bridge.m). Nothing elsewhere.
 #[tauri::command]
@@ -3231,79 +3280,6 @@ async fn set_mined_review(
     store.save(&state.cards_path()).map_err(|err| format!("{err:#}"))
 }
 
-/// The FSRS weights fitted to this user's answers, when they were trained
-/// (empty: the library's defaults).
-#[tauri::command]
-async fn fsrs_weights(state: tauri::State<'_, AppState>) -> Result<Vec<f32>, String> {
-    let Ok(bytes) = std::fs::read(state.mining_dir().join("fsrs.json")) else {
-        return Ok(Vec::new());
-    };
-    let saved: serde_json::Value = serde_json::from_slice(&bytes).map_err(|err| format!("{err:#}"))?;
-    Ok(saved
-        .get("weights")
-        .and_then(|weights| serde_json::from_value(weights.clone()).ok())
-        .unwrap_or_default())
-}
-
-/// What training found.
-#[derive(serde::Serialize)]
-struct TrainedFsrs {
-    weights: Vec<f32>,
-    reviews: usize,
-}
-
-/// Train the FSRS weights on this user's answers, as Anki's Optimize does,
-/// and keep them for the study screen.
-#[tauri::command]
-async fn optimize_fsrs(state: tauri::State<'_, AppState>) -> Result<TrainedFsrs, String> {
-    // Every prefix of every card's answers is one training item, as FSRS
-    // expects; an answer's `delta_t` is the days since the answer before it.
-    let (items, reviews) = {
-        let store = state.mining.lock().await;
-        let mut items = Vec::new();
-        let mut reviews = 0usize;
-        for card in store.cards.iter().filter(|card| !card.history.is_empty()) {
-            let mut last = card.history[0].at;
-            let mut accumulated = Vec::new();
-            for (index, answer) in card.history.iter().enumerate() {
-                let days = if index == 0 { 0.0 } else { answer.at.saturating_sub(last) as f32 / 86_400.0 };
-                accumulated.push(fsrs::FSRSReview {
-                    rating: answer.rating.clamp(1, 4) as u32,
-                    delta_t: days,
-                });
-                items.push(fsrs::FSRSItem { reviews: accumulated.clone() });
-                last = answer.at;
-                reviews += 1;
-            }
-        }
-        (items, reviews)
-    };
-    // A few hundred answers are needed before the fit says more than the
-    // defaults (Anki asks for about 400).
-    if reviews < 30 {
-        return Err(format!(
-            "Not enough answers yet: {reviews}. Study a few hundred cards, then train again."
-        ));
-    }
-    let weights = tauri::async_runtime::spawn_blocking(move || {
-        fsrs::compute_parameters(fsrs::ComputeParametersInput {
-            train_set: items,
-            enable_short_term: true,
-            ..Default::default()
-        })
-    })
-    .await
-    .map_err(|err| format!("{err:#}"))?
-    .map_err(|err| format!("{err:#}"))?;
-    let path = state.mining_dir().join("fsrs.json");
-    if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).map_err(|err| format!("{err:#}"))?;
-    }
-    std::fs::write(&path, serde_json::to_vec_pretty(&serde_json::json!({ "weights": weights })).map_err(|err| format!("{err:#}"))?)
-        .map_err(|err| format!("{err:#}"))?;
-    Ok(TrainedFsrs { weights, reviews })
-}
-
 /// A deck renamed (a show, manga, episode or chapter): its cards' show
 /// as given (their new name), by card id.
 #[tauri::command]
@@ -3365,6 +3341,70 @@ async fn delete_mined_card(state: tauri::State<'_, AppState>, id: String) -> Res
         .map_err(|err| format!("{err:#}"))
 }
 
+/// The decks made by hand (Add deck), by name.
+#[tauri::command]
+async fn list_mined_decks(state: tauri::State<'_, AppState>) -> Result<Vec<String>, String> {
+    Ok(state.mining.lock().await.decks.clone())
+}
+
+/// The decks made by hand, as they are now (one added, renamed or deleted).
+#[tauri::command]
+async fn set_mined_decks(state: tauri::State<'_, AppState>, decks: Vec<String>) -> Result<(), String> {
+    let mut store = state.mining.lock().await;
+    let mut seen = std::collections::HashSet::new();
+    store.decks = decks
+        .into_iter()
+        .map(|name| name.trim().to_string())
+        .filter(|name| !name.is_empty() && seen.insert(name.to_lowercase()))
+        .collect();
+    store.save(&state.cards_path()).map_err(|err| format!("{err:#}"))
+}
+
+/// A card from the Add screen (no `id`) or the Edit screen (its `id`).
+#[tauri::command]
+async fn save_mined_card(
+    state: tauri::State<'_, AppState>,
+    id: Option<String>,
+    fields: jp_tv_core::mining::CardFields,
+) -> Result<MinedCard, String> {
+    let media_dir = state.media_dir();
+    let mut card = match &id {
+        Some(id) => state.mining.lock().await.cards.iter().find(|card| &card.id == id).cloned().ok_or("card not found")?,
+        None => mining::new_card(&media_dir).map_err(|err| format!("{err:#}"))?,
+    };
+    let mut fields = fields;
+    // Autofill's entry: the word's details, as mining saves them.
+    let details = match fields.entry.take() {
+        Some(entry) => {
+            let store = state.dictionaries.clone();
+            let word = entry.expression.clone();
+            let kanji = tauri::async_runtime::spawn_blocking(move || store.kanji(&word))
+                .await
+                .map_err(blocking_err)?
+                .unwrap_or_default();
+            Some(jp_tv_core::WordDetails::new(entry, kanji))
+        }
+        None => None,
+    };
+    mining::apply_fields(&mut card, fields, &media_dir).await.map_err(|err| format!("{err:#}"))?;
+    if let Some(details) = details {
+        card.dictionary = details.definitions.first().map(|d| d.dictionary.clone());
+        card.details = Some(details);
+    }
+    let mut store = state.mining.lock().await;
+    match store.get_mut(&card.id) {
+        Some(stored) => {
+            // Its schedule may have moved on while the form was open.
+            card.review = stored.review.clone();
+            card.history = stored.history.clone();
+            *stored = card.clone();
+        }
+        None => store.cards.push(card.clone()),
+    }
+    store.save(&state.cards_path()).map_err(|err| format!("{err:#}"))?;
+    Ok(card)
+}
+
 /// A card's screenshot or audio clip as a data URL, so the webview needs no
 /// filesystem access.
 #[tauri::command]
@@ -3383,24 +3423,6 @@ async fn mining_media(state: tauri::State<'_, AppState>, name: String) -> Result
         .await
         .map_err(|err| format!("reading {name}: {err}"))?;
     Ok(format!("data:{mime};base64,{}", b64_engine.encode(bytes)))
-}
-
-/// Writes `cards.json` + media into a new folder in Downloads (on iPad: the
-/// app's Documents, shown in the Files app) and returns its path.
-#[tauri::command]
-async fn export_mined_cards(
-    app: AppHandle,
-    state: tauri::State<'_, AppState>,
-) -> Result<String, String> {
-    let folder = if cfg!(target_os = "ios") { app.path().document_dir() } else { app.path().download_dir() };
-    let parent = folder.unwrap_or_else(|_| state.data_dir.join("exports"));
-    let store = state.mining.lock().await;
-    if store.cards.is_empty() {
-        return Err("no cards to export yet".to_string());
-    }
-    mining::export(&store.cards, &state.media_dir(), &parent)
-        .map(|path| path.display().to_string())
-        .map_err(|err| format!("{err:#}"))
 }
 
 // ----------------------------------------------------------- dictionaries ---
@@ -3932,6 +3954,7 @@ pub fn run() {
             player_load_subtitles,
             player_mine,
             set_status_bar_hidden,
+            text_prompt,
             set_orientation,
             music_note,
             music_catalog_search,
@@ -3980,14 +4003,14 @@ pub fn run() {
             list_mined_cards,
             update_mined_card,
             set_mined_review,
-            fsrs_weights,
-            optimize_fsrs,
             translate_texts,
             delete_mined_card,
+            list_mined_decks,
+            set_mined_decks,
+            save_mined_card,
             mining_media,
             set_mined_shows,
-            delete_mined_cards,
-            export_mined_cards
+            delete_mined_cards
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

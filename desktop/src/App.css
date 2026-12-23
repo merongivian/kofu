@@ -1329,8 +1329,15 @@ kbd {
 
 .mining-bar {
   display: flex;
-  justify-content: flex-end;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
   margin-bottom: 18px;
+}
+
+.mining-count {
+  color: var(--muted);
+  font-size: 14px;
 }
 
 .mined-list {
@@ -2628,7 +2635,8 @@ kbd {
   margin-top: 18px;
 }
 
-.settings-field select {
+.settings-field select,
+.settings-field .glass-select {
   align-self: flex-start;
   min-width: 200px;
 }
@@ -2688,7 +2696,8 @@ kbd {
   font-size: 13px;
 }
 
-.panel-row select {
+.panel-row select,
+.panel-row .glass-select {
   min-width: 150px;
   height: 30px;
   padding: 0 8px;
@@ -4957,7 +4966,8 @@ kbd {
 }
 
 .ai-form-row input,
-.ai-form-row select {
+.ai-form-row select,
+.ai-form-row .glass-select {
   flex: 1;
   min-width: 0;
   background: var(--card);
@@ -5054,20 +5064,22 @@ kbd {
   display: none;
 }
 
-/* The round "AI" button (Ask AI), in the player and the manga reader. */
+/* "✦ Ask AI" in the player and the manga reader: the same capsule as the
+   dictionary's Ask AI (a little shadow more, over pictures). */
 .ai-round-btn {
-  width: 46px;
-  height: 46px;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  border: 2px solid rgba(255, 255, 255, 0.85);
+  min-height: 36px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 16px;
+  border-radius: 999px;
+  border: 0;
   background: linear-gradient(140deg, var(--accent), #5b7bff);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.45);
+  box-shadow: 0 2px 10px rgba(91, 123, 255, 0.35), 0 4px 14px rgba(0, 0, 0, 0.4);
   color: #fff;
-  font-size: 14px;
-  font-weight: 800;
-  letter-spacing: 0.02em;
+  font-size: 13px;
+  font-weight: 700;
+  white-space: nowrap;
 }
 
 /* In the player: floating to the left of the Japanese line (paused, or
@@ -5478,7 +5490,8 @@ kbd {
 }
 
 /* Which cards the list shows: all, video, manga. */
-.card-browser-kind {
+.card-browser-kind,
+.browse-sort {
   margin-left: auto;
   padding: 7px 12px;
   border-radius: 10px;
@@ -6238,7 +6251,8 @@ kbd {
 
 /* Inputs at 16px so iOS doesn't zoom in when one is focused. */
 .phone-sheet-page input,
-.phone-sheet-page select {
+.phone-sheet-page select,
+.phone-sheet-page .glass-select {
   font-size: 16px;
 }
 
@@ -6560,7 +6574,7 @@ kbd {
   max-width: 980px;
 }
 
-/* Only its player shows while another section is open. */
+/* Kept (hidden) while another section is open: its music plays on. */
 .music-page.hidden {
   display: contents;
 }
@@ -6958,7 +6972,8 @@ kbd {
 @media (min-width: 761px) {
   /* Beside the sidebar on wide screens. */
   .music-player {
-    left: 250px;
+    /* The floating sidebar's width and its margin. */
+    left: 262px;
   }
 }
 
@@ -7455,8 +7470,37 @@ kbd {
   gap: 8px;
 }
 
+/* Like Music's search: a capsule in the app's colours (16px text: iOS
+   zooms the page into smaller fields when tapped). */
 .vn-search {
+  width: 100%;
   max-width: 420px;
+  box-sizing: border-box;
+  padding: 11px 16px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  outline: none;
+  -webkit-appearance: none;
+  appearance: none;
+  transition: border-color 0.15s ease, box-shadow 0.15s ease;
+}
+
+.vn-search::placeholder {
+  color: var(--muted);
+}
+
+.vn-search:focus {
+  border-color: rgba(124, 108, 255, 0.55);
+  box-shadow: 0 0 0 3px rgba(124, 108, 255, 0.16);
+}
+
+/* The field's own clear button (type=search): the app's colour. */
+.vn-search::-webkit-search-cancel-button {
+  filter: grayscale(1) brightness(1.6);
 }
 
 .day-chip.vn-genre-select {
@@ -8141,4 +8185,1523 @@ kbd {
   border-radius: 999px;
   font-size: 12px;
   color: var(--muted);
+}
+
+/* ------------------------------------------- iPhone: the tab bar ------- */
+/* The sections in a floating glass capsule at the bottom (iOS 26's tab
+   bar), shrinking to its icons while a page scrolls down. The music player
+   floats just above it. The glass itself is glass.css's. */
+.tab-bar {
+  display: none;
+}
+
+@media (max-width: 760px) {
+  .app {
+    --tabbar-h: 60px;
+    /* Just above the home indicator. */
+    --tabbar-gap: max(8px, calc(env(safe-area-inset-bottom, 0px) - 14px));
+  }
+
+  .app.tabs-small {
+    --tabbar-h: 46px;
+  }
+
+  /* The tab bar's More opens the menu instead (‹ still shows where a page
+     has a back). */
+  .menu-btn.burger {
+    display: none;
+  }
+
+  .tab-bar {
+    display: flex;
+    /* (The sidebar's nav rule stacks items.) */
+    flex-direction: row;
+    position: fixed;
+    left: calc(14px + env(safe-area-inset-left, 0px));
+    right: calc(14px + env(safe-area-inset-right, 0px));
+    bottom: var(--tabbar-gap);
+    height: var(--tabbar-h);
+    /* Over a show's or manga's page too (those are 90). */
+    z-index: 92;
+    gap: 2px;
+    padding: 4px;
+    border-radius: 999px;
+    background: var(--glass);
+    border: 1px solid var(--glass-edge);
+    box-shadow: var(--glass-shine), var(--glass-shadow);
+    -webkit-backdrop-filter: var(--glass-blur);
+    backdrop-filter: var(--glass-blur);
+    transition: height 0.25s ease, opacity 0.2s ease, transform 0.25s ease;
+  }
+
+  /* Not while watching, reading, playing a game, studying or in Now
+     Playing (full screen, their own controls at the bottom). */
+  :root:has(.player, .vn-player, .manga-reader, .now-playing, .study-screen) .tab-bar {
+    display: none;
+  }
+
+  /* A show's or manga's page: room at its end for the bar. */
+  .sheet,
+  .sheet.wide {
+    padding-bottom: calc(var(--tabbar-h, 60px) + var(--tabbar-gap, 20px) + 24px);
+  }
+
+  .menu-open .tab-bar {
+    opacity: 0;
+    pointer-events: none;
+    transform: translateY(24px);
+  }
+
+  .tab-item {
+    flex: 1;
+    min-width: 0;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 3px;
+    border-radius: 999px;
+    color: var(--muted);
+    transition: color 0.15s ease, background 0.15s ease;
+  }
+
+  .tab-item.active {
+    color: #ece9ff;
+    background: var(--glass-tint);
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  }
+
+  .tab-icon {
+    font-size: 17px;
+    line-height: 1;
+  }
+
+  .tab-label {
+    max-height: 14px;
+    overflow: hidden;
+    font-size: 10px;
+    font-weight: 600;
+    white-space: nowrap;
+    transition: opacity 0.2s ease, max-height 0.25s ease;
+  }
+
+  .tabs-small .tab-label {
+    max-height: 0;
+    opacity: 0;
+  }
+
+  /* Room at the end of every page for the bar (and the player). */
+  .main {
+    padding-bottom: calc(var(--tabbar-h) + var(--tabbar-gap) + 24px);
+  }
+
+  .music-playing .main {
+    padding-bottom: calc(var(--tabbar-h) + var(--tabbar-gap) + 100px);
+  }
+
+  /* The music player: a glass capsule just above the tab bar. */
+  .music-player {
+    left: calc(12px + env(safe-area-inset-left, 0px));
+    right: calc(12px + env(safe-area-inset-right, 0px));
+    bottom: calc(var(--tabbar-gap) + var(--tabbar-h) + 8px);
+    padding: 12px 12px 8px;
+    border: 1px solid var(--glass-edge);
+    border-radius: 24px;
+    overflow: hidden;
+    transition: bottom 0.25s ease;
+  }
+
+  .menu-open .music-player {
+    bottom: calc(var(--tabbar-gap) + 8px);
+  }
+}
+
+@media (max-width: 760px) and (prefers-reduced-transparency: reduce) {
+  .tab-bar {
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+    background: var(--panel);
+  }
+}
+
+/* ------------------------------- touch: 44pt to tap, whatever the look - */
+/* Small buttons keep their look and place, and get an invisible area
+   around them reaching Apple's 44pt minimum (an ::after that's part of the
+   button, so a tap on it is the button's). Only for fingers. Zero
+   specificity: a rule that places one of these elsewhere still wins. */
+@media (pointer: coarse) {
+  :where(.sheet-back, .player-btn, .manga-bubble-close, .card-browser-back, .study-back, .music-player-btn,
+      .vn-side-close, .term-play, .view-chip, .day-chip, .catalog-chip, .ghost, .play, .nav-item,
+      .segmented button, .music-back, .episodes-back) {
+    position: relative;
+  }
+
+  :where(.menu-btn, .manga-float, .chapter-loading-close, .sheet-back, .player-btn, .manga-bubble-close,
+      .card-browser-back, .study-back, .music-player-btn, .vn-side-close, .term-play, .view-chip, .day-chip,
+      .catalog-chip, .ghost, .play, .nav-item, .segmented button, .music-back, .episodes-back)::after {
+    content: "";
+    position: absolute;
+    /* Out to 44px where smaller (min(): nothing added where it's bigger). */
+    top: min(0px, calc((100% - 44px) / 2));
+    bottom: min(0px, calc((100% - 44px) / 2));
+    left: min(0px, calc((100% - 44px) / 2));
+    right: min(0px, calc((100% - 44px) / 2));
+  }
+}
+
+/* ---------------------- iPhone: soft edges where content meets the bars */
+/* As iOS does (its "scroll edge effect"): what scrolls under the tab bar
+   fades out softly instead of meeting a hard edge, and so does what goes
+   under a top bar once the page is scrolled. Never in the way of a tap. */
+@media (max-width: 760px) {
+  /* Behind the tab bar: below the music player (60) and over the pages. */
+  .app::after {
+    content: "";
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: calc(var(--tabbar-h) + var(--tabbar-gap) + 22px);
+    z-index: 44;
+    pointer-events: none;
+    background: linear-gradient(to top, rgba(7, 9, 13, 0.88) 0%, rgba(7, 9, 13, 0.55) 45%, rgba(7, 9, 13, 0) 100%);
+    transition: opacity 0.2s ease;
+  }
+
+  /* A show's or manga's page (over the rest): its own, under the bar. */
+  .sheet-backdrop::after {
+    content: "";
+    position: fixed;
+    left: 0;
+    right: 0;
+    bottom: 0;
+    height: calc(var(--tabbar-h, 60px) + var(--tabbar-gap, 20px) + 22px);
+    pointer-events: none;
+    background: linear-gradient(to top, rgba(7, 9, 13, 0.88) 0%, rgba(7, 9, 13, 0.55) 45%, rgba(7, 9, 13, 0) 100%);
+  }
+
+  /* No tab bar there: no fade either. */
+  :root:has(.player, .vn-player, .manga-reader, .now-playing, .study-screen) .app::after,
+  .menu-open::after {
+    opacity: 0;
+  }
+
+  /* Under a top bar once its page is scrolled: a short fade below it. */
+  .mobile-header::after,
+  .sheet-topbar::after {
+    content: "";
+    position: absolute;
+    left: 0;
+    right: 0;
+    top: 100%;
+    height: 16px;
+    pointer-events: none;
+    background: linear-gradient(to bottom, rgba(7, 9, 13, 0.5), rgba(7, 9, 13, 0));
+    opacity: 0;
+    transition: opacity 0.2s ease;
+  }
+
+  .main.is-scrolled > .mobile-header::after,
+  .sheet.is-scrolled .sheet-topbar::after {
+    opacity: 1;
+  }
+}
+
+/* ------------------------------------ iPhone: search at the bottom ---- */
+/* As in iOS 26, Video's and Music's search fields float at the bottom,
+   just above the tab bar (and the music player), near the thumb. With the
+   keyboard up they ride on top of it, and the tab bar steps away. */
+@media (max-width: 760px) {
+  .app {
+    --search-h: 50px;
+    /* Where the tab bar's stack ends (the search sits on it). */
+    --above-tabs: calc(var(--tabbar-gap) + var(--tabbar-h) + 10px);
+  }
+
+  .main > .topbar,
+  .music-home > .music-searchbar {
+    position: fixed;
+    left: calc(14px + env(safe-area-inset-left, 0px));
+    right: calc(14px + env(safe-area-inset-right, 0px));
+    bottom: var(--above-tabs);
+    z-index: 91;
+    margin: 0;
+    transition: bottom 0.25s ease, opacity 0.2s ease;
+  }
+
+  /* Over the music player while one's playing. */
+  .music-playing .music-home > .music-searchbar {
+    bottom: calc(var(--above-tabs) + 76px);
+  }
+
+  /* Keyboard up: on top of it (the tab bar and player are under it). */
+  .kb-open .main > .topbar,
+  .kb-open .music-home > .music-searchbar {
+    bottom: calc(var(--kb, 0px) + 8px);
+  }
+
+  .kb-open .tab-bar,
+  .kb-open .music-player {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* Not over a show's page, the menu or a full-screen view. */
+  :root:has(.sheet-backdrop, .player, .vn-player, .manga-reader, .now-playing, .study-screen) .main > .topbar,
+  .menu-open .main > .topbar,
+  .menu-open .music-home > .music-searchbar {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  /* The field: a glass capsule. */
+  .main > .topbar .searchbar {
+    height: var(--search-h);
+    box-sizing: border-box;
+    border-radius: 999px;
+    padding: 0 14px 0 18px;
+    background: var(--glass-strong, rgba(28, 33, 46, 0.78));
+    border: 1px solid var(--glass-edge, rgba(255, 255, 255, 0.12));
+    box-shadow: var(--glass-shine, none), 0 10px 30px rgba(0, 0, 0, 0.45);
+    -webkit-backdrop-filter: var(--glass-blur, blur(20px) saturate(1.6));
+    backdrop-filter: var(--glass-blur, blur(20px) saturate(1.6));
+  }
+
+  .main > .topbar .searchbar input {
+    font-size: 16px;
+  }
+
+  .main > .topbar .omni-hint {
+    display: none;
+  }
+
+  .music-home > .music-searchbar input {
+    height: var(--search-h);
+    background: var(--glass-strong, rgba(28, 33, 46, 0.78));
+    border: 1px solid var(--glass-edge, rgba(255, 255, 255, 0.12));
+    box-shadow: var(--glass-shine, none), 0 10px 30px rgba(0, 0, 0, 0.45);
+    -webkit-backdrop-filter: var(--glass-blur, blur(20px) saturate(1.6));
+    backdrop-filter: var(--glass-blur, blur(20px) saturate(1.6));
+  }
+
+  /* Video's suggestions open upward, in the space above the field. */
+  .main > .topbar .omni-dropdown {
+    top: auto;
+    bottom: calc(100% + 8px);
+    max-height: min(60vh, calc(var(--vvh, 100vh) - var(--search-h) - 40px - env(safe-area-inset-top, 0px)));
+    border-radius: 22px;
+  }
+
+  /* Room at the end of the page for the field too. */
+  .main:has(> .topbar),
+  .main:has(.music-home > .music-searchbar) {
+    padding-bottom: calc(var(--tabbar-h) + var(--tabbar-gap) + var(--search-h) + 34px);
+  }
+
+  .music-playing .main:has(.music-home > .music-searchbar) {
+    padding-bottom: calc(var(--tabbar-h) + var(--tabbar-gap) + var(--search-h) + 110px);
+  }
+}
+
+/* ------------------------- iPhone: bars shrink while scrolling down --- */
+/* As in iOS 26: scrolling down, the tab bar shrinks to one small capsule
+   (the tab you're in, at the left; a tap opens it again), and the search
+   field to a round button at the right (a tap types in it). Scrolling up
+   brings both back. Never while you're typing in the search. */
+@media (max-width: 760px) {
+  .tab-bar {
+    transition: height 0.25s ease, right 0.3s cubic-bezier(0.3, 0.9, 0.3, 1), opacity 0.2s ease, transform 0.25s ease;
+  }
+
+  .tab-item {
+    transition: color 0.15s ease, background 0.15s ease, flex-basis 0.3s ease, opacity 0.2s ease;
+  }
+
+  .app.tabs-small:not(:has(.topbar:focus-within, .music-searchbar:focus-within)) .tab-bar {
+    right: calc(100% - 14px - env(safe-area-inset-left, 0px) - var(--tabbar-h) - 26px);
+  }
+
+  .app.tabs-small:not(:has(.topbar:focus-within, .music-searchbar:focus-within)) .tab-item:not(.active) {
+    flex: 0 0 0;
+    padding: 0;
+    opacity: 0;
+    overflow: hidden;
+    pointer-events: none;
+  }
+
+  /* The search: a round button on the tab bar's row, at the right. */
+  .app.tabs-small:not(:has(.topbar:focus-within, .music-searchbar:focus-within)) :is(.main > .topbar, .music-home > .music-searchbar) {
+    left: calc(100% - 14px - env(safe-area-inset-right, 0px) - var(--tabbar-h));
+    bottom: var(--tabbar-gap);
+  }
+
+  .main > .topbar,
+  .music-home > .music-searchbar {
+    transition: bottom 0.3s cubic-bezier(0.3, 0.9, 0.3, 1), left 0.3s cubic-bezier(0.3, 0.9, 0.3, 1), opacity 0.2s ease;
+  }
+
+  .main > .topbar .searchbar,
+  .music-home > .music-searchbar input {
+    transition: height 0.3s ease, padding 0.3s ease;
+  }
+
+  .app.tabs-small:not(:has(.topbar:focus-within, .music-searchbar:focus-within)) .main > .topbar .searchbar {
+    position: relative;
+    height: var(--tabbar-h);
+    padding: 0;
+    justify-content: center;
+  }
+
+  .app.tabs-small:not(:has(.topbar:focus-within, .music-searchbar:focus-within)) .main > .topbar .search-icon {
+    font-size: 22px;
+  }
+
+  /* The field stays, unseen, over the whole button: a tap on it types. */
+  .app.tabs-small:not(:has(.topbar:focus-within, .music-searchbar:focus-within)) :is(.main > .topbar input, .music-home > .music-searchbar input) {
+    color: transparent;
+  }
+
+  .app.tabs-small:not(:has(.topbar:focus-within, .music-searchbar:focus-within)) :is(.main > .topbar input, .music-home > .music-searchbar input)::placeholder {
+    color: transparent;
+  }
+
+  .app.tabs-small:not(:has(.topbar:focus-within, .music-searchbar:focus-within)) .main > .topbar input {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    opacity: 0;
+  }
+
+  .app.tabs-small:not(:has(.topbar:focus-within, .music-searchbar:focus-within)) .main > .topbar :is(.omni-spinner, .omni-hint),
+  .app.tabs-small:not(:has(.topbar:focus-within, .music-searchbar:focus-within)) .music-clear {
+    display: none;
+  }
+
+  .app.tabs-small:not(:has(.topbar:focus-within, .music-searchbar:focus-within)) .music-home > .music-searchbar input {
+    height: var(--tabbar-h);
+    padding: 0;
+  }
+
+  /* Music's field has no icon of its own: one for the round button. */
+  .music-home > .music-searchbar::before {
+    content: "⌕";
+    position: absolute;
+    inset: 0;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    z-index: 1;
+    font-size: 22px;
+    color: var(--muted);
+    pointer-events: none;
+    opacity: 0;
+    transition: opacity 0.2s ease;
+  }
+
+  .app.tabs-small:not(:has(.topbar:focus-within, .music-searchbar:focus-within)) .music-home > .music-searchbar::before {
+    opacity: 1;
+  }
+}
+
+/* ------------------------------------------------ glass dropdowns ---- */
+/* Touch screens: dropdowns are a capsule (each keeps its own look) that
+   opens a glass menu by it, instead of iOS's plain list. */
+.glass-select {
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+  text-align: left;
+  cursor: pointer;
+  font: inherit;
+  white-space: nowrap;
+}
+
+.glass-select-value {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.glass-select-chevron {
+  flex-shrink: 0;
+  margin-top: -0.35em;
+  font-size: 1.05em;
+  opacity: 0.65;
+}
+
+/* (Its own chevron is drawn in its background.) */
+.vn-genre-select .glass-select-chevron {
+  display: none;
+}
+
+.glass-menu-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1000;
+  /* (iOS only sends taps on a plain element as clicks with this.) */
+  cursor: pointer;
+}
+
+.glass-menu {
+  position: fixed;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 6px;
+  border-radius: 22px;
+  background: rgba(30, 35, 48, 0.72);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 18px 50px rgba(0, 0, 0, 0.55);
+  -webkit-backdrop-filter: blur(28px) saturate(1.8);
+  backdrop-filter: blur(28px) saturate(1.8);
+  animation: glass-menu-in 0.22s cubic-bezier(0.25, 1.2, 0.4, 1);
+}
+
+@keyframes glass-menu-in {
+  from {
+    opacity: 0;
+    scale: 0.85;
+  }
+}
+
+.glass-menu-group {
+  padding: 10px 12px 4px 36px;
+  font-size: 11px;
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  text-transform: uppercase;
+  color: var(--muted);
+}
+
+.glass-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  width: 100%;
+  min-height: 44px;
+  padding: 0 14px 0 10px;
+  border: 0;
+  border-radius: 14px;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  font-size: 15px;
+  text-align: left;
+  cursor: pointer;
+}
+
+.glass-menu-item:active {
+  background: rgba(255, 255, 255, 0.1);
+}
+
+.glass-menu-item.on {
+  font-weight: 600;
+}
+
+.glass-menu-item:disabled {
+  color: var(--muted);
+  opacity: 0.5;
+}
+
+.glass-menu-check {
+  flex: 0 0 20px;
+  text-align: center;
+  color: #b9b0ff;
+}
+
+.glass-menu-label {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+@media (prefers-reduced-transparency: reduce) {
+  .glass-menu {
+    background: rgb(26, 30, 41);
+    -webkit-backdrop-filter: none;
+    backdrop-filter: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .glass-menu {
+    animation: none;
+  }
+}
+
+/* -------------------------------- cards by hand: Add, Edit, Add Deck --- */
+.study-head-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+}
+
+.study-head-link {
+  text-decoration: none;
+  min-height: 36px;
+  padding: 0 10px;
+  font-size: 15px;
+  font-weight: 600;
+  color: #b9b0ff;
+}
+
+/* Add or Edit: a page over the study screen, as Anki's (iPad: a modal). */
+.card-editor-layer {
+  position: fixed;
+  inset: 0;
+  z-index: 61;
+}
+
+.card-editor {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  flex-direction: column;
+  background: var(--bg);
+  padding-top: env(safe-area-inset-top);
+  animation: card-editor-in 0.28s cubic-bezier(0.2, 0.9, 0.3, 1);
+}
+
+@keyframes card-editor-in {
+  from {
+    transform: translateX(30%);
+    opacity: 0;
+  }
+}
+
+.card-editor-head {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px 16px;
+  border-bottom: 1px solid var(--border);
+  background: var(--panel);
+}
+
+.card-editor-head strong {
+  flex: 1;
+  font-size: 15px;
+}
+
+.card-editor-save:disabled {
+  opacity: 0.4;
+}
+
+.card-editor-body {
+  flex: 1;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  padding: 16px 16px calc(32px + env(safe-area-inset-bottom));
+  width: 100%;
+  max-width: 640px;
+  margin: 0 auto;
+  box-sizing: border-box;
+}
+
+/* Fields in rounded groups, as in iOS's forms. */
+.form-group {
+  margin-bottom: 18px;
+  border-radius: 14px;
+  background: var(--panel);
+  border: 1px solid var(--border);
+  overflow: hidden;
+}
+
+.form-row,
+.form-field {
+  display: flex;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+}
+
+.form-group > :first-child {
+  border-top: 0;
+}
+
+.form-row {
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 44px;
+  box-sizing: border-box;
+}
+
+.form-row > span {
+  font-size: 15px;
+}
+
+.form-select {
+  max-width: 65%;
+  padding: 6px 12px;
+  border-radius: 999px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font-size: 14px;
+}
+
+.form-field {
+  flex-direction: column;
+  gap: 6px;
+}
+
+.form-field > span {
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.02em;
+  color: var(--muted);
+}
+
+.form-field input,
+.form-field textarea {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  /* 16px: iOS doesn't zoom in. */
+  font-size: 16px;
+  outline: none;
+  resize: vertical;
+}
+
+.form-field input::placeholder,
+.form-field textarea::placeholder {
+  color: var(--muted);
+  opacity: 0.7;
+}
+
+.form-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.form-picture img {
+  display: block;
+  max-width: 100%;
+  max-height: 220px;
+  border-radius: 10px;
+}
+
+.form-readings {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-top: 4px;
+}
+
+.form-reading {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 40px;
+}
+
+.form-reading-word {
+  flex: 1;
+  min-width: 0;
+  font-size: 16px;
+}
+
+.form-reading-word small {
+  margin-left: 2px;
+  color: var(--muted);
+}
+
+/* Add Deck: floating at the bottom left of the deck list. */
+.add-deck-btn {
+  position: fixed;
+  left: calc(286px + 12px);
+  bottom: calc(24px + env(safe-area-inset-bottom, 0px));
+  z-index: 40;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  min-height: 46px;
+  padding: 0 18px;
+  border-radius: 999px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: linear-gradient(140deg, var(--accent), #5b7bff);
+  box-shadow: 0 2px 10px rgba(91, 123, 255, 0.35), 0 8px 22px rgba(0, 0, 0, 0.4);
+  color: #fff;
+  font-size: 15px;
+  font-weight: 700;
+}
+
+.add-deck-btn span {
+  font-size: 18px;
+  line-height: 1;
+}
+
+@media (max-width: 760px) {
+  /* Above the tab bar, at the left. */
+  .add-deck-btn {
+    left: calc(14px + env(safe-area-inset-left, 0px));
+    bottom: calc(var(--tabbar-gap, 20px) + var(--tabbar-h, 60px) + 12px);
+    transition: bottom 0.25s ease;
+  }
+
+  .menu-open .add-deck-btn {
+    opacity: 0;
+    pointer-events: none;
+  }
+}
+
+/* An alert with a text field, as iOS's. */
+.alert-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 1100;
+  display: grid;
+  place-items: center;
+  padding: 24px;
+  background: rgba(0, 0, 0, 0.45);
+  animation: alert-fade 0.18s ease;
+}
+
+@keyframes alert-fade {
+  from {
+    opacity: 0;
+  }
+}
+
+.alert-box {
+  width: min(300px, 100%);
+  border-radius: 22px;
+  overflow: hidden;
+  background: rgba(36, 41, 56, 0.86);
+  border: 1px solid rgba(255, 255, 255, 0.12);
+  box-shadow: 0 20px 60px rgba(0, 0, 0, 0.55);
+  -webkit-backdrop-filter: blur(28px) saturate(1.8);
+  backdrop-filter: blur(28px) saturate(1.8);
+  animation: alert-in 0.24s cubic-bezier(0.25, 1.3, 0.4, 1);
+}
+
+@keyframes alert-in {
+  from {
+    scale: 1.12;
+    opacity: 0;
+  }
+}
+
+.alert-body {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 12px;
+  padding: 20px 16px 16px;
+  text-align: center;
+}
+
+.alert-body strong {
+  font-size: 17px;
+}
+
+.alert-body input {
+  padding: 9px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(0, 0, 0, 0.3);
+  color: var(--text);
+  font: inherit;
+  font-size: 16px;
+  outline: none;
+}
+
+.alert-error {
+  font-size: 13px;
+  color: #ff8a8a;
+}
+
+.alert-buttons {
+  display: flex;
+  border-top: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.alert-buttons button {
+  flex: 1;
+  min-height: 46px;
+  border: 0;
+  background: none;
+  color: #b9b0ff;
+  font: inherit;
+  font-size: 17px;
+}
+
+.alert-buttons button + button {
+  border-left: 1px solid rgba(255, 255, 255, 0.12);
+}
+
+.alert-buttons .alert-default {
+  font-weight: 600;
+}
+
+.alert-buttons button:disabled {
+  opacity: 0.35;
+}
+
+.alert-buttons button:active:not(:disabled) {
+  background: rgba(255, 255, 255, 0.08);
+}
+
+/* Room at the end for Add Deck (it floats over the list). */
+.mined-list {
+  padding-bottom: 72px;
+}
+
+/* The back button: ‹ on iPhone, Cancel on the iPad's modal. */
+.card-editor-cancel {
+  display: none;
+}
+
+@media (min-width: 761px) {
+  /* Same width on both sides, so the title is centered. */
+  .card-editor-head strong {
+    text-align: center;
+  }
+
+  .card-editor-back,
+  .card-editor-save {
+    min-width: 72px;
+  }
+
+  .card-editor-back {
+    text-align: left;
+  }
+
+  .card-editor-layer {
+    display: grid;
+    place-items: center;
+    padding: 40px 24px;
+    background: rgba(0, 0, 0, 0.5);
+    animation: alert-fade 0.2s ease;
+  }
+
+  .card-editor {
+    position: relative;
+    inset: auto;
+    width: min(620px, 100%);
+    height: min(780px, 100%);
+    padding-top: 0;
+    border-radius: 22px;
+    overflow: hidden;
+    border: 1px solid var(--border);
+    box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6);
+    animation: card-editor-up 0.32s cubic-bezier(0.2, 0.9, 0.3, 1);
+  }
+
+  @keyframes card-editor-up {
+    from {
+      transform: translateY(40px);
+      opacity: 0;
+    }
+  }
+
+  .card-editor-head {
+    padding: 12px 16px;
+  }
+
+  .card-editor-chevron {
+    display: none;
+  }
+
+  .card-editor-cancel {
+    display: inline;
+  }
+
+  /* Cancel as text, as in iOS's modals. */
+  .card-editor-back {
+    width: auto;
+    height: auto;
+    padding: 6px 4px;
+    border: 0;
+    background: none;
+    box-shadow: none;
+    color: #b9b0ff;
+    font-size: 16px;
+  }
+
+  .card-editor-back::after {
+    display: none;
+  }
+
+  .card-editor-body {
+    padding-bottom: 28px;
+  }
+}
+
+/* Deck rows: the name takes the width after the picture (up to two lines),
+   the New / Learning / Review counts under it. */
+.browser-row-text strong {
+  white-space: normal;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow-wrap: anywhere;
+  line-height: 1.3;
+}
+
+.browser-row-text .browser-row-counts {
+  margin-top: 4px;
+  gap: 12px;
+}
+
+.browser-row-text .browser-row-count {
+  flex-direction: row;
+  align-items: baseline;
+  gap: 4px;
+  min-width: 0;
+}
+
+.browser-row-text .browser-row-count small {
+  font-size: 11px;
+}
+
+/* ---------------------------- deck rows' swipe actions, in glass ---- */
+/* Swiped left, a deck row shows Rename and Delete as separate rounded
+   capsules with an icon (iOS 26's swipe actions): Rename frosted glass,
+   Delete red. They grow in as the row slides away. */
+.browser-row-actions {
+  box-sizing: border-box;
+  gap: 8px;
+  padding: 6px 2px 6px 10px;
+}
+
+.browser-action {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 5px;
+  border-radius: 18px;
+  font-size: 12px;
+  font-weight: 600;
+  letter-spacing: 0.01em;
+  transition: scale 0.35s cubic-bezier(0.2, 0.9, 0.3, 1.4), filter 0.25s ease, opacity 0.2s ease;
+}
+
+.browser-action-icon {
+  width: 21px;
+  height: 21px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.8;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.browser-action.rename {
+  color: var(--text);
+  background: rgba(255, 255, 255, 0.1);
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.14);
+  -webkit-backdrop-filter: blur(20px) saturate(1.6);
+  backdrop-filter: blur(20px) saturate(1.6);
+}
+
+.browser-action.delete {
+  color: #fff;
+  background: linear-gradient(150deg, #ff6470, #d9434b);
+  border: 1px solid rgba(255, 255, 255, 0.18);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.25), 0 4px 14px rgba(217, 67, 75, 0.35);
+}
+
+.browser-action[data-pressing] {
+  scale: 1.08;
+  filter: brightness(1.2);
+  transition-duration: 0.12s;
+}
+
+/* The row above them: its own rounded edge while it slides. */
+.browser-row-wrap.swipeable .browser-row {
+  box-shadow: 6px 0 18px rgba(0, 0, 0, 0.35);
+}
+
+/* Glass press for the new buttons, as the rest. */
+.add-deck-btn,
+.study-head-link {
+  transition: scale 0.35s cubic-bezier(0.2, 0.9, 0.3, 1.4), filter 0.25s ease, opacity 0.2s ease;
+}
+
+.add-deck-btn[data-pressing],
+.study-head-link[data-pressing] {
+  scale: 1.08;
+  filter: brightness(1.25);
+  transition-duration: 0.12s;
+}
+
+/* The deck list's rename field (where there's no system alert): glass too. */
+.browser-row-rename input {
+  border-radius: 999px;
+}
+
+/* A deck with no picture: its first card's front in its place, or "Empty". */
+.browser-row-art-text {
+  position: absolute;
+  inset: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 4px 8px;
+  box-sizing: border-box;
+  background: linear-gradient(140deg, rgba(124, 108, 255, 0.28), rgba(91, 123, 255, 0.14));
+  color: var(--text);
+  font-size: 17px;
+  font-weight: 700;
+  line-height: 1.2;
+  text-align: center;
+}
+
+.browser-row-art-text > span {
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow-wrap: anywhere;
+}
+
+.browser-row-art-text.empty {
+  background: #0b0e14;
+  color: var(--muted);
+  font-size: 12px;
+  font-weight: 600;
+}
+
+/* Autofill on Front, the entry it used, and Change's list. */
+.form-front {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.form-front input {
+  flex: 1;
+  min-width: 0;
+}
+
+.form-autofill {
+  flex-shrink: 0;
+  min-height: 32px;
+  padding: 0 14px;
+  font-size: 13px;
+}
+
+.form-source {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.form-source > span {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.form-source .link {
+  flex-shrink: 0;
+  font-size: 13px;
+  font-weight: 600;
+  color: #b9b0ff;
+  text-decoration: none;
+}
+
+.form-note {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.form-choices {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  margin-top: 6px;
+}
+
+.form-choice-group {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.form-choice-head {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  font-size: 17px;
+}
+
+.form-choice-head small {
+  color: var(--muted);
+  font-size: 14px;
+}
+
+.form-choice-head .ghost {
+  margin-left: auto;
+  min-width: 36px;
+  min-height: 32px;
+  padding: 0 10px;
+}
+
+.form-choice {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  width: 100%;
+  padding: 9px 12px;
+  border-radius: 12px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+}
+
+.form-choice small {
+  font-size: 11px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.form-choice span {
+  font-size: 14px;
+  line-height: 1.35;
+  overflow: hidden;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+}
+
+.form-choice.on {
+  border-color: rgba(157, 143, 255, 0.8);
+  background: rgba(124, 108, 255, 0.16);
+}
+
+/* Change: the front's entries, picked from a sheet over the card editor. */
+.choice-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 70;
+  background: rgba(0, 0, 0, 0.45);
+  animation: fade-in 0.2s ease;
+}
+
+.choice-sheet {
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 0;
+  max-height: 82%;
+  display: flex;
+  flex-direction: column;
+  padding: 6px 16px 0;
+  border-radius: 26px 26px 0 0;
+  border: 1px solid var(--glass-edge, rgba(255, 255, 255, 0.12));
+  border-bottom: 0;
+  background: rgba(20, 25, 36, 0.9);
+  -webkit-backdrop-filter: blur(30px) saturate(1.6);
+  backdrop-filter: blur(30px) saturate(1.6);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 -20px 60px rgba(0, 0, 0, 0.45);
+  color: var(--text);
+  animation: sheet-up 0.25s ease;
+}
+
+.choice-head {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 2px 2px 12px;
+}
+
+.choice-head > div {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.choice-head strong {
+  font-size: 17px;
+}
+
+.choice-sub {
+  font-size: 13px;
+  color: var(--muted);
+}
+
+.choice-head .link {
+  font-size: 16px;
+  font-weight: 600;
+  color: #b9b0ff;
+  text-decoration: none;
+  min-height: 32px;
+}
+
+.choice-body {
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior: contain;
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding-bottom: calc(env(safe-area-inset-bottom, 0px) + 16px);
+}
+
+.choice-body .term {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 0;
+  border: 0;
+}
+
+.choice-body .term-head {
+  font-size: 22px;
+}
+
+.choice-body .term-meta {
+  margin: 0;
+}
+
+/* iPad: a panel in the middle of the editor's modal. */
+@media (min-width: 761px) {
+  .choice-backdrop {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    background: rgba(0, 0, 0, 0.3);
+  }
+
+  .choice-sheet {
+    position: relative;
+    width: min(480px, calc(100vw - 48px));
+    max-height: min(640px, calc(100vh - 96px));
+    padding: 16px 18px 0;
+    border-radius: 24px;
+    border-bottom: 1px solid var(--glass-edge, rgba(255, 255, 255, 0.12));
+    box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.12), 0 30px 80px rgba(0, 0, 0, 0.55);
+    animation: fade-in 0.2s ease;
+  }
+
+  .choice-sheet .phone-sheet-grip {
+    display: none;
+  }
+
+  .choice-body {
+    padding-bottom: 18px;
+  }
+}
+
+/* ------------------------------------------------ Browse (a deck's cards) */
+.browse-count {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--muted);
+  padding: 3px 10px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.07);
+}
+
+.browse-tools {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 10px;
+  padding: 12px 16px 6px;
+}
+
+.browse-order {
+  width: 36px;
+  height: 36px;
+  padding: 0;
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+}
+
+.browse-order-icon {
+  width: 22px;
+  height: 22px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.9;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+/* (The dropdown is styled as the deck list's, with .card-browser-kind.) */
+.browse-sort {
+  margin-left: 0;
+}
+
+.browse-list {
+  flex: 1;
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 8px 16px 24px;
+}
+
+.browse-empty {
+  text-align: center;
+  margin-top: 40px;
+}
+
+.browse-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  width: 100%;
+  min-height: 64px;
+  padding: 10px 12px 10px 14px;
+  border-radius: 16px;
+  border: 1px solid var(--border);
+  background: var(--card);
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+  transition: scale 0.3s cubic-bezier(0.2, 0.9, 0.3, 1.4), filter 0.2s ease;
+}
+
+.browse-row:active {
+  scale: 0.98;
+  filter: brightness(1.15);
+}
+
+.browse-row-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.browse-row-text strong {
+  font-size: 17px;
+  font-weight: 700;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browse-row-text span {
+  font-size: 13.5px;
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.browse-thumb {
+  flex-shrink: 0;
+  width: 76px;
+  height: 46px;
+  border-radius: 10px;
+  overflow: hidden;
+  background: #0b0e14;
+}
+
+.browse-thumb img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+
+/* The card viewer: n / total, Edit and ▶ / ■ on top, ◀ ▶ below. */
+.viewer-title {
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+}
+
+.viewer-play,
+.viewer-step {
+  display: grid;
+  place-items: center;
+  border-radius: 50%;
+  border: 1px solid rgba(255, 255, 255, 0.14);
+  background: rgba(255, 255, 255, 0.1);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.16);
+  -webkit-backdrop-filter: blur(20px) saturate(1.6);
+  backdrop-filter: blur(20px) saturate(1.6);
+  color: var(--text);
+  cursor: pointer;
+  transition: scale 0.35s cubic-bezier(0.2, 0.9, 0.3, 1.4), filter 0.25s ease, opacity 0.2s ease;
+}
+
+.viewer-play {
+  width: 40px;
+  height: 40px;
+  padding: 0;
+  background: linear-gradient(150deg, #8f7dff, #5b7bff);
+  border-color: rgba(255, 255, 255, 0.2);
+  color: #fff;
+}
+
+.viewer-play svg,
+.viewer-step svg {
+  width: 18px;
+  height: 18px;
+  fill: currentColor;
+}
+
+.viewer-foot {
+  display: flex;
+  justify-content: center;
+  gap: 28px;
+  padding: 12px 16px calc(14px + env(safe-area-inset-bottom, 0px) * 0);
+}
+
+.viewer-step {
+  width: 64px;
+  height: 64px;
+  padding: 0;
+}
+
+.viewer-step svg {
+  width: 24px;
+  height: 24px;
+}
+
+.viewer-step:disabled {
+  opacity: 0.35;
+  cursor: default;
+}
+
+.viewer-play[data-pressing],
+.viewer-step[data-pressing] {
+  scale: 1.1;
+  filter: brightness(1.25);
+  transition-duration: 0.12s;
+}
+
+/* The position: in the middle of the bar whatever is either side. */
+.card-viewer .study-head {
+  position: relative;
+}
+
+.card-viewer .study-head .viewer-title {
+  position: absolute;
+  left: 50%;
+  translate: -50% 0;
+  flex: none;
+  pointer-events: none;
+}
+
+.card-viewer .study-head-actions {
+  margin-left: auto;
 }

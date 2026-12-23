@@ -3,6 +3,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import Markdown, { FINAL_LINE, inline } from "./Markdown";
 import ProgressRing from "./ProgressRing";
+import GlassSelect from "./GlassSelect";
 
 /** Ask AI, shared by the manga reader (a bubble's text) and the player (a
  * subtitle line): the user's AI services explain the text, streamed, with
@@ -184,7 +185,7 @@ export function BubbleHead({
   return (
     <div className="manga-bubble-head">
       {choices && choices.length > 1 && onPick ? (
-        <select
+        <GlassSelect
           className="manga-ai-picker"
           value={picked >= 0 ? picked : 0}
           onChange={(event) => onPick(Number(event.target.value))}
@@ -195,7 +196,7 @@ export function BubbleHead({
               {choice.name} · {choice.model}
             </option>
           ))}
-        </select>
+        </GlassSelect>
       ) : (
         <span className="manga-translation-by">{by}</span>
       )}

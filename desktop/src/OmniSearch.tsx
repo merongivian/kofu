@@ -191,7 +191,12 @@ export default function OmniSearch({ inputRef, busy, onOpen, onAddTorrent, onSee
           onFocus={() => setOpen(true)}
           onBlur={() => setOpen(false)}
           onKeyDown={onKeyDown}
-          placeholder="Search dramas, reality, films, anime…  or paste a magnet"
+          placeholder={
+            // iPhone (a narrower field, at the bottom): the short one.
+            window.matchMedia("(max-width: 760px)").matches
+              ? "Shows, films, anime or a magnet"
+              : "Search dramas, reality, films, anime…  or paste a magnet"
+          }
           spellCheck={false}
           aria-label="Search"
         />
