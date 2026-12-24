@@ -1030,7 +1030,8 @@ export default function Player({
     }
   }, []);
 
-  // iPhone: the subtitle list follows playback.
+  // iPhone: the subtitle list follows playback, the line playing a third
+  // down the list (as the lyrics in Music), so the lines before it show too.
   const nowCue = currentLine();
   const nowIndex = nowCue ? dialogue.indexOf(nowCue) : -1;
   useEffect(() => {
@@ -1038,7 +1039,7 @@ export default function Player({
     const list = listRef.current;
     const row = list?.querySelector<HTMLElement>(`[data-index="${nowIndex}"]`);
     if (!list || !row) return;
-    list.scrollTo({ top: Math.max(0, row.offsetTop - 6), behavior: "smooth" });
+    list.scrollTo({ top: Math.max(0, row.offsetTop - list.clientHeight / 3), behavior: "smooth" });
   }, [phone, follow, hover, aiFor, nowIndex]);
 
   /** iPhone: a tapped word pauses the video while its definitions show. */
