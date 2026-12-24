@@ -1,4 +1,8 @@
-# Kofu
+<p align="center">
+  <img src="docs/logo.png" alt="Kofu" width="128" height="128">
+</p>
+
+<h1 align="center">Kofu</h1>
 
 Mine Japanese from everything. Kofu is a player for video, manga, visual novels and music, with a Japanese dictionary and flashcards built in. Tap a word wherever it appears, look it up, and turn it into a card with the sentence, a picture and the audio from where you found it. It runs on iPhone and iPad.
 
