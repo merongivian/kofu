@@ -6,6 +6,15 @@
 
 Mine Japanese from everything. Kofu is a player for video, manga, visual novels and music, with a Japanese dictionary and flashcards built in. Tap a word wherever it appears, look it up, and turn it into a card with the sentence, a picture and the audio from where you found it. It runs on iPhone and iPad.
 
+<p align="center">
+  <img src="docs/screenshots/video.jpg" alt="Video with Japanese subtitles" width="160">
+  <img src="docs/screenshots/manga.jpg" alt="A word looked up in a manga" width="160">
+  <img src="docs/screenshots/visual-novel.jpg" alt="A visual novel with its lines" width="160">
+  <img src="docs/screenshots/music.jpg" alt="Music" width="160">
+  <img src="docs/screenshots/study.jpg" alt="Studying a card" width="160">
+</p>
+<p align="center"><sub>Watch, read, play and listen, then study the words you mined.</sub></p>
+
 ## What's inside
 
 **Video.** Watch shows and films with Japanese subtitles, from sources you add (Stremio-style add-ons). Tap a word in the subtitles to look it up. A card made from it keeps the line, a screenshot and the audio clip of that moment.
