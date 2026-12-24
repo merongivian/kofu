@@ -79,6 +79,10 @@ targets:
           - UIInterfaceOrientationLandscapeRight
         CFBundleShortVersionString: 0.1.0
         CFBundleVersion: "0.1.0"
+        # Streams and add-ons on any server, and the local network.
+        NSAppTransportSecurity:
+          NSAllowsArbitraryLoads: true
+          NSAllowsLocalNetworking: true
     entitlements:
       path: desktop_iOS/desktop_iOS.entitlements
     scheme:
@@ -113,6 +117,8 @@ targets:
         EXCLUDED_ARCHS[sdk=iphoneos*]: x86_64
       groups: [app]
     dependencies:
+      # Review notifications, long-pressed (NotificationContent/).
+      - target: NotificationContent
       - framework: libapp.a
         embed: false
       - package: FFmpegKit
@@ -131,3 +137,38 @@ targets:
         outputFiles:
           - $(SRCROOT)/Externals/x86_64/${CONFIGURATION}/libapp.a
           - $(SRCROOT)/Externals/arm64/${CONFIGURATION}/libapp.a
+  # A review notification, long-pressed: the card's back and the grades
+  # (Sources/desktop/notify_bridge.m schedules them).
+  NotificationContent:
+    type: app-extension
+    platform: iOS
+    deploymentTarget: "18.0"
+    sources:
+      - path: NotificationContent
+    info:
+      path: NotificationContent/Info.plist
+      properties:
+        CFBundleDisplayName: Kofu Review
+        CFBundleShortVersionString: 0.1.0
+        CFBundleVersion: "0.1.0"
+        NSExtension:
+          NSExtensionPointIdentifier: com.apple.usernotifications.content-extension
+          NSExtensionPrincipalClass: NotificationViewController
+          NSExtensionAttributes:
+            UNNotificationExtensionCategory: KOFU_REVIEW
+            UNNotificationExtensionInitialContentSizeRatio: 0.5
+            UNNotificationExtensionDefaultContentHidden: true
+            UNNotificationExtensionUserInteractionEnabled: true
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.kotoba.player.NotificationContent
+        PRODUCT_NAME: NotificationContent
+        DEVELOPMENT_TEAM: 2D7H7BJQ2H
+        CODE_SIGN_STYLE: Automatic
+        ARCHS: [arm64]
+        EXCLUDED_ARCHS[sdk=iphoneos*]: x86_64
+        TARGETED_DEVICE_FAMILY: "1,2"
+    dependencies:
+      - sdk: UserNotifications.framework
+      - sdk: UserNotificationsUI.framework
+      - sdk: AVFoundation.framework

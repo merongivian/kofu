@@ -116,6 +116,14 @@ function savedOf(card: FsrsCard): ReviewState {
   };
 }
 
+/** A card's schedule after `rating` given at `at` (a review notification's
+ * grade, applied when Kofu next opens): as the study screen grades. */
+export async function gradeAt(card: { id: string; review?: unknown }, rating: number, at: Date): Promise<ReviewState> {
+  const scheduler = await DefaultScheduler();
+  const review = scheduler.review as unknown as (input: { card: FsrsCard; grade: number; now: Date }) => { card: FsrsCard };
+  return savedOf(review({ card: restore(scheduler, { id: card.id, front: "", review: card.review }, at), grade: rating, now: at }).card);
+}
+
 /**
  * How many cards of a deck are new, learning and to review right now (the
  * same counts the study screen shows), without loading the scheduler.

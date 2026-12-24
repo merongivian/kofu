@@ -2750,6 +2750,94 @@ fn subtitles_parse(content: String) -> Vec<Cue> {
 
 /// iOS's own alert with a text field (prompt_bridge.m): what was typed, or
 /// none when cancelled. Elsewhere an error (the page shows its own dialog).
+/// A review notification to book (`reviewNotifications.ts`): a card's
+/// front, its back for the long-press view, and its media by file name.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct ReviewNotification {
+    id: String,
+    card: String,
+    /// When, in Unix seconds.
+    at: u64,
+    title: String,
+    front: String,
+    reading: Option<String>,
+    meaning: Option<String>,
+    sentence: Option<String>,
+    translation: Option<String>,
+    image: Option<String>,
+    word: Option<String>,
+    clip: Option<String>,
+}
+
+/// Replace the booked review notifications with these (none: cancel them);
+/// false when notifications aren't allowed.
+#[tauri::command]
+async fn schedule_review_notifications(
+    state: tauri::State<'_, AppState>,
+    #[allow(unused_mut, unused_variables)] mut items: Vec<ReviewNotification>,
+) -> Result<bool, String> {
+    #[cfg(target_os = "ios")]
+    {
+        use std::ffi::{c_char, CString};
+        use std::sync::Mutex;
+        static WAITING: Mutex<Option<tokio::sync::oneshot::Sender<bool>>> = Mutex::new(None);
+        unsafe extern "C" {
+            fn kotoba_schedule_reviews(json: *const c_char, done: extern "C" fn(bool));
+        }
+        extern "C" fn done(granted: bool) {
+            if let Some(waiter) = WAITING.lock().ok().and_then(|mut w| w.take()) {
+                let _ = waiter.send(granted);
+            }
+        }
+        // Media by full path (the bridge copies them in as attachments).
+        let media = state.media_dir();
+        let full = |name: &mut Option<String>| {
+            *name = name
+                .take()
+                .filter(|n| mining::is_safe_media_name(n))
+                .map(|n| media.join(n))
+                .filter(|path| path.exists())
+                .map(|path| path.display().to_string());
+        };
+        for item in &mut items {
+            full(&mut item.image);
+            full(&mut item.word);
+            full(&mut item.clip);
+        }
+        let json = CString::new(serde_json::to_string(&items).map_err(|err| format!("{err:#}"))?.replace('\0', ""))
+            .map_err(|err| format!("{err:#}"))?;
+        let (send, receive) = tokio::sync::oneshot::channel();
+        *WAITING.lock().map_err(|_| "busy")? = Some(send);
+        unsafe { kotoba_schedule_reviews(json.as_ptr(), done) };
+        return receive.await.map_err(|_| "notifications didn't answer".to_string());
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = state;
+        Ok(false)
+    }
+}
+
+/// A grade answered in a review notification, waiting for the schedule.
+#[derive(serde::Deserialize, serde::Serialize)]
+struct NotificationGrade {
+    card: String,
+    rating: u8,
+    at: u64,
+}
+
+/// The grades answered in review notifications since last asked (kept by
+/// the notification bridge), taken: the file is emptied.
+#[tauri::command]
+async fn take_notification_grades(state: tauri::State<'_, AppState>) -> Result<Vec<NotificationGrade>, String> {
+    let path = state.mining_dir().join("notification-grades.jsonl");
+    let Ok(text) = std::fs::read_to_string(&path) else {
+        return Ok(Vec::new());
+    };
+    let _ = std::fs::write(&path, "");
+    Ok(text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
+}
+
 #[tauri::command]
 async fn text_prompt(
     title: String,
@@ -3267,12 +3355,17 @@ async fn set_mined_review(
     id: String,
     rating: u8,
     review: serde_json::Value,
+    // When it was answered (a review notification's grade, applied later);
+    // none: now.
+    at: Option<u64>,
 ) -> Result<(), String> {
     let mut store = state.mining.lock().await;
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|elapsed| elapsed.as_secs())
-        .unwrap_or(0);
+    let now = at.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|elapsed| elapsed.as_secs())
+            .unwrap_or(0)
+    });
     if let Some(card) = store.get_mut(&id) {
         card.history.push(jp_tv_core::mining::CardReview { at: now, rating });
         card.review = Some(review);
@@ -3955,6 +4048,8 @@ pub fn run() {
             player_mine,
             set_status_bar_hidden,
             text_prompt,
+            schedule_review_notifications,
+            take_notification_grades,
             set_orientation,
             music_note,
             music_catalog_search,

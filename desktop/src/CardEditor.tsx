@@ -63,6 +63,61 @@ function play(url: string) {
  * stays in the deck it was opened from (no deck picker, for now). Save is on
  * the top right once the front is filled; leaving with changes asks first.
  */
+/** For the editor's buttons that put the keyboard away: the tap doesn't
+ * take the focus off the field (`hideKeyboard` lets it go itself). iOS
+ * otherwise hands the focus back to the field a moment after such a tap,
+ * bringing the keyboard back up. (These buttons don't disable themselves
+ * while working either: that also gave the focus back.) */
+const keepFocus = {
+  onPointerDown: (event: React.PointerEvent) => event.preventDefault(),
+  onMouseDown: (event: React.MouseEvent) => event.preventDefault(),
+};
+
+/** iOS's web view gives the focus back to the field a few milliseconds
+ * after it's let go (with the keyboard): for a moment after the keyboard
+ * is put away, the fields are read-only (no keyboard for those) and a focus
+ * not from a touch is let go again. */
+let guardUntil = 0;
+let touchedAt = 0;
+let touched: EventTarget | null = null;
+if (typeof window !== "undefined" && !(window as unknown as { __kbGuard?: boolean }).__kbGuard) {
+  (window as unknown as { __kbGuard?: boolean }).__kbGuard = true;
+  document.addEventListener(
+    "touchstart",
+    (event) => {
+      touchedAt = performance.now();
+      touched = event.target;
+    },
+    { capture: true, passive: true },
+  );
+  document.addEventListener(
+    "focusin",
+    (event) => {
+      const now = performance.now();
+      const field = event.target as HTMLElement;
+      // A touch on the field itself: you tapped it, it keeps the focus.
+      const tappedIt = !!touched && field.contains(touched as Node) && now - touchedAt < 400;
+      if (now > guardUntil || tappedIt) return;
+      if (!field.closest?.(".card-editor")) return;
+      field.blur();
+    },
+    true,
+  );
+}
+
+function hideKeyboard() {
+  const active = document.activeElement as HTMLElement | null;
+  guardUntil = performance.now() + 600;
+  const fields = [...document.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>(".card-editor input, .card-editor textarea")].filter(
+    (field) => !field.readOnly,
+  );
+  for (const field of fields) field.readOnly = true;
+  if (active && active !== document.body) active.blur();
+  window.setTimeout(() => {
+    for (const field of fields) if (field.isConnected) field.readOnly = false;
+  }, 600);
+}
+
 export default function CardEditor({
   card,
   decks,
@@ -119,6 +174,9 @@ export default function CardEditor({
   const [saving, setSaving] = useState(false);
   async function save() {
     if (!canSave || saving) return;
+    // Before the form is made again for the next card: its field going
+    // away with the keyboard up leaves iOS's keyboard showing.
+    hideKeyboard();
     const choice = decks.find((d) => d.key === fields.deck) ?? decks[0];
     if (!choice) return;
     // A sentence card with no sentence of its own stays one (its front is
@@ -230,8 +288,10 @@ export default function CardEditor({
       });
   }
 
+
   async function autofill() {
-    if (!front) return;
+    if (!front || filling) return;
+    hideKeyboard();
     setFilling(true);
     setChoosing(false);
     try {
@@ -254,6 +314,7 @@ export default function CardEditor({
 
   /** Change: every entry and meaning for the front, to pick from. */
   async function openChoices() {
+    hideKeyboard();
     if (!entries) {
       try {
         setEntries(await entriesFor(front));
@@ -296,7 +357,15 @@ export default function CardEditor({
     // a modal over it (Cancel), which a tap outside doesn't close, so no
     // changes are lost by accident (as iOS's form sheets).
     <div className="card-editor-layer">
-    <div className="card-editor" role="dialog" aria-modal="true" aria-label={card ? "Edit card" : "Add card"}>
+    {/* Behind the meaning sheet, the form can't take the focus: iOS gave it
+        back to Front as the sheet opened, bringing the keyboard up. */}
+    <div
+      className="card-editor"
+      role="dialog"
+      aria-modal="true"
+      aria-label={card ? "Edit card" : "Add card"}
+      inert={choosing && !!entries}
+    >
       <header className="card-editor-head">
         <button className="study-back card-editor-back" onClick={() => void back()} aria-label="Back" data-swipe-back>
           <span className="card-editor-chevron" aria-hidden="true">
@@ -305,7 +374,13 @@ export default function CardEditor({
           <span className="card-editor-cancel">Cancel</span>
         </button>
         <strong>{card ? "Edit" : "Add"}</strong>
-        <button className="play small card-editor-save" disabled={!canSave || saving} onClick={() => void save()}>
+        <button
+          className="play small card-editor-save"
+          disabled={!canSave}
+          aria-busy={saving}
+          {...keepFocus}
+          onClick={() => void save()}
+        >
           {saving ? "Saving…" : "Save"}
         </button>
       </header>
@@ -324,7 +399,13 @@ export default function CardEditor({
                 autoCorrect="off"
                 aria-label="Front"
               />
-              <button className="ghost form-autofill" disabled={!front || filling} onClick={() => void autofill()}>
+              <button
+                className="ghost form-autofill"
+                disabled={!front}
+                aria-busy={filling}
+                {...keepFocus}
+                onClick={() => void autofill()}
+              >
                 {filling ? "…" : "Autofill"}
               </button>
             </div>
@@ -334,7 +415,7 @@ export default function CardEditor({
                   {entry.definitions[0]?.dictionary} · {entry.expression}
                   {entry.reading && entry.reading !== entry.expression && `【${entry.reading}】`}
                 </span>
-                <button className="link" onClick={() => void openChoices()}>
+                <button className="link" {...keepFocus} onClick={() => void openChoices()}>
                   Change
                 </button>
               </div>

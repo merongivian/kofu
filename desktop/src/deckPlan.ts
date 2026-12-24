@@ -1,0 +1,108 @@
+/**
+ * Which deck to study, and in what order: the deck list shows this order
+ * (the first deck is the one to tap), and review notifications come from
+ * the first deck only, never a mix.
+ *
+ * 1. The deck being studied stays first until it's finished (nothing new,
+ *    nothing due, nothing in learning). Opening a deck makes it that one.
+ * 2. Decks made by hand before mined ones (episodes, songs, manga…).
+ * 3. Own decks in the order they were made: after one is finished, the
+ *    next one made after it; after the last, the oldest still unfinished.
+ * 4. Mined decks newest first: after one is finished, the next older; after
+ *    the oldest, the newest still unfinished.
+ * 5. A mined deck finished while own decks are unfinished: back to those,
+ *    where they were left.
+ * Finished decks come last (they come back when cards are due again).
+ */
+
+import type { ReviewState } from "./StudyMode";
+
+export type PlanCard = { review?: unknown; created_at: number };
+
+export type PlanDeck = {
+  /** As `deckChoices` keys them (a film's or hand-made deck's, or an episode's). */
+  key: string;
+  /** Made by hand (Add Deck). */
+  own: boolean;
+  /** When it was made, in milliseconds. */
+  created: number;
+  cards: PlanCard[];
+};
+
+const ACTIVE = "decks.active";
+const LAST_OWN = "decks.lastOwn";
+const CREATED = "decks.created";
+
+/** Cards still to do now: new, in learning (or relearning), or due. */
+export function toDo(cards: PlanCard[], now = Date.now()): number {
+  let count = 0;
+  for (const card of cards) {
+    const review = card.review as ReviewState | null | undefined;
+    const state = review?.state ?? 0;
+    if (state === 0 || state === 1 || state === 3) count++;
+    else if (review?.dueAt && Date.parse(review.dueAt) <= now) count++;
+  }
+  return count;
+}
+
+export const isFinished = (deck: PlanDeck, now = Date.now()) => toDo(deck.cards, now) === 0;
+
+/** A deck opened by hand: it's the one now. */
+export function markOpened(key: string, own: boolean) {
+  localStorage.setItem(ACTIVE, key);
+  if (own) localStorage.setItem(LAST_OWN, key);
+}
+
+/** When a hand-made deck was added (an empty one has no cards to tell). */
+export function markCreated(path: string) {
+  const all = createdTimes();
+  all[path.toLowerCase()] = Date.now();
+  localStorage.setItem(CREATED, JSON.stringify(all));
+}
+
+export function createdTimes(): Record<string, number> {
+  try {
+    return JSON.parse(localStorage.getItem(CREATED) ?? "{}") as Record<string, number>;
+  } catch {
+    return {};
+  }
+}
+
+/** `list` from just after `from` (in its order), then from its start: the
+ * decks after the one left, then the ones before it. */
+function rotateAfter(list: PlanDeck[], from: PlanDeck | undefined, after: (a: PlanDeck, b: PlanDeck) => boolean) {
+  if (!from) return list;
+  const later = list.filter((deck) => after(deck, from));
+  const rest = list.filter((deck) => !after(deck, from));
+  return [...later, ...rest];
+}
+
+/** The decks in study order, the first being the one to study now (and
+ * the notifications'). Remembers the choice, so "next" follows on. */
+export function planDecks(decks: PlanDeck[], now = Date.now()): PlanDeck[] {
+  const byKey = new Map(decks.map((deck) => [deck.key, deck]));
+  const active = byKey.get(localStorage.getItem(ACTIVE) ?? "");
+  const lastOwn = byKey.get(localStorage.getItem(LAST_OWN) ?? "");
+  const unfinished = decks.filter((deck) => !isFinished(deck, now));
+  const finished = decks.filter((deck) => isFinished(deck, now));
+
+  const tie = (a: PlanDeck, b: PlanDeck) => a.created - b.created || a.key.localeCompare(b.key);
+  // Own: oldest first, from after the one being studied (or last studied).
+  const ownBase = unfinished.filter((deck) => deck.own).sort(tie);
+  // From after the own deck being studied (or just finished); back from
+  // a mined deck, from the own deck left off on, itself included.
+  const own = active?.own
+    ? rotateAfter(ownBase, active, (a, b) => tie(a, b) > 0)
+    : rotateAfter(ownBase, lastOwn, (a, b) => tie(a, b) >= 0);
+  // Mined: newest first, from after (older than) the one being studied.
+  const minedBase = unfinished.filter((deck) => !deck.own).sort((a, b) => -tie(a, b));
+  const mined = rotateAfter(minedBase, active && !active.own ? active : undefined, (a, b) => tie(a, b) < 0);
+
+  let order = [...own, ...mined];
+  // The deck being studied stays first until it's finished.
+  if (active && !isFinished(active, now)) order = [active, ...order.filter((deck) => deck !== active)];
+  const first = order[0];
+  if (first && first.key !== active?.key) markOpened(first.key, first.own);
+  // Finished decks last, the most recently made first.
+  return [...order, ...finished.sort((a, b) => -tie(a, b))];
+}

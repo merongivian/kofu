@@ -13,7 +13,7 @@ for (const name of ["gesturestart", "gesturechange", "gestureend"]) {
 // rewrites class names, e.g. a tab's when it becomes the current one),
 // held at least a moment so a quick tap shows it too.
 const PRESSABLE =
-  ".tab-item, .nav-item, .play, .ghost, .view-chip, .day-chip, .segmented button, .player-btn, .music-player-btn, .sheet-back, .study-back, .manga-float, .music-back, .episodes-back, .card-browser-back, .browser-action, .add-deck-btn, .study-head-link, .viewer-play, .viewer-step, .browse-order";
+  ".tab-item, .nav-item, .play, .ghost, .view-chip, .day-chip, .segmented button, .player-btn, .music-player-btn, .sheet-back, .study-back, .manga-float, .music-back, .episodes-back, .card-browser-back, .browser-action, .add-deck-btn, .study-head-link, .viewer-play, .viewer-step, .browse-order, .header-gear";
 let pressed: { el: Element; at: number } | null = null;
 const release = () => {
   const was = pressed;

@@ -8,6 +8,7 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
+import { syncReviewNotifications } from "./reviewNotifications";
 import MiningPage from "./MiningPage";
 import VisualNovelsPage from "./VisualNovelsPage";
 import MangaPage from "./MangaPage";
@@ -1458,6 +1459,17 @@ export default function App() {
         : `https://www.netflix.com/search?q=${encodeURIComponent(title.name)}`;
     invoke("streaming_open", { url }).catch((err) => setError(String(err)));
   };
+
+  // Grades given in review notifications applied, and the notifications
+  // booked again, on open and back in Kofu (Mining may not be on screen).
+  useEffect(() => {
+    const back = () => {
+      if (document.visibilityState === "visible") void syncReviewNotifications();
+    };
+    void syncReviewNotifications();
+    document.addEventListener("visibilitychange", back);
+    return () => document.removeEventListener("visibilitychange", back);
+  }, []);
 
   return (
     <div className={`app${menuOpen ? " menu-open" : ""}${tabsSmall ? " tabs-small" : ""}`}>

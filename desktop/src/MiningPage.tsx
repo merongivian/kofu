@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import { invoke } from "@tauri-apps/api/core";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { Glossary, KanjiList, PitchView, type Coverage, type WordDetails } from "./dictionary";
@@ -8,6 +9,9 @@ import { StudyDeck, deckCounts, type StudyCardView } from "./StudyMode";
 import GlassSelect from "./GlassSelect";
 import CardEditor, { type DeckChoice } from "./CardEditor";
 import CardBrowse from "./CardBrowse";
+import MiningSettings from "./MiningSettings";
+import { syncReviewNotifications } from "./reviewNotifications";
+import { createdTimes, markCreated, markOpened, planDecks, type PlanDeck } from "./deckPlan";
 
 export type MinedCard = {
   id: string;
@@ -136,7 +140,7 @@ const isSongCard = (card: MinedCard) => {
 
 /** Cards by show → season → episode (movies: just the title), newest show
  * first; then the decks made by hand that have no cards yet. */
-function groupCards(cards: MinedCard[], customDecks: string[] = []): ShowGroup[] {
+export function groupCards(cards: MinedCard[], customDecks: string[] = []): ShowGroup[] {
   const shows = new Map<string, ShowGroup>();
   for (const card of cards) {
     const show = showOf(card);
@@ -252,6 +256,38 @@ function deckChoices(groups: ShowGroup[]): DeckChoice[] {
     }
   }
   return choices.sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true, sensitivity: "base" }));
+}
+
+/** Every deck that's studied (a film, a hand-made deck, an episode or a
+ * chapter), for the study order (`deckPlan.ts`). */
+export function planLeaves(groups: ShowGroup[]): PlanDeck[] {
+  const made = createdTimes();
+  const firstCard = (cards: MinedCard[]) =>
+    cards.length ? Math.min(...cards.map((card) => card.created_at)) * 1000 : 0;
+  const leaves: PlanDeck[] = [];
+  for (const group of groups) {
+    if (group.movie) {
+      leaves.push({
+        key: showKey(group),
+        own: !!group.custom,
+        created: made[group.title.toLowerCase()] ?? firstCard(group.cards),
+        cards: group.cards,
+      });
+      continue;
+    }
+    for (const season of group.seasons) {
+      for (const episode of season.episodes) {
+        const path = episode.title ? deckPath(group.title, season.season, episode.title).toLowerCase() : "";
+        leaves.push({
+          key: `${showKey(group)}#${season.season ?? ""}#${episode.key}`,
+          own: !!episode.custom,
+          created: made[path] ?? firstCard(episode.cards),
+          cards: episode.cards,
+        });
+      }
+    }
+  }
+  return leaves;
 }
 
 /** A deck's key in `deckChoices` from where the list is. */
@@ -698,7 +734,15 @@ function CardBrowser({
    * from there, so added and edited cards show). */
   const [study, setStudy] = useState<{ title: string; path: ListPath } | null>(null);
   /** Study a deck's cards; `path` is where they are. */
-  const startStudy = (_cards: MinedCard[], name: string, path: ListPath) => setStudy({ title: name, path });
+  const startStudy = (_cards: MinedCard[], name: string, path: ListPath) => {
+    // Opened by hand: the deck studied now (first in the list, and the
+    // notifications').
+    const key = choiceKey(all, path);
+    const leaf = planLeaves(all).find((deck) => deck.key === key);
+    markOpened(key, !!leaf?.own);
+    void syncReviewNotifications();
+    setStudy({ title: name, path });
+  };
   const studyCards = useMemo(() => (study ? cardsAt(all, study.path) : []), [all, study]);
   /** Bumped to start the study screen again (a card added or moved). */
   const [studyRun, setStudyRun] = useState(0);
@@ -711,6 +755,7 @@ function CardBrowser({
   const choices = useMemo(() => deckChoices(all), [all]);
   /** The Add Deck dialog is open. */
   const [addingDeck, setAddingDeck] = useState(false);
+  const [settingsOpen, setSettingsOpen] = useState(false);
 
   /** Rename a deck: its cards' show (`field`: the show's name, or the
    * episode's or chapter's). */
@@ -818,11 +863,22 @@ function CardBrowser({
   };
   /** Which decks to list: all, from videos (series and films), or manga. */
   const [kind, setKind] = useState<"all" | "custom" | "video" | "manga" | "music" | "visual-novels">("all");
-  // Alphabetical, like Anki's decks (numbers in order: "Vol. 2" before
-  // "Vol. 10").
+  // In study order (deckPlan.ts): the deck to study now first, so the top
+  // one is the one to tap. A show goes where its first deck in that order
+  // is; ties by name (numbers in order: "Vol. 2" before "Vol. 10").
+  const rank = new Map(planDecks(planLeaves(all)).map((deck, index) => [deck.key, index]));
+  const groupRank = (group: ShowGroup) =>
+    Math.min(
+      ...planLeaves([group]).map((deck) => rank.get(deck.key) ?? Infinity),
+      Infinity,
+    );
   const groups = (kind === "all" ? all : kind === "custom" ? all.flatMap(ownDecks) : all.filter((g) => deckKind(g) === kind))
     .slice()
-    .sort((a, b) => a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: "base" }));
+    .sort(
+      (a, b) =>
+        (groupRank(a) === groupRank(b) ? 0 : groupRank(a) < groupRank(b) ? -1 : 1) ||
+        a.title.localeCompare(b.title, undefined, { numeric: true, sensitivity: "base" }),
+    );
   /** Which way the last move went (the new level slides in from there). */
   const [direction, setDirection] = useState<"in" | "out">("in");
   const go = (next: ListPath, way: "in" | "out") => {
@@ -937,42 +993,9 @@ function CardBrowser({
     level = episode.cards.map(row);
   }
 
-  const depth = (path.show ? 1 : 0) + ("season" in path ? 1 : 0) + (path.episode ? 1 : 0);
-  return (
-    <>
-    <div className="card-browser">
-      <div className="card-browser-head">
-        {group && (
-          <button className="card-browser-back" onClick={up} aria-label="Back" data-swipe-back>
-            ‹
-          </button>
-        )}
-        <strong>{title}</strong>
-        {!group && (
-          <GlassSelect
-            className="card-browser-kind"
-            value={kind}
-            onChange={(event) => setKind(event.target.value as typeof kind)}
-            aria-label="Which decks"
-          >
-            <option value="all">All decks</option>
-            <option value="custom">My decks</option>
-            <option value="video">Video</option>
-            <option value="manga">Manga</option>
-            <option value="music">Music</option>
-            <option value="visual-novels">Visual Novels</option>
-          </GlassSelect>
-        )}
-      </div>
-      <div key={`${depth}|${path.show ?? ""}|${path.season ?? ""}|${path.episode ?? ""}`} className={`card-browser-level slide-${direction}`}>
-        {level}
-      </div>
-    </div>
-    {/* Add Deck: at the top, or inside a show or season (as a deck there). */}
-    {!study && (!group || (!group.movie && season && !episode)) && (
-      <button
-        className="add-deck-btn"
-        onClick={async () => {
+  /** Add Deck: at the top, or inside a show or season (as a deck there). */
+  const canAddDeck = !study && (!group || (!group.movie && !!season && !episode));
+  const addDeck = async () => {
           // iOS's own alert with a text field; elsewhere the page's dialog.
           let name: string | null;
           try {
@@ -1000,21 +1023,80 @@ function CardBrowser({
             return;
           }
           try {
-            await onDecksChange([...customDecks, group && season ? deckPath(group.title, season.season, trimmed) : trimmed]);
+            const path = group && season ? deckPath(group.title, season.season, trimmed) : trimmed;
+            markCreated(path);
+            await onDecksChange([...customDecks, path]);
           } catch (err) {
             onError(String(err));
           }
-        }}
-      >
+        };
+  // iPhone: the ⚙ goes in the app's top bar.
+  const [headerSlot, setHeaderSlot] = useState<HTMLElement | null>(null);
+  useEffect(() => {
+    const phone = window.matchMedia("(max-width: 760px)");
+    const find = () => setHeaderSlot(phone.matches ? document.querySelector<HTMLElement>(".mobile-header") : null);
+    find();
+    phone.addEventListener("change", find);
+    return () => phone.removeEventListener("change", find);
+  }, []);
+  const settingsButton = (
+    <button className="header-gear" onClick={() => setSettingsOpen(true)} aria-label="Settings" title="Settings">
+      <svg viewBox="0 0 24 24" aria-hidden="true">
+        <circle cx="12" cy="12" r="3.2" />
+        <path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z" />
+      </svg>
+    </button>
+  );
+  const depth = (path.show ? 1 : 0) + ("season" in path ? 1 : 0) + (path.episode ? 1 : 0);
+  return (
+    <>
+    <div className="card-browser">
+      <div className="card-browser-head">
+        {group && (
+          <button className="card-browser-back" onClick={up} aria-label="Back" data-swipe-back>
+            ‹
+          </button>
+        )}
+        <strong>{title}</strong>
+        {!group && (
+          <GlassSelect
+            className="card-browser-kind"
+            value={kind}
+            onChange={(event) => setKind(event.target.value as typeof kind)}
+            aria-label="Which decks"
+          >
+            <option value="all">All decks</option>
+            <option value="custom">My decks</option>
+            <option value="video">Video</option>
+            <option value="manga">Manga</option>
+            <option value="music">Music</option>
+            <option value="visual-novels">Visual Novels</option>
+          </GlassSelect>
+        )}
+        {!group && !headerSlot && settingsButton}
+      </div>
+      <div key={`${depth}|${path.show ?? ""}|${path.season ?? ""}|${path.episode ?? ""}`} className={`card-browser-level slide-${direction}`}>
+        {level}
+      </div>
+    </div>
+
+    {/* Add Deck: at the top, or inside a show or season (as a deck there). */}
+    {canAddDeck && (
+      <button className="add-deck-btn" onClick={() => void addDeck()}>
         <span aria-hidden="true">＋</span> Add Deck
       </button>
     )}
+    {/* iPhone: ⚙ at the right end of the app's top bar (the decks list). */}
+    {!study && !group && headerSlot && createPortal(settingsButton, headerSlot)}
+    {settingsOpen && <MiningSettings onClose={() => setSettingsOpen(false)} />}
     {addingDeck && (
       <AddDeckDialog
         taken={group && season ? season.episodes.map((e) => e.title ?? "") : all.map((g) => g.title)}
         onAdd={async (name) => {
           try {
-            await onDecksChange([...customDecks, group && season ? deckPath(group.title, season.season, name) : name]);
+            const path = group && season ? deckPath(group.title, season.season, name) : name;
+            markCreated(path);
+            await onDecksChange([...customDecks, path]);
             setAddingDeck(false);
           } catch (err) {
             onError(String(err));
@@ -1397,6 +1479,27 @@ export default function MiningPage({ onError, onBackChange }: Props) {
 
   useEffect(() => {
     loadCards();
+  }, [loadCards]);
+
+  // Review notifications booked again when the cards change (a review, a
+  // new card, a deck opened); back in Kofu, grades given in notifications
+  // applied first, then the cards reloaded.
+  const loaded = useRef(false);
+  useEffect(() => {
+    if (!loaded.current) {
+      loaded.current = cards.length > 0 || decks.length > 0;
+      return;
+    }
+    const timer = window.setTimeout(() => void syncReviewNotifications(), 1500);
+    return () => window.clearTimeout(timer);
+  }, [cards, decks]);
+  useEffect(() => {
+    const back = () => {
+      if (document.visibilityState === "visible") void syncReviewNotifications().then(loadCards);
+    };
+    void syncReviewNotifications().then(loadCards);
+    document.addEventListener("visibilitychange", back);
+    return () => document.removeEventListener("visibilitychange", back);
   }, [loadCards]);
 
   const groups = useMemo(() => groupCards(cards, decks), [cards, decks]);

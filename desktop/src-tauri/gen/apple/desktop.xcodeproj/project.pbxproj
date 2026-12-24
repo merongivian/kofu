@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		05EF1BFCB9CB0642E2E56DC0 /* NotificationContent.appex in Embed Foundation Extensions */ = {isa = PBXBuildFile; fileRef = A4DA2530C2C24F8D9FFCFCD9 /* NotificationContent.appex */; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 		1E83CCA8B23807850E085625 /* MetalKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B5A564FE39B13DCF7BBDE23A /* MetalKit.framework */; };
 		2311934966ACC82B345F2100 /* krkr2 in Resources */ = {isa = PBXBuildFile; fileRef = 096B2BD130A61872B0CF7C4A /* krkr2 */; };
 		3C15E4CA94DE0397D1762460 /* WebKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 7A2559D9FA42404B609B8ACF /* WebKit.framework */; };
@@ -14,19 +15,48 @@
 		453463D8A33F2C1835E8E179 /* LaunchScreen.storyboard in Resources */ = {isa = PBXBuildFile; fileRef = 7A35E7E59E2418667E34196C /* LaunchScreen.storyboard */; };
 		4EB31719E5BA4F1D7D05E3F5 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = 5D9B1A5350D90F61AD5C52B0 /* Assets.xcassets */; };
 		549B4609EEA1624F12DA1821 /* prompt_bridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 3A557F37E96C1EA07AFE0F1D /* prompt_bridge.m */; };
+		5FC71DA639995B3063149A44 /* notify_bridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 3A03C1EA1D6D4EB0A44BCC29 /* notify_bridge.m */; };
+		6F97556775FA71E5F7B9193E /* AVFoundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 6D39C2696605250EA55C3E2D /* AVFoundation.framework */; };
 		705ED8414B3424D71F3EE789 /* keyboard_bridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 4C7B694F1BE9830B67C83F54 /* keyboard_bridge.m */; };
 		75C353A0CFD597495977C2D2 /* status_bar_bridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 3C4770C52AF3F31EFBF3D041 /* status_bar_bridge.m */; };
+		7AB276CEF8B6A5BFD89C922F /* NotificationViewController.m in Sources */ = {isa = PBXBuildFile; fileRef = 872CF9F859571A79ECE9EB4C /* NotificationViewController.m */; };
 		7E0E52D89107A801AD87E261 /* UIKit.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = C1884EE328BA41280C18F605 /* UIKit.framework */; };
 		896EF8EF42FC1C873E11B011 /* libapp.a in Frameworks */ = {isa = PBXBuildFile; fileRef = 74836CA5EB5832243D76DD9D /* libapp.a */; };
 		918CCBABFB7A6C821AC481AF /* FFmpegKit in Frameworks */ = {isa = PBXBuildFile; productRef = E0787FF9CDE0D914FEEAB461 /* FFmpegKit */; };
 		9C6FC66F2B167A7C04BC33F4 /* CoreGraphics.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = A7C57ACD09B24C3F2EC238B5 /* CoreGraphics.framework */; };
 		A803E492E789017EFD4D2590 /* assets in Resources */ = {isa = PBXBuildFile; fileRef = B62BC3012357D04BFD6A9DF7 /* assets */; };
 		AE054C7456CE7E64E7DB79EC /* main.mm in Sources */ = {isa = PBXBuildFile; fileRef = 94E8CA94E8B2A7BC7F1B7394 /* main.mm */; };
+		B11BAF20DFCCD96C5D582AA0 /* UserNotificationsUI.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 36573CFEE32FF068EFE0408B /* UserNotificationsUI.framework */; };
 		B9BD77EC7A1A6C96E5C23B5B /* QuartzCore.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = B688B5D5355279C31E8EC1FF /* QuartzCore.framework */; };
+		C8049FC666B4B0C5EB9676A1 /* UserNotifications.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 32102CDBA227E282EE926FE7 /* UserNotifications.framework */; };
 		CA10D7B37D75EC5EE7FAEA91 /* ffmpeg_bridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 1BBFD9FE6D758EEDD87896C2 /* ffmpeg_bridge.m */; };
 		E3D28C613F45CDF4E9F23748 /* Security.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = 3F38D13C8F6223C6A627F2F0 /* Security.framework */; };
 		EDD08A2267EB3FBE98DED6AA /* download_bridge.m in Sources */ = {isa = PBXBuildFile; fileRef = 4AB1A481B7344D343B9F647C /* download_bridge.m */; };
 /* End PBXBuildFile section */
+
+/* Begin PBXContainerItemProxy section */
+		D99EC76E2AE24145BE60F003 /* PBXContainerItemProxy */ = {
+			isa = PBXContainerItemProxy;
+			containerPortal = C7D3327A9F104B7C1C0AF8A0 /* Project object */;
+			proxyType = 1;
+			remoteGlobalIDString = 059BEE86FB2F2C589F6CE471;
+			remoteInfo = NotificationContent;
+		};
+/* End PBXContainerItemProxy section */
+
+/* Begin PBXCopyFilesBuildPhase section */
+		A8A471F59C99879D9071B1F8 /* Embed Foundation Extensions */ = {
+			isa = PBXCopyFilesBuildPhase;
+			buildActionMask = 2147483647;
+			dstPath = "";
+			dstSubfolderSpec = 13;
+			files = (
+				05EF1BFCB9CB0642E2E56DC0 /* NotificationContent.appex in Embed Foundation Extensions */,
+			);
+			name = "Embed Foundation Extensions";
+			runOnlyForDeploymentPostprocessing = 0;
+		};
+/* End PBXCopyFilesBuildPhase section */
 
 /* Begin PBXFileReference section */
 		008D178D81064449D53DCB06 /* bindings.h */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.h; path = bindings.h; sourceTree = "<group>"; };
@@ -35,21 +65,28 @@
 		1BBFD9FE6D758EEDD87896C2 /* ffmpeg_bridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = ffmpeg_bridge.m; sourceTree = "<group>"; };
 		23379866EC08F8F16197A926 /* manga_reading.rs */ = {isa = PBXFileReference; path = manga_reading.rs; sourceTree = "<group>"; };
 		23E1972A7910727CF7C54324 /* Metal.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Metal.framework; path = System/Library/Frameworks/Metal.framework; sourceTree = SDKROOT; };
+		32102CDBA227E282EE926FE7 /* UserNotifications.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UserNotifications.framework; path = System/Library/Frameworks/UserNotifications.framework; sourceTree = SDKROOT; };
 		3232A2624228243131761D2F /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
+		36573CFEE32FF068EFE0408B /* UserNotificationsUI.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = UserNotificationsUI.framework; path = System/Library/Frameworks/UserNotificationsUI.framework; sourceTree = SDKROOT; };
+		3A03C1EA1D6D4EB0A44BCC29 /* notify_bridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = notify_bridge.m; sourceTree = "<group>"; };
 		3A557F37E96C1EA07AFE0F1D /* prompt_bridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = prompt_bridge.m; sourceTree = "<group>"; };
 		3C4770C52AF3F31EFBF3D041 /* status_bar_bridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = status_bar_bridge.m; sourceTree = "<group>"; };
 		3F38D13C8F6223C6A627F2F0 /* Security.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Security.framework; path = System/Library/Frameworks/Security.framework; sourceTree = SDKROOT; };
 		4AB1A481B7344D343B9F647C /* download_bridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = download_bridge.m; sourceTree = "<group>"; };
 		4C7B694F1BE9830B67C83F54 /* keyboard_bridge.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = keyboard_bridge.m; sourceTree = "<group>"; };
+		51AFC6FC7CDCC8D0A5CA8C57 /* Info.plist */ = {isa = PBXFileReference; lastKnownFileType = text.plist; path = Info.plist; sourceTree = "<group>"; };
 		555EEA3786BF4E8BE0385035 /* vn.rs */ = {isa = PBXFileReference; path = vn.rs; sourceTree = "<group>"; };
 		5D9B1A5350D90F61AD5C52B0 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		65481B087FA394D32BF00396 /* web_audio.rs */ = {isa = PBXFileReference; path = web_audio.rs; sourceTree = "<group>"; };
+		6D39C2696605250EA55C3E2D /* AVFoundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = AVFoundation.framework; path = System/Library/Frameworks/AVFoundation.framework; sourceTree = SDKROOT; };
 		74836CA5EB5832243D76DD9D /* libapp.a */ = {isa = PBXFileReference; lastKnownFileType = archive.ar; path = libapp.a; sourceTree = "<group>"; };
 		7A2559D9FA42404B609B8ACF /* WebKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = WebKit.framework; path = System/Library/Frameworks/WebKit.framework; sourceTree = SDKROOT; };
 		7A35E7E59E2418667E34196C /* LaunchScreen.storyboard */ = {isa = PBXFileReference; lastKnownFileType = file.storyboard; path = LaunchScreen.storyboard; sourceTree = "<group>"; };
+		872CF9F859571A79ECE9EB4C /* NotificationViewController.m */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.c.objc; path = NotificationViewController.m; sourceTree = "<group>"; };
 		93E9AA452B776C93B2E558EB /* desktop_iOS.app */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = wrapper.application; path = desktop_iOS.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		94E8CA94E8B2A7BC7F1B7394 /* main.mm */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.cpp.objcpp; path = main.mm; sourceTree = "<group>"; };
 		952D4EC409C47B42CE34C260 /* desktop_iOS.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = desktop_iOS.entitlements; sourceTree = "<group>"; };
+		A4DA2530C2C24F8D9FFCFCD9 /* NotificationContent.appex */ = {isa = PBXFileReference; includeInIndex = 0; lastKnownFileType = "wrapper.app-extension"; path = NotificationContent.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		A68DFAD4D17B3E284C9B980C /* manga_jobs.rs */ = {isa = PBXFileReference; path = manga_jobs.rs; sourceTree = "<group>"; };
 		A7C57ACD09B24C3F2EC238B5 /* CoreGraphics.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = CoreGraphics.framework; path = System/Library/Frameworks/CoreGraphics.framework; sourceTree = SDKROOT; };
 		B5A564FE39B13DCF7BBDE23A /* MetalKit.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = MetalKit.framework; path = System/Library/Frameworks/MetalKit.framework; sourceTree = SDKROOT; };
@@ -79,6 +116,16 @@
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		AAA97AA2E370B8F5B364D015 /* Frameworks */ = {
+			isa = PBXFrameworksBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				C8049FC666B4B0C5EB9676A1 /* UserNotifications.framework in Frameworks */,
+				B11BAF20DFCCD96C5D582AA0 /* UserNotificationsUI.framework in Frameworks */,
+				6F97556775FA71E5F7B9193E /* AVFoundation.framework in Frameworks */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXFrameworksBuildPhase section */
 
 /* Begin PBXGroup section */
@@ -89,9 +136,19 @@
 			path = Externals;
 			sourceTree = "<group>";
 		};
+		30A43A02888C816821DD2FCB /* NotificationContent */ = {
+			isa = PBXGroup;
+			children = (
+				51AFC6FC7CDCC8D0A5CA8C57 /* Info.plist */,
+				872CF9F859571A79ECE9EB4C /* NotificationViewController.m */,
+			);
+			path = NotificationContent;
+			sourceTree = "<group>";
+		};
 		37AC4316E01154E7B0B571E9 /* Frameworks */ = {
 			isa = PBXGroup;
 			children = (
+				6D39C2696605250EA55C3E2D /* AVFoundation.framework */,
 				A7C57ACD09B24C3F2EC238B5 /* CoreGraphics.framework */,
 				74836CA5EB5832243D76DD9D /* libapp.a */,
 				23E1972A7910727CF7C54324 /* Metal.framework */,
@@ -99,6 +156,8 @@
 				B688B5D5355279C31E8EC1FF /* QuartzCore.framework */,
 				3F38D13C8F6223C6A627F2F0 /* Security.framework */,
 				C1884EE328BA41280C18F605 /* UIKit.framework */,
+				32102CDBA227E282EE926FE7 /* UserNotifications.framework */,
+				36573CFEE32FF068EFE0408B /* UserNotificationsUI.framework */,
 				7A2559D9FA42404B609B8ACF /* WebKit.framework */,
 			);
 			name = Frameworks;
@@ -150,6 +209,7 @@
 			isa = PBXGroup;
 			children = (
 				93E9AA452B776C93B2E558EB /* desktop_iOS.app */,
+				A4DA2530C2C24F8D9FFCFCD9 /* NotificationContent.appex */,
 			);
 			name = Products;
 			sourceTree = "<group>";
@@ -163,6 +223,7 @@
 				7A35E7E59E2418667E34196C /* LaunchScreen.storyboard */,
 				85D78550EE8411A7A8FB55EA /* desktop_iOS */,
 				1932459B89178EA383CD968A /* Externals */,
+				30A43A02888C816821DD2FCB /* NotificationContent */,
 				54135A990838018DAC461EAA /* Sources */,
 				B1A9BBC1AE544095187300B1 /* src */,
 				37AC4316E01154E7B0B571E9 /* Frameworks */,
@@ -177,6 +238,7 @@
 				1BBFD9FE6D758EEDD87896C2 /* ffmpeg_bridge.m */,
 				4C7B694F1BE9830B67C83F54 /* keyboard_bridge.m */,
 				94E8CA94E8B2A7BC7F1B7394 /* main.mm */,
+				3A03C1EA1D6D4EB0A44BCC29 /* notify_bridge.m */,
 				3A557F37E96C1EA07AFE0F1D /* prompt_bridge.m */,
 				3C4770C52AF3F31EFBF3D041 /* status_bar_bridge.m */,
 				609601DF1C93CF5931ED567F /* bindings */,
@@ -184,23 +246,41 @@
 			path = desktop;
 			sourceTree = "<group>";
 		};
-		"TEMP_B1F26C28-03A0-4ADF-B652-64AD0426EC48" /* arm64 */ = {
-			isa = PBXGroup;
-			children = (
-			);
-			path = arm64;
-			sourceTree = "<group>";
-		};
-		"TEMP_DBC3A457-A217-4CBB-8019-3F76352E40AC" /* x86_64 */ = {
+		"TEMP_2614DFB1-FA9D-4A28-9728-2EDA04C2DF86" /* x86_64 */ = {
 			isa = PBXGroup;
 			children = (
 			);
 			path = x86_64;
 			sourceTree = "<group>";
 		};
+		"TEMP_CE476BD6-6457-43CD-881B-B96D06FC7C5B" /* arm64 */ = {
+			isa = PBXGroup;
+			children = (
+			);
+			path = arm64;
+			sourceTree = "<group>";
+		};
 /* End PBXGroup section */
 
 /* Begin PBXNativeTarget section */
+		059BEE86FB2F2C589F6CE471 /* NotificationContent */ = {
+			isa = PBXNativeTarget;
+			buildConfigurationList = 4BE7AA3DC9310953AB9220D2 /* Build configuration list for PBXNativeTarget "NotificationContent" */;
+			buildPhases = (
+				D71B325E332884E3F1144F3D /* Sources */,
+				AAA97AA2E370B8F5B364D015 /* Frameworks */,
+			);
+			buildRules = (
+			);
+			dependencies = (
+			);
+			name = NotificationContent;
+			packageProductDependencies = (
+			);
+			productName = NotificationContent;
+			productReference = A4DA2530C2C24F8D9FFCFCD9 /* NotificationContent.appex */;
+			productType = "com.apple.product-type.app-extension";
+		};
 		E00BC70545A075F4DB9E884E /* desktop_iOS */ = {
 			isa = PBXNativeTarget;
 			buildConfigurationList = 0DC0B005B0E74E5C6B2BCDAD /* Build configuration list for PBXNativeTarget "desktop_iOS" */;
@@ -209,10 +289,12 @@
 				8F89C6E351EAB27521F8F05F /* Sources */,
 				B64B01DF431F1EF487E8B76F /* Resources */,
 				9483EBEA59915E4DC6B20D7B /* Frameworks */,
+				A8A471F59C99879D9071B1F8 /* Embed Foundation Extensions */,
 			);
 			buildRules = (
 			);
 			dependencies = (
+				4A20A05B917553F3EBFE9A70 /* PBXTargetDependency */,
 			);
 			name = desktop_iOS;
 			packageProductDependencies = (
@@ -231,6 +313,10 @@
 				BuildIndependentTargetsInParallel = YES;
 				LastUpgradeCheck = 1600;
 				TargetAttributes = {
+					059BEE86FB2F2C589F6CE471 = {
+						DevelopmentTeam = 2D7H7BJQ2H;
+						ProvisioningStyle = Automatic;
+					};
 					E00BC70545A075F4DB9E884E = {
 						DevelopmentTeam = 2D7H7BJQ2H;
 						ProvisioningStyle = Automatic;
@@ -255,6 +341,7 @@
 			projectRoot = "";
 			targets = (
 				E00BC70545A075F4DB9E884E /* desktop_iOS */,
+				059BEE86FB2F2C589F6CE471 /* NotificationContent */,
 			);
 		};
 /* End PBXProject section */
@@ -306,12 +393,29 @@
 				CA10D7B37D75EC5EE7FAEA91 /* ffmpeg_bridge.m in Sources */,
 				705ED8414B3424D71F3EE789 /* keyboard_bridge.m in Sources */,
 				AE054C7456CE7E64E7DB79EC /* main.mm in Sources */,
+				5FC71DA639995B3063149A44 /* notify_bridge.m in Sources */,
 				549B4609EEA1624F12DA1821 /* prompt_bridge.m in Sources */,
 				75C353A0CFD597495977C2D2 /* status_bar_bridge.m in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
+		D71B325E332884E3F1144F3D /* Sources */ = {
+			isa = PBXSourcesBuildPhase;
+			buildActionMask = 2147483647;
+			files = (
+				7AB276CEF8B6A5BFD89C922F /* NotificationViewController.m in Sources */,
+			);
+			runOnlyForDeploymentPostprocessing = 0;
+		};
 /* End PBXSourcesBuildPhase section */
+
+/* Begin PBXTargetDependency section */
+		4A20A05B917553F3EBFE9A70 /* PBXTargetDependency */ = {
+			isa = PBXTargetDependency;
+			target = 059BEE86FB2F2C589F6CE471 /* NotificationContent */;
+			targetProxy = D99EC76E2AE24145BE60F003 /* PBXContainerItemProxy */;
+		};
+/* End PBXTargetDependency section */
 
 /* Begin XCBuildConfiguration section */
 		2A0432AE9EC6018B075ED3E7 /* release */ = {
@@ -369,6 +473,52 @@
 				SWIFT_VERSION = 5.0;
 			};
 			name = release;
+		};
+		47E47A034663559E909A616D /* release */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = (
+					arm64,
+				);
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 2D7H7BJQ2H;
+				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
+				INFOPLIST_FILE = NotificationContent/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.kotoba.player.NotificationContent;
+				PRODUCT_NAME = NotificationContent;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = release;
+		};
+		4D234E396C049DCE54B22D16 /* debug */ = {
+			isa = XCBuildConfiguration;
+			buildSettings = {
+				ARCHS = (
+					arm64,
+				);
+				CODE_SIGN_STYLE = Automatic;
+				DEVELOPMENT_TEAM = 2D7H7BJQ2H;
+				"EXCLUDED_ARCHS[sdk=iphoneos*]" = x86_64;
+				INFOPLIST_FILE = NotificationContent/Info.plist;
+				IPHONEOS_DEPLOYMENT_TARGET = 18.0;
+				LD_RUNPATH_SEARCH_PATHS = (
+					"$(inherited)",
+					"@executable_path/Frameworks",
+					"@executable_path/../../Frameworks",
+				);
+				PRODUCT_BUNDLE_IDENTIFIER = com.kotoba.player.NotificationContent;
+				PRODUCT_NAME = NotificationContent;
+				SDKROOT = iphoneos;
+				TARGETED_DEVICE_FAMILY = "1,2";
+			};
+			name = debug;
 		};
 		55858F9CB9B73CD638CA2F72 /* debug */ = {
 			isa = XCBuildConfiguration;
@@ -518,6 +668,15 @@
 			buildConfigurations = (
 				55858F9CB9B73CD638CA2F72 /* debug */,
 				2A0432AE9EC6018B075ED3E7 /* release */,
+			);
+			defaultConfigurationIsVisible = 0;
+			defaultConfigurationName = debug;
+		};
+		4BE7AA3DC9310953AB9220D2 /* Build configuration list for PBXNativeTarget "NotificationContent" */ = {
+			isa = XCConfigurationList;
+			buildConfigurations = (
+				4D234E396C049DCE54B22D16 /* debug */,
+				47E47A034663559E909A616D /* release */,
 			);
 			defaultConfigurationIsVisible = 0;
 			defaultConfigurationName = debug;
