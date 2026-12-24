@@ -435,6 +435,14 @@ export function StudyDeck({
         <div className="study-stage">
           <p className="muted">Loading…</p>
         </div>
+      ) : cards.length === 0 ? (
+        <div className="study-stage study-done">
+          <div className="study-done-mark">▢</div>
+          <h2>No cards</h2>
+          <button className="play" onClick={onBack}>
+            Back to decks
+          </button>
+        </div>
       ) : !current || !view ? (
         <div className="study-stage study-done">
           <div className="study-done-mark">✓</div>

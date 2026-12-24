@@ -99,6 +99,13 @@ export default function MangaSources({ onError, onNotice }: Props) {
 
       {lists === null && <p className="muted">Loading sources…</p>}
 
+      {lists !== null && shown.length === 0 && orphans.length === 0 && (
+        <div className="empty empty-list">
+            <div className="empty-mark">本</div>
+            <h3>No sources</h3>
+          </div>
+      )}
+
       {(shown.length > 0 || orphans.length > 0) && (
         <div className="manga-source-grid">
           {shown.map((source) => {

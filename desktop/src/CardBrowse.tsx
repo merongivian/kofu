@@ -176,7 +176,12 @@ export default function CardBrowse({
       </div>
 
       <div className="browse-list">
-        {sorted.length === 0 && <p className="muted browse-empty">No cards in this deck yet.</p>}
+        {sorted.length === 0 && (
+          <div className="empty empty-list">
+            <div className="empty-mark">▢</div>
+            <h3>No cards</h3>
+          </div>
+        )}
         {sorted.map((card) => {
           const view = toView(card);
           const back = view.meaning || view.back || view.translation || (card.word ? null : view.sentence);

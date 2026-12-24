@@ -993,6 +993,18 @@ function CardBrowser({
     level = episode.cards.map(row);
   }
 
+  // Nothing at this level: say so (a filter with no decks too).
+  if (Array.isArray(level) && level.length === 0) {
+    const cardsLevel = !!group && (group.movie || !!episode);
+    const what = { all: "", custom: "", video: "video ", manga: "manga ", music: "music ", "visual-novels": "visual novel " }[kind];
+    level = (
+      <div className="empty empty-list">
+        <div className="empty-mark">{cardsLevel ? "▢" : "✎"}</div>
+        <h3>{cardsLevel ? "No cards" : group ? "No decks" : `No ${what}decks`}</h3>
+      </div>
+    );
+  }
+
   /** Add Deck: at the top, or inside a show or season (as a deck there). */
   const canAddDeck = !study && (!group || (!group.movie && !!season && !episode));
   const addDeck = async () => {
@@ -1538,16 +1550,6 @@ export default function MiningPage({ onError, onBackChange }: Props) {
       </div>
 
       <section className="mined-list">
-        {cards.length === 0 && decks.length === 0 && (
-          <div className="empty">
-            <div className="empty-mark">✎</div>
-            <h3>No cards yet</h3>
-            <p>
-              Play something with Japanese subtitles, pause on a line you want, and press{" "}
-              <kbd>B</kbd> in the player.
-            </p>
-          </div>
-        )}
         {/* Always: Add Deck is on it (the first deck too). */}
         {(
           <CardBrowser

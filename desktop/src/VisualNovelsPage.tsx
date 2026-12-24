@@ -685,7 +685,10 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
           ))}
         </section>
       ) : shown.length === 0 ? (
-        <p className="muted">{tab === "library" ? "No games yet." : "Nothing matches."}</p>
+        <div className="empty empty-list">
+            <div className="empty-mark">{tab === "library" ? "語" : "⌕"}</div>
+            <h3>{tab === "library" ? "No games" : "Nothing found"}</h3>
+          </div>
       ) : (
         <section className="poster-grid">
           {shown.map((title) => (

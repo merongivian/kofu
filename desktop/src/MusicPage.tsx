@@ -590,7 +590,12 @@ export default function MusicPage({ onError, hidden = false, onShow, onBackChang
                   />
                 </div>
               )}
-              {found.artists.length + found.albums.length + found.tracks.length === 0 && <p className="muted">Nothing found.</p>}
+              {found.artists.length + found.albums.length + found.tracks.length === 0 && (
+                <div className="empty empty-list">
+            <div className="empty-mark">⌕</div>
+            <h3>Nothing found</h3>
+          </div>
+              )}
             </>
           )}
         </div>
@@ -942,6 +947,14 @@ function TrackList({
   numbered?: boolean;
   playingId: number | null;
 }) {
+  if (tracks.length === 0) {
+    return (
+      <div className="empty empty-list">
+            <div className="empty-mark">♪</div>
+            <h3>No songs</h3>
+          </div>
+    );
+  }
   return (
     <ol className="music-songs">
       {tracks.map((track, index) => (

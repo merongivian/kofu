@@ -9789,3 +9789,18 @@ kbd {
 .mining-settings .card-editor-save {
   visibility: hidden;
 }
+
+/* "No decks", "No cards", "No songs"…: a list with nothing in it. */
+.empty.empty-list {
+  cursor: default;
+  padding: 40px 24px;
+}
+
+.empty.empty-list:hover {
+  border-color: #232b3c;
+  background: none;
+}
+
+.empty.empty-list h3 {
+  margin: 0;
+}
