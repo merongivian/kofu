@@ -1461,6 +1461,34 @@ export default function App() {
     invoke("streaming_open", { url }).catch((err) => setError(String(err)));
   };
 
+  // A review notification tapped: Mining, studying its card. Asked on open
+  // and back in Kofu, and once more a moment later (iOS may tell Kofu of the
+  // tap just after the app is back).
+  const [openCard, setOpenCard] = useState<{ id: string; n: number } | null>(null);
+  useEffect(() => {
+    const take = () =>
+      invoke<string | null>("take_notification_open")
+        .then((id) => {
+          if (!id) return;
+          setSection("mining");
+          setOpenCard({ id, n: Date.now() });
+        })
+        .catch(() => {});
+    let later = 0;
+    const back = () => {
+      if (document.visibilityState !== "visible") return;
+      void take();
+      window.clearTimeout(later);
+      later = window.setTimeout(take, 800);
+    };
+    back();
+    document.addEventListener("visibilitychange", back);
+    return () => {
+      window.clearTimeout(later);
+      document.removeEventListener("visibilitychange", back);
+    };
+  }, []);
+
   // Grades given in review notifications applied, and the notifications
   // booked again, on open and back in Kofu (Mining may not be on screen).
   useEffect(() => {
@@ -1894,7 +1922,7 @@ export default function App() {
           />
         )}
         {section === "visual-novels" && <VisualNovelsPage onError={setError} onNotice={setNotice} onBackChange={onVisualNovelsBack} />}
-        {section === "mining" && <MiningPage onError={setError} onBackChange={onMiningBack} />}
+        {section === "mining" && <MiningPage onError={setError} onBackChange={onMiningBack} openCard={openCard} />}
 
         {section === "settings" && <SettingsPage onError={setError} onNotice={setNotice} />}
       </main>

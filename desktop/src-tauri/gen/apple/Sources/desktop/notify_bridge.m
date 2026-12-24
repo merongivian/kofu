@@ -12,6 +12,8 @@ static NSString *const KofuPrefix = @"kofu-review-";
 static NSString *const KofuCategory = @"KOFU_REVIEW";
 
 static NSString *const KofuGradesKey = @"kofu.notificationGrades";
+/// The card of the review notification last tapped, for the app to open.
+static NSString *const KofuOpenKey = @"kofu.notificationOpen";
 
 @interface KofuNotifyDelegate : NSObject <UNUserNotificationCenterDelegate>
 @end
@@ -31,6 +33,10 @@ static NSString *const KofuGradesKey = @"kofu.notificationGrades";
              withCompletionHandler:(void (^)(void))completion {
     NSString *action = response.actionIdentifier;
     NSString *card = response.notification.request.content.userInfo[@"card"];
+    // Tapped: the app opens; it shows this card (`take_notification_open`).
+    if ([action isEqualToString:UNNotificationDefaultActionIdentifier] && card.length) {
+        [NSUserDefaults.standardUserDefaults setObject:card forKey:KofuOpenKey];
+    }
     if ([action hasPrefix:@"kofu.grade."] && card.length) {
         NSInteger rating = [[action substringFromIndex:@"kofu.grade.".length] integerValue];
         NSDictionary *grade = @{
@@ -153,6 +159,14 @@ char *kotoba_take_notification_grades(void) {
     NSData *json = [NSJSONSerialization dataWithJSONObject:kept options:0 error:nil];
     NSString *text = json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : @"[]";
     return strdup(text.UTF8String);
+}
+
+/// The card of the notification tapped (and forget it), or "" for none.
+char *kotoba_take_notification_open(void) {
+    NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+    NSString *card = [defaults stringForKey:KofuOpenKey] ?: @"";
+    [defaults removeObjectForKey:KofuOpenKey];
+    return strdup(card.UTF8String);
 }
 
 /// Whether Kofu may notify: `done(0)` not asked yet, 1 allowed, 2 blocked

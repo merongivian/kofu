@@ -267,6 +267,7 @@ export function StudyDeck({
   onBrowse,
   onBack,
   onError,
+  first,
 }: {
   title: string;
   cards: StudyCardView[];
@@ -282,6 +283,8 @@ export function StudyDeck({
   onBrowse?: () => void;
   onBack: () => void;
   onError: (message: string) => void;
+  /** A card to show first (its review notification was tapped), due or not. */
+  first?: string;
 }) {
   const [scheduler, setScheduler] = useState<Scheduler | null>(null);
   const [queue, setQueue] = useState<FsrsCard[] | null>(null);
@@ -303,8 +306,14 @@ export function StudyDeck({
           .filter((card) => card.state !== 0 && card.dueAt.getTime() <= now.getTime())
           .sort((a, b) => a.dueAt.getTime() - b.dueAt.getTime());
         const fresh = built.filter((card) => card.state === 0);
+        const queued = [...due, ...fresh];
+        if (first) {
+          const at = queued.findIndex((card) => String(card.cardId) === first);
+          const card = at >= 0 ? queued.splice(at, 1)[0] : built.find((card) => String(card.cardId) === first);
+          if (card) queued.unshift(card);
+        }
         setScheduler(created);
-        setQueue([...due, ...fresh]);
+        setQueue(queued);
       })
       .catch((err) => onError(String(err)));
     return () => {

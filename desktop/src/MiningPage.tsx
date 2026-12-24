@@ -301,6 +301,31 @@ function choiceKey(groups: ShowGroup[], path: ListPath): string {
 }
 
 /** The cards of the deck at `path` now (a film's or hand-made deck's, or an episode's). */
+/** The notification tap last opened (kept across visits to Mining, so going
+ * back there doesn't open the card again). */
+let openedCardTap = 0;
+
+/** Where a card's deck is in the list, and its title (as the study screen
+ * shows it when the deck is opened by hand). */
+function deckOfCard(groups: ShowGroup[], id: string): { title: string; path: ListPath } | null {
+  for (const group of groups) {
+    const show = showKey(group);
+    if (group.movie) {
+      if (group.cards.some((card) => card.id === id)) return { title: group.title, path: { show } };
+      continue;
+    }
+    const manySeasons = group.seasons.length > 1;
+    for (const season of group.seasons)
+      for (const episode of season.episodes)
+        if (episode.cards.some((card) => card.id === id))
+          return {
+            title: `${group.title} · ${episodeLabel(season.season, episode)}`,
+            path: { show, ...(manySeasons ? { season: season.season } : {}), episode: episode.key },
+          };
+  }
+  return null;
+}
+
 function cardsAt(groups: ShowGroup[], path: ListPath): MinedCard[] {
   const group = groups.find((g) => showKey(g) === path.show);
   if (!group) return [];
@@ -436,6 +461,8 @@ type Props = {
   /** While studying a deck (the app hides its top-left button: the study
    * screen's own ‹ is in that spot). */
   onBackChange?: (back: (() => void) | null) => void;
+  /** A review notification was tapped: open its card. */
+  openCard?: { id: string; n: number } | null;
 };
 
 function formatTime(seconds?: number | null): string {
@@ -717,6 +744,7 @@ function CardBrowser({
   onChanged,
   onError,
   onBackChange,
+  openCard,
 }: {
   groups: ShowGroup[];
   row: (card: MinedCard) => React.ReactNode;
@@ -727,13 +755,26 @@ function CardBrowser({
   /** A deck was renamed or deleted: the cards again. */
   onChanged: () => Promise<void>;
   onError: (message: string) => void;
+  /** A review notification was tapped: study its card's deck, that card
+   * first (`n` tells two taps on the same card apart). */
+  openCard?: { id: string; n: number } | null;
 }) {
   const [path, setPath] = useState<ListPath>({});
   /** The deck row swiped open (its actions showing): one at a time. */
   const [swiped, setSwiped] = useState<string | null>(null);
   /** The deck being studied, full screen: where it is (its cards are read
    * from there, so added and edited cards show). */
-  const [study, setStudy] = useState<{ title: string; path: ListPath } | null>(null);
+  const [study, setStudy] = useState<{ title: string; path: ListPath; first?: string } | null>(null);
+  useEffect(() => {
+    if (!openCard || openCard.n === openedCardTap || all.length === 0) return;
+    openedCardTap = openCard.n;
+    const found = deckOfCard(all, openCard.id);
+    if (!found) return;
+    const parent: ListPath = found.path.episode ? { ...found.path, episode: undefined } : {};
+    setPath(parent);
+    setStudy({ ...found, first: openCard.id });
+    setStudyRun((run) => run + 1);
+  }, [openCard, all]);
   /** Study a deck's cards; `path` is where they are. */
   const startStudy = (_cards: MinedCard[], name: string, path: ListPath) => {
     // Opened by hand: the deck studied now (first in the list, and the
@@ -1124,6 +1165,7 @@ function CardBrowser({
         // left a stray copy of the study screen over the page.)
         key={`study-${studyRun}`}
         title={study.title}
+        first={study.first}
         cards={studyCards.map(studyView)}
         onGrade={(id, rating, review) => {
           invoke("set_mined_review", { id, rating, review }).catch((err) => onError(String(err)));
@@ -1461,7 +1503,7 @@ function BrowserRow({
   );
 }
 
-export default function MiningPage({ onError, onBackChange }: Props) {
+export default function MiningPage({ onError, onBackChange, openCard }: Props) {
   const [cards, setCards] = useState<MinedCard[]>([]);
   /** Which kinds of dictionaries are installed, to say what cards will lack. */
   const [coverage, setCoverage] = useState<Coverage | null>(null);
@@ -1574,6 +1616,7 @@ export default function MiningPage({ onError, onBackChange }: Props) {
             )}
             onChanged={loadCards}
             onError={onError}
+            openCard={openCard}
           />
         )}
       </section>

@@ -3084,6 +3084,23 @@ async fn take_notification_grades() -> Result<Vec<NotificationGrade>, String> {
     Ok(Vec::new())
 }
 
+/// The card of the review notification tapped to open Kofu (taken once).
+#[tauri::command]
+async fn take_notification_open() -> Result<Option<String>, String> {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe extern "C" {
+            fn kotoba_take_notification_open() -> *mut std::ffi::c_char;
+        }
+        let raw = unsafe { kotoba_take_notification_open() };
+        let card = unsafe { std::ffi::CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+        unsafe { libc_free(raw.cast()) };
+        return Ok(Some(card).filter(|card| !card.is_empty()));
+    }
+    #[cfg(not(target_os = "ios"))]
+    Ok(None)
+}
+
 #[tauri::command]
 async fn text_prompt(
     title: String,
@@ -4296,6 +4313,7 @@ pub fn run() {
             text_prompt,
             schedule_review_notifications,
             take_notification_grades,
+            take_notification_open,
             notify_permission,
             open_notification_settings,
             sync_status,
