@@ -32,3 +32,7 @@ Every device then has the same decks and cards: study or add cards on one, and t
 ## Built with
 
 Kofu plays visual novels with forks of [KrKr2](https://github.com/merongivian/krkr2) (KiriKiri) and [OnscripterYuri](https://github.com/merongivian/OnscripterYuri) (NScripter), adapted to run inside the app on iOS.
+
+## License
+
+Kofu is free software under the GNU General Public License v3.0 or later (see [LICENSE](LICENSE)).
