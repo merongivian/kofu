@@ -12,6 +12,10 @@ import { gradeAt, type ReviewState } from "./StudyMode";
 import { planDecks } from "./deckPlan";
 import { groupCards, planLeaves, type MinedCard } from "./MiningPage";
 
+/** Notifications are for the iPhone only (the one in your pocket); iPad
+ * and Mac don't send them. */
+export const NOTIFY_DEVICE = /iPhone/.test(navigator.userAgent);
+
 export type NotifySettings = {
   enabled: boolean;
   /** Minutes between two cards. */
@@ -126,6 +130,7 @@ export function syncReviewNotifications(): Promise<void> {
     try {
       await applyNotificationGrades();
       const settings = notifySettings();
+      if (!NOTIFY_DEVICE) return;
       if (!settings.enabled) {
         await invoke("schedule_review_notifications", { items: [] });
         return;

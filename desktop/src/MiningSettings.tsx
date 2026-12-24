@@ -1,8 +1,20 @@
 import { invoke } from "@tauri-apps/api/core";
 import { useEffect, useState } from "react";
-import type { MinedCard } from "./MiningPage";
+import { confirm } from "@tauri-apps/plugin-dialog";
 import GlassSelect from "./GlassSelect";
-import { currentDeck, deckName, notifySettings, saveNotifySettings, syncReviewNotifications, type NotifySettings } from "./reviewNotifications";
+import {
+  clearSyncError,
+  lastError,
+  syncCards,
+  type SyncStatus,
+} from "./cardSync";
+import {
+  NOTIFY_DEVICE,
+  notifySettings,
+  saveNotifySettings,
+  syncReviewNotifications,
+  type NotifySettings,
+} from "./reviewNotifications";
 
 const INTERVALS = [
   { minutes: 15, label: "15 minutes" },
@@ -14,15 +26,82 @@ const INTERVALS = [
 /** ⚙ on the decks list: settings for all of mining (review notifications
  * for now). iPhone: a page (‹ or swipe back); iPad: a modal. Changes apply
  * at once, as in iOS's Settings. */
-export default function MiningSettings({ onClose }: { onClose: () => void }) {
-  const [settings, setSettings] = useState<NotifySettings>(notifySettings);
-  /** The deck notifications come from (the first in the decks list). */
-  const [deck, setDeck] = useState<string | null>(null);
-  useEffect(() => {
-    Promise.all([invoke<MinedCard[]>("list_mined_cards"), invoke<string[]>("list_mined_decks")])
-      .then(([cards, decks]) => setDeck(deckName(currentDeck(cards, decks)[0])))
+/** "Just now", "5 min ago", "Yesterday 14:02"… */
+function ago(seconds: number): string {
+  const minutes = Math.round((Date.now() / 1000 - seconds) / 60);
+  if (minutes < 1) return "Just now";
+  if (minutes < 60) return `${minutes} min ago`;
+  const date = new Date(seconds * 1000);
+  const time = date.toLocaleTimeString([], {
+    hour: "2-digit",
+    minute: "2-digit",
+  });
+  const today = new Date();
+  if (date.toDateString() === today.toDateString()) return time;
+  return `${date.toLocaleDateString([], { month: "short", day: "numeric" })} ${time}`;
+}
+
+export default function MiningSettings({
+  onClose,
+  onSynced,
+}: {
+  onClose: () => void;
+  onSynced: () => void;
+}) {
+  // Sync: the folder shared with the other devices.
+  const [sync, setSync] = useState<SyncStatus | null>(null);
+  const [syncing, setSyncing] = useState(false);
+  const [syncError, setSyncError] = useState<string | null>(lastError);
+  const loadSync = () =>
+    invoke<SyncStatus>("sync_status")
+      .then(setSync)
       .catch(() => {});
+  useEffect(() => {
+    void loadSync();
   }, []);
+  const syncNow = async () => {
+    setSyncing(true);
+    clearSyncError();
+    await syncCards();
+    setSyncError(lastError);
+    setSyncing(false);
+    await loadSync();
+    onSynced();
+  };
+  const chooseFolder = async () => {
+    try {
+      const name = await invoke<string | null>("sync_choose_folder");
+      if (name) {
+        await loadSync();
+        await syncNow();
+      }
+    } catch (err) {
+      setSyncError(String(err));
+    }
+  };
+  const stopSync = async () => {
+    await invoke("sync_stop").catch(() => {});
+    setSyncError(null);
+    await loadSync();
+  };
+
+  const [settings, setSettings] = useState<NotifySettings>(notifySettings);
+  /** Turned on: iOS asks the first time; after "Don't Allow" it never asks
+   * again, so Settings is offered instead. */
+  const toggle = async (on: boolean) => {
+    if (!on) return change({ enabled: false });
+    const permission = await invoke<string>("notify_permission").catch(() => "unknown");
+    if (permission === "blocked") {
+      const open = await confirm("Notifications are turned off for Kofu. You can turn them on in Settings.", {
+        title: "Notifications Off",
+        okLabel: "Open Settings",
+        cancelLabel: "Cancel",
+      }).catch(() => false);
+      if (open) await invoke("open_notification_settings").catch(() => {});
+      return;
+    }
+    change({ enabled: true });
+  };
   const change = (next: Partial<NotifySettings>) => {
     const merged = { ...settings, ...next };
     setSettings(merged);
@@ -31,10 +110,23 @@ export default function MiningSettings({ onClose }: { onClose: () => void }) {
     void syncReviewNotifications().then(() => setSettings(notifySettings()));
   };
   return (
-    <div className="card-editor-layer" onClick={(event) => event.target === event.currentTarget && onClose()}>
-      <div className="card-editor mining-settings" role="dialog" aria-modal="true" aria-label="Mining settings">
+    <div
+      className="card-editor-layer"
+      onClick={(event) => event.target === event.currentTarget && onClose()}
+    >
+      <div
+        className="card-editor mining-settings"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Mining settings"
+      >
         <header className="card-editor-head">
-          <button className="study-back card-editor-back" onClick={onClose} aria-label="Back" data-swipe-back>
+          <button
+            className="study-back card-editor-back"
+            onClick={onClose}
+            aria-label="Back"
+            data-swipe-back
+          >
             <span className="card-editor-chevron" aria-hidden="true">
               ‹
             </span>
@@ -44,61 +136,115 @@ export default function MiningSettings({ onClose }: { onClose: () => void }) {
           <span className="card-editor-save" aria-hidden="true" />
         </header>
         <div className="card-editor-body">
-          <h3 className="form-heading">Review notifications</h3>
+          <h3 className="form-heading">Sync</h3>
+          <p className="form-note">
+            To share your cards between devices, tap Folder on each one and pick iCloud Drive. Kofu keeps them
+            in a Kofu folder there. iOS asks once per device.
+          </p>
           <section className="form-group">
-            <label className="form-row">
-              <span>Notifications</span>
-              <span className="switch">
-                <input
-                  type="checkbox"
-                  checked={settings.enabled}
-                  onChange={(event) => change({ enabled: event.target.checked })}
-                />
-                <span />
+            <button
+              className="form-row form-button"
+              onClick={() => void chooseFolder()}
+            >
+              <span>Folder</span>
+              <span className="form-value">
+                {sync?.folder ? sync.folder : "Choose…"}
               </span>
-            </label>
-            {settings.enabled && (
+            </button>
+            {sync?.folder && (
               <>
+                <button
+                  className="form-row form-button"
+                  disabled={syncing}
+                  onClick={() => void syncNow()}
+                >
+                  <span>Sync Now</span>
+                  <span className="form-value">
+                    {syncing ? "Syncing…" : sync.last ? ago(sync.last) : ""}
+                  </span>
+                </button>
                 <div className="form-row">
-                  <span>Every</span>
-                  <GlassSelect
-                    className="form-select"
-                    value={String(settings.interval)}
-                    aria-label="Every"
-                    onChange={(event) => change({ interval: Number(event.target.value) })}
-                  >
-                    {INTERVALS.map((item) => (
-                      <option key={item.minutes} value={item.minutes}>
-                        {item.label}
-                      </option>
-                    ))}
-                  </GlassSelect>
-                </div>
-                <label className="form-row">
-                  <span>From</span>
-                  <input
-                    className="form-time"
-                    type="time"
-                    value={settings.from}
-                    onChange={(event) => event.target.value && change({ from: event.target.value })}
-                  />
-                </label>
-                <label className="form-row">
-                  <span>Until</span>
-                  <input
-                    className="form-time"
-                    type="time"
-                    value={settings.until}
-                    onChange={(event) => event.target.value && change({ until: event.target.value })}
-                  />
-                </label>
-                <div className="form-row">
-                  <span>Deck</span>
-                  <span className="form-value">{deck ?? "None"}</span>
+                  <span>This device</span>
+                  <span className="form-value">{sync.device}</span>
                 </div>
               </>
             )}
+            {syncError && <p className="form-error">{syncError}</p>}
           </section>
+          {sync?.folder && (
+            <section className="form-group">
+              <button
+                className="form-row form-button danger"
+                onClick={() => void stopSync()}
+              >
+                <span>Stop Syncing</span>
+              </button>
+            </section>
+          )}
+
+          {NOTIFY_DEVICE && (
+            <>
+              <h3 className="form-heading">Review notifications</h3>
+              <section className="form-group">
+                <label className="form-row">
+                  <span>Notifications</span>
+                  <span className="switch">
+                    <input
+                      type="checkbox"
+                      checked={settings.enabled}
+                      onChange={(event) => void toggle(event.target.checked)}
+                    />
+                    <span />
+                  </span>
+                </label>
+                {settings.enabled && (
+                  <>
+                    <div className="form-row">
+                      <span>Every</span>
+                      <GlassSelect
+                        className="form-select"
+                        value={String(settings.interval)}
+                        aria-label="Every"
+                        onChange={(event) =>
+                          change({ interval: Number(event.target.value) })
+                        }
+                      >
+                        {INTERVALS.map((item) => (
+                          <option key={item.minutes} value={item.minutes}>
+                            {item.label}
+                          </option>
+                        ))}
+                      </GlassSelect>
+                    </div>
+                    <label className="form-row">
+                      <span>From</span>
+                      <input
+                        className="form-time"
+                        type="time"
+                        value={settings.from}
+                        onChange={(event) =>
+                          event.target.value &&
+                          change({ from: event.target.value })
+                        }
+                      />
+                    </label>
+                    <label className="form-row">
+                      <span>Until</span>
+                      <input
+                        className="form-time"
+                        type="time"
+                        value={settings.until}
+                        onChange={(event) =>
+                          event.target.value &&
+                          change({ until: event.target.value })
+                        }
+                      />
+                    </label>
+                  </>
+                )}
+              </section>
+            </>
+          )}
         </div>
       </div>
     </div>

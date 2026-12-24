@@ -1,10 +1,9 @@
 // Review notifications (desktop/src/reviewNotifications.ts): each shows a
 // card's front; long-pressed, NotificationContent shows its back and the
 // grades. A grade answered there reaches the app here (launched in the
-// background if it isn't running) and is kept in
-// Application Support/com.kotoba.player/mining/notification-grades.jsonl,
-// for the page to fold into the study schedule (lib.rs,
-// `take_notification_grades`).
+// background if it isn't running) and is kept in the app's defaults (any
+// bundle id: a sideloaded copy is re-signed under another), for the page to
+// fold into the study schedule (lib.rs, `take_notification_grades`).
 
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
@@ -12,13 +11,7 @@
 static NSString *const KofuPrefix = @"kofu-review-";
 static NSString *const KofuCategory = @"KOFU_REVIEW";
 
-static NSString *KofuGradesPath(void) {
-    NSURL *support = [NSFileManager.defaultManager URLsForDirectory:NSApplicationSupportDirectory
-                                                          inDomains:NSUserDomainMask].firstObject;
-    NSURL *dir = [[support URLByAppendingPathComponent:@"com.kotoba.player"] URLByAppendingPathComponent:@"mining"];
-    [NSFileManager.defaultManager createDirectoryAtURL:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    return [dir URLByAppendingPathComponent:@"notification-grades.jsonl"].path;
-}
+static NSString *const KofuGradesKey = @"kofu.notificationGrades";
 
 @interface KofuNotifyDelegate : NSObject <UNUserNotificationCenterDelegate>
 @end
@@ -40,22 +33,15 @@ static NSString *KofuGradesPath(void) {
     NSString *card = response.notification.request.content.userInfo[@"card"];
     if ([action hasPrefix:@"kofu.grade."] && card.length) {
         NSInteger rating = [[action substringFromIndex:@"kofu.grade.".length] integerValue];
-        NSDictionary *line = @{
+        NSDictionary *grade = @{
             @"card" : card,
             @"rating" : @(rating),
             @"at" : @((long long)NSDate.date.timeIntervalSince1970),
         };
-        NSData *json = [NSJSONSerialization dataWithJSONObject:line options:0 error:nil];
-        if (json) {
-            NSString *path = KofuGradesPath();
-            if (![NSFileManager.defaultManager fileExistsAtPath:path]) {
-                [NSData.data writeToFile:path atomically:YES];
-            }
-            NSFileHandle *file = [NSFileHandle fileHandleForWritingAtPath:path];
-            [file seekToEndOfFile];
-            [file writeData:json];
-            [file writeData:[@"\n" dataUsingEncoding:NSUTF8StringEncoding]];
-            [file closeFile];
+        @synchronized(KofuGradesKey) {
+            NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+            NSArray *kept = [defaults arrayForKey:KofuGradesKey] ?: @[];
+            [defaults setObject:[kept arrayByAddingObject:grade] forKey:KofuGradesKey];
         }
     }
     completion();
@@ -153,4 +139,45 @@ void kotoba_schedule_reviews(const char *json, void (*done)(bool granted)) {
         if (granted) schedule();
         done(granted);
     }];
+}
+
+/// The grades kept since last asked, as JSON ([{card, rating, at}]), taken
+/// (the caller frees it).
+char *kotoba_take_notification_grades(void) {
+    NSArray *kept;
+    @synchronized(KofuGradesKey) {
+        NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
+        kept = [defaults arrayForKey:KofuGradesKey] ?: @[];
+        [defaults removeObjectForKey:KofuGradesKey];
+    }
+    NSData *json = [NSJSONSerialization dataWithJSONObject:kept options:0 error:nil];
+    NSString *text = json ? [[NSString alloc] initWithData:json encoding:NSUTF8StringEncoding] : @"[]";
+    return strdup(text.UTF8String);
+}
+
+/// Whether Kofu may notify: `done(0)` not asked yet, 1 allowed, 2 blocked
+/// (iOS asks only once; after "Don't Allow", only Settings can change it).
+void kotoba_notify_permission(void (*done)(int status)) {
+    [UNUserNotificationCenter.currentNotificationCenter getNotificationSettingsWithCompletionHandler:^(
+                                                           UNNotificationSettings *settings) {
+        switch (settings.authorizationStatus) {
+        case UNAuthorizationStatusNotDetermined:
+            done(0);
+            break;
+        case UNAuthorizationStatusDenied:
+            done(2);
+            break;
+        default:
+            done(1);
+        }
+    }];
+}
+
+/// Kofu's notification settings in the Settings app.
+void kotoba_open_notification_settings(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        NSString *page = UIApplicationOpenSettingsURLString;
+        if (@available(iOS 16.0, *)) page = UIApplicationOpenNotificationSettingsURLString;
+        [UIApplication.sharedApplication openURL:[NSURL URLWithString:page] options:@{} completionHandler:nil];
+    });
 }

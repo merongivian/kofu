@@ -1074,13 +1074,13 @@ mod ons {
     use std::time::{Duration, Instant};
 
     unsafe extern "C" {
-        fn ons_kofu_start(game: *const c_char, saves: *const c_char, font: *const c_char) -> *mut c_char;
-        fn ons_kofu_command(method: *const c_char, params: *const c_char) -> *mut c_char;
-        fn ons_kofu_frame(width: *mut u32, height: *mut u32, serial: *mut u64) -> *const c_void;
-        fn ons_kofu_live() -> c_int;
-        fn ons_kofu_error() -> *mut c_char;
-        fn ons_kofu_stop(wait_ms: c_int) -> c_int;
-        fn ons_kofu_free(text: *mut c_char);
+        fn ons_embed_start(game: *const c_char, saves: *const c_char, font: *const c_char) -> *mut c_char;
+        fn ons_embed_command(method: *const c_char, params: *const c_char) -> *mut c_char;
+        fn ons_embed_frame(width: *mut u32, height: *mut u32, serial: *mut u64) -> *const c_void;
+        fn ons_embed_live() -> c_int;
+        fn ons_embed_error() -> *mut c_char;
+        fn ons_embed_stop(wait_ms: c_int) -> c_int;
+        fn ons_embed_free(text: *mut c_char);
     }
 
     /// How long a game may take to close (it saves first).
@@ -1105,14 +1105,14 @@ mod ons {
             return None;
         }
         let out = unsafe { CStr::from_ptr(text) }.to_string_lossy().into_owned();
-        unsafe { ons_kofu_free(text) };
+        unsafe { ons_embed_free(text) };
         Some(out)
     }
 
     fn command(method: &str, params: &str) -> Option<serde_json::Value> {
         let method = CString::new(method).ok()?;
         let params = CString::new(params).ok()?;
-        let reply = take(unsafe { ons_kofu_command(method.as_ptr(), params.as_ptr()) })?;
+        let reply = take(unsafe { ons_embed_command(method.as_ptr(), params.as_ptr()) })?;
         let value: serde_json::Value = serde_json::from_str(&reply).ok()?;
         value.get("result").cloned()
     }
@@ -1129,12 +1129,12 @@ mod ons {
         let data_dir = app.path().app_data_dir().ok();
         let started = tauri::async_runtime::spawn_blocking(move || {
             // A game still closing (another one was just opened) ends first.
-            if unsafe { ons_kofu_live() } != 0 {
-                unsafe { ons_kofu_stop(STOP_WAIT_MS) };
+            if unsafe { ons_embed_live() } != 0 {
+                unsafe { ons_embed_stop(STOP_WAIT_MS) };
             }
             let path = |p: &PathBuf| CString::new(p.to_string_lossy().as_bytes()).unwrap_or_default();
             let (game, font) = (path(&game), path(&font));
-            match take(unsafe { ons_kofu_start(game.as_ptr(), game.as_ptr(), font.as_ptr()) }) {
+            match take(unsafe { ons_embed_start(game.as_ptr(), game.as_ptr(), font.as_ptr()) }) {
                 Some(error) => Err(error),
                 None => Ok(()),
             }
@@ -1168,24 +1168,24 @@ mod ons {
                         }
                     }
                     Ok(Command::Stop) | Err(mpsc::TryRecvError::Disconnected) => {
-                        unsafe { ons_kofu_stop(STOP_WAIT_MS) };
+                        unsafe { ons_embed_stop(STOP_WAIT_MS) };
                         return;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                 }
             }
-            if unsafe { ons_kofu_live() } == 0 {
+            if unsafe { ons_embed_live() } == 0 {
                 // The game quit (its own menu), or an error ended it: why.
-                let error = take(unsafe { ons_kofu_error() });
+                let error = take(unsafe { ons_embed_error() });
                 if let (Some(error), Some(dir)) = (&error, &data_dir) {
                     super::log(dir, &format!("game ended: {error}"));
                 }
                 let _ = app.emit("vn-ended", error);
-                unsafe { ons_kofu_stop(0) };
+                unsafe { ons_embed_stop(0) };
                 return;
             }
             let (mut width, mut height, mut serial) = (0u32, 0u32, 0u64);
-            let pixels = unsafe { ons_kofu_frame(&mut width, &mut height, &mut serial) };
+            let pixels = unsafe { ons_embed_frame(&mut width, &mut height, &mut serial) };
             if !pixels.is_null() && serial != last_serial {
                 last_serial = serial;
                 let bytes = unsafe { std::slice::from_raw_parts(pixels as *const u8, width as usize * height as usize * 4) };

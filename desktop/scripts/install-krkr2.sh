@@ -1,6 +1,7 @@
 #!/bin/sh
-# Copy the KrKr2 engine (iOS build, see the krkr2 repository's
-# platforms/ios/package.sh) into the iOS project: its libraries are linked
+# Copy the KrKr2 engine into the iOS project. It's built from
+# https://github.com/merongivian/krkr2 (branch ios), then
+# platforms/ios/package.sh there; its libraries are linked
 # (gen/apple/project.yml) and its fonts/locale bundled as the app's krkr2/
 # folder. Both are git-ignored.
 #   scripts/install-krkr2.sh [path/to/krkr2]

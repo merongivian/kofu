@@ -8,7 +8,12 @@
     "build": "tsc && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "build:overlay": "vite build -c vite.overlay.config.ts"
+    "build:overlay": "vite build -c vite.overlay.config.ts",
+    "ios:setup": "node scripts/ios.mjs setup",
+    "ios:build": "node scripts/ios.mjs build",
+    "ios:ipa": "node scripts/ios.mjs ipa",
+    "ios:project": "node scripts/ios.mjs project",
+    "ios:unsigned": "node scripts/ios.mjs unsigned"
   },
   "dependencies": {
     "@tauri-apps/api": "^2",

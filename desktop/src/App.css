@@ -9804,3 +9804,151 @@ kbd {
 .empty.empty-list h3 {
   margin: 0;
 }
+
+/* Settings rows you tap (Folder, Sync Now, Stop Syncing). */
+.form-row.form-button {
+  width: 100%;
+  border-left: 0;
+  border-right: 0;
+  border-bottom: 0;
+  background: none;
+  color: var(--text);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.form-group > .form-row.form-button:first-child {
+  border-top: 0;
+}
+
+.form-row.form-button:disabled {
+  cursor: default;
+}
+
+.form-row.form-button.danger > span {
+  color: #ff6b6b;
+}
+
+.form-row.form-button:not(:disabled):active {
+  background: rgba(255, 255, 255, 0.05);
+}
+
+.form-error {
+  margin: 0;
+  padding: 10px 14px;
+  border-top: 1px solid var(--border);
+  color: #ff8a8a;
+  font-size: 13px;
+}
+
+/* A short explanation above a settings group. */
+.form-note {
+  margin: 0 14px 10px;
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--muted);
+}
+
+/* Add Deck: the tab bar's glass (as see-through, as blurred), tinted with
+   the accent colour. */
+.add-deck-btn {
+  background: linear-gradient(140deg, rgba(124, 108, 255, 0.4), rgba(91, 123, 255, 0.34));
+  -webkit-backdrop-filter: var(--glass-blur);
+  backdrop-filter: var(--glass-blur);
+  border-color: var(--glass-edge);
+  box-shadow: var(--glass-shine), var(--glass-shadow);
+}
+
+/* A deck's total, before New / Learning / Review, set off by a thin line. */
+.browser-row-count.total small,
+.browser-row-count.total b {
+  color: var(--text);
+}
+
+.browser-row-count-divider {
+  align-self: stretch;
+  width: 1px;
+  margin: 2px 0;
+  background: var(--border);
+}
+
+/* Deck counts: "5 Total | 0 New 0 Learning 0 Review", kept on one line. */
+.browser-row-text .browser-row-counts {
+  gap: 9px;
+  white-space: nowrap;
+}
+
+.browser-row-text .browser-row-count {
+  gap: 3px;
+  flex-shrink: 0;
+}
+
+.browser-row-text .browser-row-count-divider {
+  margin: 3px 0;
+  background: rgba(255, 255, 255, 0.18);
+}
+
+@media (max-width: 760px) {
+  .browser-row-text .browser-row-counts {
+    gap: 7px;
+  }
+
+  .browser-row-text .browser-row-count {
+    gap: 2px;
+  }
+
+  .browser-row-text .browser-row-count small {
+    font-size: 10px;
+    letter-spacing: 0;
+  }
+
+  .browser-row-text .browser-row-count b {
+    font-size: 12.5px;
+  }
+}
+
+/* Keeps the Total divider from being squeezed away on narrow phones. */
+.browser-row-count-divider {
+  flex: 0 0 1px;
+}
+
+/* Poster grids: every column the same width whatever is inside (a large
+   cover or a long title can't widen its column past the screen), and every
+   cover the same 2:3 box, cropped to fill it. */
+.poster-grid {
+  grid-template-columns: repeat(auto-fill, minmax(min(150px, 100%), 1fr));
+  max-width: 100%;
+}
+
+.poster {
+  min-width: 0;
+}
+
+.poster-art {
+  position: relative;
+  width: 100%;
+  box-sizing: border-box;
+}
+
+.poster-art img {
+  position: absolute;
+  inset: 0;
+}
+
+@media (max-width: 760px) {
+  .poster-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+}
+
+/* Games list: off-screen posters aren't drawn until they're near. The
+   marker under the list asks for more. */
+.vn-grid > .poster {
+  content-visibility: auto;
+  contain-intrinsic-size: auto 150px auto 270px;
+}
+
+.vn-load-more {
+  height: 1px;
+}

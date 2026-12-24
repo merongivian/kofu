@@ -11,6 +11,7 @@ import CardEditor, { type DeckChoice } from "./CardEditor";
 import CardBrowse from "./CardBrowse";
 import MiningSettings from "./MiningSettings";
 import { syncReviewNotifications } from "./reviewNotifications";
+import { syncCards } from "./cardSync";
 import { createdTimes, markCreated, markOpened, planDecks, type PlanDeck } from "./deckPlan";
 
 export type MinedCard = {
@@ -930,7 +931,7 @@ function CardBrowser({
         title={g.title}
         detail={groupLabel(g)}
         {...(g.movie
-          ? { counts: deckCounts(g.cards) }
+          ? { counts: { ...deckCounts(g.cards), total: g.cards.length } }
           : { count: g.seasons.reduce((sum, s) => sum + s.episodes.length, 0) })}
         picture={latestPicture(cardsOf(g))}
         placeholder={firstFront(cardsOf(g))}
@@ -964,7 +965,7 @@ function CardBrowser({
         key={e.key}
         title={episodeLabel(season.season, e)}
         detail={innerLabel(group, e)}
-        counts={deckCounts(e.cards)}
+        counts={{ ...deckCounts(e.cards), total: e.cards.length }}
         picture={latestPicture(e.cards, "episode")}
         placeholder={firstFront(e.cards)}
         onClick={() =>
@@ -1046,7 +1047,7 @@ function CardBrowser({
   const [headerSlot, setHeaderSlot] = useState<HTMLElement | null>(null);
   useEffect(() => {
     const phone = window.matchMedia("(max-width: 760px)");
-    const find = () => setHeaderSlot(phone.matches ? document.querySelector<HTMLElement>(".mobile-header") : null);
+    const find = () => setHeaderSlot(phone.matches ? document.querySelector<HTMLElement>(".mobile-header-slot") : null);
     find();
     phone.addEventListener("change", find);
     return () => phone.removeEventListener("change", find);
@@ -1100,7 +1101,7 @@ function CardBrowser({
     )}
     {/* iPhone: ⚙ at the right end of the app's top bar (the decks list). */}
     {!study && !group && headerSlot && createPortal(settingsButton, headerSlot)}
-    {settingsOpen && <MiningSettings onClose={() => setSettingsOpen(false)} />}
+    {settingsOpen && <MiningSettings onClose={() => setSettingsOpen(false)} onSynced={() => void onChanged()} />}
     {addingDeck && (
       <AddDeckDialog
         taken={group && season ? season.episodes.map((e) => e.title ?? "") : all.map((g) => g.title)}
@@ -1273,7 +1274,7 @@ function BrowserRow({
   /** A grouping (a show, a season): how many items are inside it. */
   count?: number;
   /** A deck: how many of its cards are new, learning and to review. */
-  counts?: { new: number; learning: number; review: number };
+  counts?: { new: number; learning: number; review: number; total: number };
   picture?: string | null;
   onClick: () => void;
   actions?: RowActions;
@@ -1430,17 +1431,22 @@ function BrowserRow({
             {/* Under the name, so it has the row's width. */}
             {counts && (
             <span className="browser-row-counts">
+              <span className="browser-row-count total">
+                <b>{counts.total}</b>
+                <small>Total</small>
+              </span>
+              <span className="browser-row-count-divider" aria-hidden="true" />
               <span className={`browser-row-count new${counts.new === 0 ? " zero" : ""}`}>
-                <small>New</small>
                 <b>{counts.new}</b>
+                <small>New</small>
               </span>
               <span className={`browser-row-count learning${counts.learning === 0 ? " zero" : ""}`}>
-                <small>Learning</small>
                 <b>{counts.learning}</b>
+                <small>Learning</small>
               </span>
               <span className={`browser-row-count review${counts.review === 0 ? " zero" : ""}`}>
-                <small>Review</small>
                 <b>{counts.review}</b>
+                <small>Review</small>
               </span>
             </span>
             )}
@@ -1502,14 +1508,25 @@ export default function MiningPage({ onError, onBackChange }: Props) {
       loaded.current = cards.length > 0 || decks.length > 0;
       return;
     }
-    const timer = window.setTimeout(() => void syncReviewNotifications(), 1500);
+    const timer = window.setTimeout(async () => {
+      // Sent to the other devices (and theirs taken), then notifications.
+      if (await syncCards()) await loadCards();
+      await syncReviewNotifications();
+    }, 1500);
     return () => window.clearTimeout(timer);
-  }, [cards, decks]);
+  }, [cards, decks, loadCards]);
   useEffect(() => {
-    const back = () => {
-      if (document.visibilityState === "visible") void syncReviewNotifications().then(loadCards);
+    const refresh = async () => {
+      await syncCards();
+      await syncReviewNotifications();
+      await loadCards();
     };
-    void syncReviewNotifications().then(loadCards);
+    const back = () => {
+      if (document.visibilityState === "visible") void refresh();
+      // Leaving: this device's changes sent while it still can.
+      else void syncCards();
+    };
+    void refresh();
     document.addEventListener("visibilitychange", back);
     return () => document.removeEventListener("visibilitychange", back);
   }, [loadCards]);
@@ -1543,11 +1560,6 @@ export default function MiningPage({ onError, onBackChange }: Props) {
         </div>
       )}
 
-      <div className="mining-bar">
-        <span className="mining-count">
-          {cards.length} card{cards.length === 1 ? "" : "s"}
-        </span>
-      </div>
 
       <section className="mined-list">
         {/* Always: Add Deck is on it (the first deck too). */}

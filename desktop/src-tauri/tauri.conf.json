@@ -39,8 +39,7 @@
       "icons/icon.ico"
     ],
     "iOS": {
-      "minimumSystemVersion": "18.0",
-      "developmentTeam": "2D7H7BJQ2H"
+      "minimumSystemVersion": "18.0"
     }
   }
 }

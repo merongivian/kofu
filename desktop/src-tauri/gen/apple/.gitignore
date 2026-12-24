@@ -2,3 +2,5 @@ xcuserdata/
 build/
 Externals/
 krkr2/
+# The builder's team and bundle id (scripts/ios.mjs, from desktop/.env).
+Signing.xcconfig

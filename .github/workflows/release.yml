@@ -1,0 +1,63 @@
+# A version tag (v0.3.0) builds Kofu's unsigned .ipa and publishes it as
+# that version's GitHub release. People install it with AltStore,
+# SideStore or Sideloadly, which sign it with their own Apple ID.
+#
+# The visual novel engines come prebuilt from their forks' releases
+# (desktop/scripts/fetch-engines.sh; made with package-engines.sh).
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+  # By hand from the Actions tab: a test build, kept as an artifact.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  ios:
+    runs-on: macos-latest
+    defaults:
+      run:
+        working-directory: desktop
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: maxim-lobanov/setup-xcode@v1
+        with:
+          xcode-version: latest-stable
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+          cache-dependency-path: desktop/package-lock.json
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+
+      - uses: Swatinem/rust-cache@v2
+
+      - run: npm ci
+
+      - name: Visual novel engines
+        run: scripts/fetch-engines.sh
+
+      - name: Build
+        run: node scripts/ios.mjs unsigned "${{ github.ref_type == 'tag' && github.ref_name || '' }}"
+
+      - name: Release
+        if: github.ref_type == 'tag'
+        uses: softprops/action-gh-release@v2
+        with:
+          files: desktop/dist-ipa/Kofu.ipa
+          generate_release_notes: true
+
+      - name: Test build
+        if: github.ref_type != 'tag'
+        uses: actions/upload-artifact@v4
+        with:
+          name: Kofu-ipa
+          path: desktop/dist-ipa/Kofu.ipa

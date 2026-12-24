@@ -6,7 +6,7 @@ export function PosterArt({ name, poster }: { name: string; poster?: string | nu
   if (poster && !failed) {
     return (
       <div className="poster-art">
-        <img src={poster} alt="" loading="lazy" onError={() => setFailed(true)} />
+        <img src={poster} alt="" loading="lazy" decoding="async" onError={() => setFailed(true)} />
       </div>
     );
   }

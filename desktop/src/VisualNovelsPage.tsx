@@ -31,6 +31,9 @@ type VnTitle = {
 
 type Engine = "kirikiri" | "nscripter" | "tyranoscript";
 
+/** Games added to the list at a time, as it's scrolled. */
+const PAGE = 48;
+
 /** Engine names, as the filter and a game's page show them. */
 const ENGINES: [Engine | null, string][] = [
   [null, "Any engine"],
@@ -292,6 +295,35 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
     else sorted.sort((a, b) => (b.released ?? "").localeCompare(a.released ?? ""));
     return sorted;
   }, [catalog, library, downloading, tab, length, sort, query, genre, genresById, engine]);
+
+  /** How many of `shown` are on the page: a screenful at first, more as the
+   * list nears the bottom (the whole catalog at once made scrolling, and the
+   * tab bar's animation, stutter). Back to the start when the list changes. */
+  const [limit, setLimit] = useState(PAGE);
+  // A new list (other tab, filter, search or order): back to the start. Not
+  // on every recompute of `shown` (genres arriving), which would undo paging.
+  useEffect(() => setLimit(PAGE), [tab, length, sort, query, genre, engine]);
+  const moreRef = useRef<HTMLDivElement>(null);
+  // Near the bottom of the list: the next page. Checked on scroll, and after
+  // each page (the screen may still not be full).
+  useEffect(() => {
+    if (limit >= shown.length) return;
+    const main = document.querySelector<HTMLElement>(".main");
+    if (!main) return;
+    const check = () => {
+      const more = moreRef.current;
+      if (more && more.getBoundingClientRect().top < main.getBoundingClientRect().bottom + 900) {
+        main.removeEventListener("scroll", check);
+        setLimit((current) => current + PAGE);
+      }
+    };
+    main.addEventListener("scroll", check, { passive: true });
+    const first = requestAnimationFrame(check);
+    return () => {
+      cancelAnimationFrame(first);
+      main.removeEventListener("scroll", check);
+    };
+  }, [limit, shown.length]);
 
   /** Browse ↔ Library: each starts with no filters. */
   const switchTab = (next: "browse" | "library") => {
@@ -690,8 +722,8 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
             <h3>{tab === "library" ? "No games" : "Nothing found"}</h3>
           </div>
       ) : (
-        <section className="poster-grid">
-          {shown.map((title) => (
+        <section className="poster-grid vn-grid">
+          {shown.slice(0, limit).map((title) => (
             <button key={title.id} className="poster" onClick={() => openTitle(title)} title={title.title}>
               <PosterArt name={title.title} poster={title.cover} />
               <div className="poster-meta">
@@ -702,6 +734,7 @@ export default function VisualNovelsPage({ onError, onNotice, onBackChange }: Pr
           ))}
         </section>
       )}
+      {shown.length > limit && <div ref={moreRef} className="vn-load-more" aria-hidden="true" />}
 
       {tab === "browse" && hasExtraSearch && catalogHits && (
         <section className="vn-catalog-hits">

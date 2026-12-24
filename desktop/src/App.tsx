@@ -9,6 +9,7 @@ import {
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { syncReviewNotifications } from "./reviewNotifications";
+import { syncCards } from "./cardSync";
 import MiningPage from "./MiningPage";
 import VisualNovelsPage from "./VisualNovelsPage";
 import MangaPage from "./MangaPage";
@@ -1463,10 +1464,11 @@ export default function App() {
   // Grades given in review notifications applied, and the notifications
   // booked again, on open and back in Kofu (Mining may not be on screen).
   useEffect(() => {
+    const refresh = () => void syncCards().then(() => syncReviewNotifications());
     const back = () => {
-      if (document.visibilityState === "visible") void syncReviewNotifications();
+      if (document.visibilityState === "visible") refresh();
     };
-    void syncReviewNotifications();
+    refresh();
     document.addEventListener("visibilitychange", back);
     return () => document.removeEventListener("visibilitychange", back);
   }, []);
@@ -1495,7 +1497,7 @@ export default function App() {
           <div className="brand-mark">こ</div>
           <div>
             <h1>Kofu</h1>
-            <p>Japanese video, one app</p>
+            <p>Mine Japanese from everything</p>
           </div>
         </div>
 
@@ -1525,6 +1527,9 @@ export default function App() {
         {/* iPhone only (hidden by CSS elsewhere): pinned bar naming the section. */}
         <div className="mobile-header">
           {NAV.find((item) => item.key === (section === "search" ? "discover" : section))?.label}
+          {/* For a page's buttons in this bar (Mining's ⚙): React fills
+              this bar's text, so they go in a spot of their own. */}
+          <span className="mobile-header-slot" />
         </div>
         {/* The video search: only in Video (and its results); Manga has
             its own, in the same place. */}

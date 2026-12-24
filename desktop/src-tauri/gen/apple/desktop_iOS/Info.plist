@@ -24,12 +24,19 @@
 	<true/>
 	<key>LSSupportsOpeningDocumentsInPlace</key>
 	<true/>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
+	<key>NSAudioCaptureUsageDescription</key>
+	<string>Kofu records the sound of its Netflix window so cards you mine there get an audio clip.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Kofu uses the camera when you take a picture for a card.</string>
 	<key>NSMicrophoneUsageDescription</key>
 	<string>Kofu uses the microphone when you record audio for a card.</string>
-	<key>NSAudioCaptureUsageDescription</key>
-	<string>Kofu records the sound of its Netflix window so cards you mine there get an audio clip.</string>
 	<key>UIBackgroundModes</key>
 	<array>
 		<string>audio</string>
@@ -56,12 +63,5 @@
 		<string>UIInterfaceOrientationLandscapeLeft</string>
 		<string>UIInterfaceOrientationLandscapeRight</string>
 	</array>
-	<key>NSAppTransportSecurity</key>
-	<dict>
-		<key>NSAllowsArbitraryLoads</key>
-		<true/>
-		<key>NSAllowsLocalNetworking</key>
-		<true/>
-	</dict>
 </dict>
 </plist>

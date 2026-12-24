@@ -29,9 +29,43 @@ export type PlanDeck = {
   cards: PlanCard[];
 };
 
-const ACTIVE = "decks.active";
-const LAST_OWN = "decks.lastOwn";
-const CREATED = "decks.created";
+/** The study plan, shared with the other devices by sync (`sync.rs`
+ * merges it: the latest choice wins). */
+export type Plan = {
+  active: { key: string; own: boolean; at: number } | null;
+  lastOwn: { key: string; own: boolean; at: number } | null;
+  /** When each hand-made deck was made (path in lower case → ms). */
+  created: Record<string, number>;
+};
+
+const PLAN = "decks.plan";
+
+export function getPlan(): Plan {
+  try {
+    const saved = JSON.parse(localStorage.getItem(PLAN) ?? "null") as Plan | null;
+    if (saved) return { active: saved.active ?? null, lastOwn: saved.lastOwn ?? null, created: saved.created ?? {} };
+  } catch {
+    // Unreadable: start again.
+  }
+  // Kept as separate keys before sync.
+  const active = localStorage.getItem("decks.active");
+  const lastOwn = localStorage.getItem("decks.lastOwn");
+  let created: Record<string, number> = {};
+  try {
+    created = JSON.parse(localStorage.getItem("decks.created") ?? "{}") as Record<string, number>;
+  } catch {
+    created = {};
+  }
+  return {
+    active: active ? { key: active, own: active === lastOwn, at: 0 } : null,
+    lastOwn: lastOwn ? { key: lastOwn, own: true, at: 0 } : null,
+    created,
+  };
+}
+
+export function setPlan(plan: Plan) {
+  localStorage.setItem(PLAN, JSON.stringify(plan));
+}
 
 /** Cards still to do now: new, in learning (or relearning), or due. */
 export function toDo(cards: PlanCard[], now = Date.now()): number {
@@ -49,23 +83,22 @@ export const isFinished = (deck: PlanDeck, now = Date.now()) => toDo(deck.cards,
 
 /** A deck opened by hand: it's the one now. */
 export function markOpened(key: string, own: boolean) {
-  localStorage.setItem(ACTIVE, key);
-  if (own) localStorage.setItem(LAST_OWN, key);
+  const plan = getPlan();
+  const at = Date.now();
+  plan.active = { key, own, at };
+  if (own) plan.lastOwn = { key, own, at };
+  setPlan(plan);
 }
 
 /** When a hand-made deck was added (an empty one has no cards to tell). */
 export function markCreated(path: string) {
-  const all = createdTimes();
-  all[path.toLowerCase()] = Date.now();
-  localStorage.setItem(CREATED, JSON.stringify(all));
+  const plan = getPlan();
+  plan.created[path.toLowerCase()] = Date.now();
+  setPlan(plan);
 }
 
 export function createdTimes(): Record<string, number> {
-  try {
-    return JSON.parse(localStorage.getItem(CREATED) ?? "{}") as Record<string, number>;
-  } catch {
-    return {};
-  }
+  return getPlan().created;
 }
 
 /** `list` from just after `from` (in its order), then from its start: the
@@ -81,8 +114,9 @@ function rotateAfter(list: PlanDeck[], from: PlanDeck | undefined, after: (a: Pl
  * the notifications'). Remembers the choice, so "next" follows on. */
 export function planDecks(decks: PlanDeck[], now = Date.now()): PlanDeck[] {
   const byKey = new Map(decks.map((deck) => [deck.key, deck]));
-  const active = byKey.get(localStorage.getItem(ACTIVE) ?? "");
-  const lastOwn = byKey.get(localStorage.getItem(LAST_OWN) ?? "");
+  const plan = getPlan();
+  const active = byKey.get(plan.active?.key ?? "");
+  const lastOwn = byKey.get(plan.lastOwn?.key ?? "");
   const unfinished = decks.filter((deck) => !isFinished(deck, now));
   const finished = decks.filter((deck) => isFinished(deck, now));
 

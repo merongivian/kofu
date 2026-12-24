@@ -19,6 +19,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 
 mod manga_jobs;
+mod sync;
 mod manga_reading;
 mod web_window;
 #[cfg(target_os = "macos")]
@@ -2750,6 +2751,201 @@ fn subtitles_parse(content: String) -> Vec<Cue> {
 
 /// iOS's own alert with a text field (prompt_bridge.m): what was typed, or
 /// none when cancelled. Elsewhere an error (the page shows its own dialog).
+/// Where this device keeps its sync settings and the cards as they were
+/// after the last sync (`sync.rs`).
+fn sync_dir(state: &AppState) -> PathBuf {
+    state.data_dir.join("sync")
+}
+
+/// One sync at a time (a timer and the page may ask together).
+static SYNCING: Mutex<()> = Mutex::const_new(());
+
+fn sync_config(state: &AppState) -> sync::Config {
+    let mut config: sync::Config = sync::load(&sync_dir(state).join("config.json"));
+    if config.device.is_empty() {
+        #[cfg(target_os = "ios")]
+        let name = {
+            unsafe extern "C" {
+                fn kotoba_device_model() -> *mut std::ffi::c_char;
+            }
+            let raw = unsafe { kotoba_device_model() };
+            let name = unsafe { std::ffi::CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+            unsafe { libc_free(raw.cast()) };
+            name
+        };
+        #[cfg(not(target_os = "ios"))]
+        let name = "Mac".to_string();
+        let tag = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos() ^ d.as_secs() as u32)
+            .unwrap_or(0)
+            & 0xffff;
+        let name: String = name.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
+        config.device = format!("{}-{tag:04x}", if name.is_empty() { "Device" } else { &name });
+        let _ = sync::save(&sync_dir(state).join("config.json"), &config);
+    }
+    config
+}
+
+#[cfg(target_os = "ios")]
+unsafe fn libc_free(ptr: *mut std::ffi::c_void) {
+    unsafe extern "C" {
+        fn free(ptr: *mut std::ffi::c_void);
+    }
+    unsafe { free(ptr) }
+}
+
+/// The picked folder, opened (iOS: from its bookmark).
+fn sync_folder(config: &sync::Config) -> Option<PathBuf> {
+    #[cfg(target_os = "ios")]
+    {
+        use std::ffi::{CStr, CString};
+        unsafe extern "C" {
+            fn kotoba_sync_open(bookmark: *const std::ffi::c_char) -> *mut std::ffi::c_char;
+        }
+        let bookmark = CString::new(config.bookmark.clone()?).ok()?;
+        let raw = unsafe { kotoba_sync_open(bookmark.as_ptr()) };
+        if raw.is_null() {
+            return None;
+        }
+        let path = unsafe { CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+        unsafe { libc_free(raw.cast()) };
+        Some(PathBuf::from(path))
+    }
+    #[cfg(not(target_os = "ios"))]
+    config.path.as_ref().map(PathBuf::from)
+}
+
+#[derive(Serialize)]
+struct SyncStatus {
+    /// The folder's name; none: not syncing.
+    folder: Option<String>,
+    /// Unix seconds of the last sync.
+    last: Option<u64>,
+    /// This device's name in the folder.
+    device: String,
+}
+
+#[tauri::command]
+async fn sync_status(state: tauri::State<'_, AppState>) -> Result<SyncStatus, String> {
+    let config = sync_config(&state);
+    let on = config.bookmark.is_some() || config.path.is_some();
+    Ok(SyncStatus { folder: on.then(|| config.folder.clone().unwrap_or_default()), last: config.last, device: config.device })
+}
+
+/// Pick the folder to sync through (Files' picker); its name, or none if
+/// cancelled. A new folder starts from scratch: everything is sent.
+#[tauri::command]
+async fn sync_choose_folder(state: tauri::State<'_, AppState>) -> Result<Option<String>, String> {
+    #[cfg(target_os = "ios")]
+    {
+        use std::ffi::{c_char, CStr};
+        static WAITING: std::sync::Mutex<Option<tokio::sync::oneshot::Sender<Option<(String, String)>>>> =
+            std::sync::Mutex::new(None);
+        unsafe extern "C" {
+            fn kotoba_pick_sync_folder(done: extern "C" fn(*const c_char, *const c_char));
+        }
+        extern "C" fn done(bookmark: *const c_char, name: *const c_char) {
+            let picked = (!bookmark.is_null() && !name.is_null()).then(|| unsafe {
+                (
+                    CStr::from_ptr(bookmark).to_string_lossy().into_owned(),
+                    CStr::from_ptr(name).to_string_lossy().into_owned(),
+                )
+            });
+            if let Some(waiter) = WAITING.lock().ok().and_then(|mut w| w.take()) {
+                let _ = waiter.send(picked);
+            }
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        *WAITING.lock().map_err(|_| "busy")? = Some(send);
+        unsafe { kotoba_pick_sync_folder(done) };
+        let Some((bookmark, name)) = receive.await.map_err(|_| "the picker closed".to_string())? else {
+            return Ok(None);
+        };
+        let _guard = SYNCING.lock().await;
+        let mut config = sync_config(&state);
+        config.bookmark = Some(bookmark);
+        config.folder = Some(name.clone());
+        config.last = None;
+        let dir = sync_dir(&state);
+        sync::save(&dir.join("config.json"), &config).map_err(|err| format!("{err:#}"))?;
+        let _ = std::fs::remove_file(dir.join("base.json"));
+        return Ok(Some(name));
+    }
+    #[cfg(not(target_os = "ios"))]
+    {
+        let _ = state;
+        Err("choosing a folder is on iPhone and iPad for now".to_string())
+    }
+}
+
+/// Stop syncing on this device (the folder and the other devices keep
+/// everything).
+#[tauri::command]
+async fn sync_stop(state: tauri::State<'_, AppState>) -> Result<(), String> {
+    let _guard = SYNCING.lock().await;
+    let mut config = sync_config(&state);
+    config.bookmark = None;
+    config.path = None;
+    config.folder = None;
+    config.last = None;
+    let dir = sync_dir(&state);
+    let _ = std::fs::remove_file(dir.join("base.json"));
+    sync::save(&dir.join("config.json"), &config).map_err(|err| format!("{err:#}"))
+}
+
+/// Send this device's changes and take the others' (none: not syncing).
+/// `plan`: the page's study plan, merged with the other devices'.
+#[tauri::command]
+async fn sync_now(state: tauri::State<'_, AppState>, plan: sync::Plan) -> Result<Option<sync::Outcome>, String> {
+    let _guard = SYNCING.lock().await;
+    let mut config = sync_config(&state);
+    if config.bookmark.is_none() && config.path.is_none() {
+        return Ok(None);
+    }
+    let picked = sync_folder(&config).ok_or("Can't open the sync folder. Choose it again.")?;
+    let root = sync::root_of(&picked);
+    std::fs::create_dir_all(root.join("devices")).map_err(|err| format!("{err:#}"))?;
+    #[cfg(target_os = "ios")]
+    {
+        // The other devices' logs brought down from iCloud (a few seconds
+        // at most; the rest next time).
+        let dir = std::ffi::CString::new(root.display().to_string()).map_err(|err| format!("{err:#}"))?;
+        tokio::task::spawn_blocking(move || {
+            unsafe extern "C" {
+                fn kotoba_sync_fetch(dir: *const std::ffi::c_char, wait: f64);
+            }
+            unsafe { kotoba_sync_fetch(dir.as_ptr(), 6.0) };
+        })
+        .await
+        .map_err(|err| format!("{err:#}"))?;
+    }
+    let dir = sync_dir(&state);
+    let mut base: sync::Base = sync::load(&dir.join("base.json"));
+    let mut store = state.mining.lock().await;
+    let outcome = sync::run(&mut store, &state.media_dir(), &root, &config.device, &mut base, plan)
+        .map_err(|err| format!("syncing: {err:#}"))?;
+    store.save(&state.cards_path()).map_err(|err| format!("saving cards: {err:#}"))?;
+    drop(store);
+    sync::save(&dir.join("base.json"), &base).map_err(|err| format!("{err:#}"))?;
+    config.last = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()
+        .map(|d| d.as_secs());
+    sync::save(&dir.join("config.json"), &config).map_err(|err| format!("{err:#}"))?;
+    Ok(Some(outcome))
+}
+
+/// A card's schedule worked out again (answers from another device), its
+/// answers left as they are.
+#[tauri::command]
+async fn set_mined_schedule(state: tauri::State<'_, AppState>, id: String, review: serde_json::Value) -> Result<(), String> {
+    let mut store = state.mining.lock().await;
+    let card = store.get_mut(&id).ok_or("no such card")?;
+    card.review = Some(review);
+    store.save(&state.cards_path()).map_err(|err| format!("{err:#}"))
+}
+
 /// A review notification to book (`reviewNotifications.ts`): a card's
 /// front, its back for the long-press view, and its media by file name.
 #[derive(serde::Deserialize, serde::Serialize)]
@@ -2818,6 +3014,50 @@ async fn schedule_review_notifications(
     }
 }
 
+/// Whether Kofu may send notifications: "unknown" (not asked yet),
+/// "allowed" or "blocked" (only the Settings app can change it).
+#[tauri::command]
+async fn notify_permission() -> Result<String, String> {
+    #[cfg(target_os = "ios")]
+    {
+        use std::sync::Mutex;
+        static WAITING: Mutex<Option<tokio::sync::oneshot::Sender<i32>>> = Mutex::new(None);
+        unsafe extern "C" {
+            fn kotoba_notify_permission(done: extern "C" fn(i32));
+        }
+        extern "C" fn done(status: i32) {
+            if let Some(waiter) = WAITING.lock().ok().and_then(|mut w| w.take()) {
+                let _ = waiter.send(status);
+            }
+        }
+        let (send, receive) = tokio::sync::oneshot::channel();
+        *WAITING.lock().map_err(|_| "busy")? = Some(send);
+        unsafe { kotoba_notify_permission(done) };
+        let status = receive.await.map_err(|_| "no answer".to_string())?;
+        return Ok(match status {
+            0 => "unknown",
+            2 => "blocked",
+            _ => "allowed",
+        }
+        .to_string());
+    }
+    #[cfg(not(target_os = "ios"))]
+    Ok("blocked".to_string())
+}
+
+/// Open Kofu's notification settings in the Settings app.
+#[tauri::command]
+async fn open_notification_settings() -> Result<(), String> {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe extern "C" {
+            fn kotoba_open_notification_settings();
+        }
+        unsafe { kotoba_open_notification_settings() };
+    }
+    Ok(())
+}
+
 /// A grade answered in a review notification, waiting for the schedule.
 #[derive(serde::Deserialize, serde::Serialize)]
 struct NotificationGrade {
@@ -2827,15 +3067,21 @@ struct NotificationGrade {
 }
 
 /// The grades answered in review notifications since last asked (kept by
-/// the notification bridge), taken: the file is emptied.
+/// the notification bridge), taken.
 #[tauri::command]
-async fn take_notification_grades(state: tauri::State<'_, AppState>) -> Result<Vec<NotificationGrade>, String> {
-    let path = state.mining_dir().join("notification-grades.jsonl");
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return Ok(Vec::new());
-    };
-    let _ = std::fs::write(&path, "");
-    Ok(text.lines().filter_map(|line| serde_json::from_str(line).ok()).collect())
+async fn take_notification_grades() -> Result<Vec<NotificationGrade>, String> {
+    #[cfg(target_os = "ios")]
+    {
+        unsafe extern "C" {
+            fn kotoba_take_notification_grades() -> *mut std::ffi::c_char;
+        }
+        let raw = unsafe { kotoba_take_notification_grades() };
+        let text = unsafe { std::ffi::CStr::from_ptr(raw) }.to_string_lossy().into_owned();
+        unsafe { libc_free(raw.cast()) };
+        return serde_json::from_str(&text).map_err(|err| format!("{err:#}"));
+    }
+    #[cfg(not(target_os = "ios"))]
+    Ok(Vec::new())
 }
 
 #[tauri::command]
@@ -4050,6 +4296,13 @@ pub fn run() {
             text_prompt,
             schedule_review_notifications,
             take_notification_grades,
+            notify_permission,
+            open_notification_settings,
+            sync_status,
+            sync_choose_folder,
+            sync_stop,
+            sync_now,
+            set_mined_schedule,
             set_orientation,
             music_note,
             music_catalog_search,

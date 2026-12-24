@@ -17,7 +17,8 @@ settingGroups:
   app:
     base:
       PRODUCT_NAME: Kotoba
-      PRODUCT_BUNDLE_IDENTIFIER: com.kotoba.player
+      # From desktop/.env, through Signing.xcconfig (scripts/ios.mjs).
+      PRODUCT_BUNDLE_IDENTIFIER: $(KOFU_BUNDLE_ID)
 targetTemplates:
   app:
     type: application
@@ -85,13 +86,17 @@ targets:
           NSAllowsLocalNetworking: true
     entitlements:
       path: desktop_iOS/desktop_iOS.entitlements
+    # The builder's team and bundle id (written from desktop/.env by
+    # scripts/ios.mjs; git-ignored).
+    configFiles:
+      debug: Signing.xcconfig
+      release: Signing.xcconfig
     scheme:
       environmentVariables:
         RUST_BACKTRACE: full
         RUST_LOG: info
     settings:
       base:
-        DEVELOPMENT_TEAM: 2D7H7BJQ2H
         CODE_SIGN_STYLE: Automatic
         ENABLE_BITCODE: false
         ARCHS: [arm64]
@@ -107,7 +112,7 @@ targets:
           $(inherited)
           -force_load $(PROJECT_DIR)/Externals/krkr2/libkrkr2_plugins.a
           $(PROJECT_DIR)/Externals/krkr2/libkrkr2_ios.a
-          $(PROJECT_DIR)/Externals/onscripter/libons_kofu.a
+          $(PROJECT_DIR)/Externals/onscripter/libons_embed.a
           -lc++ -liconv -lz -lbz2
           -framework AudioToolbox -framework AVFoundation -framework CoreAudio
           -framework CoreMedia -framework CoreVideo -framework VideoToolbox
@@ -143,6 +148,9 @@ targets:
     type: app-extension
     platform: iOS
     deploymentTarget: "18.0"
+    configFiles:
+      debug: Signing.xcconfig
+      release: Signing.xcconfig
     sources:
       - path: NotificationContent
     info:
@@ -161,9 +169,8 @@ targets:
             UNNotificationExtensionUserInteractionEnabled: true
     settings:
       base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.kotoba.player.NotificationContent
+        PRODUCT_BUNDLE_IDENTIFIER: $(KOFU_BUNDLE_ID).NotificationContent
         PRODUCT_NAME: NotificationContent
-        DEVELOPMENT_TEAM: 2D7H7BJQ2H
         CODE_SIGN_STYLE: Automatic
         ARCHS: [arm64]
         EXCLUDED_ARCHS[sdk=iphoneos*]: x86_64
