@@ -7,11 +7,17 @@
 
 #import <UIKit/UIKit.h>
 #import <UserNotifications/UserNotifications.h>
+#import <WebKit/WebKit.h>
+#import <objc/runtime.h>
 
 static NSString *const KofuPrefix = @"kofu-review-";
 static NSString *const KofuCategory = @"KOFU_REVIEW";
 
 static NSString *const KofuGradesKey = @"kofu.notificationGrades";
+/// Told of each grade given in a notification (lib.rs: the page books the
+/// notifications again, from the schedule with that grade in it).
+static void (*kofuGradedListener)(void);
+
 /// The card of the review notification last tapped, for the app to open.
 static NSString *const KofuOpenKey = @"kofu.notificationOpen";
 
@@ -48,6 +54,21 @@ static NSString *const KofuOpenKey = @"kofu.notificationOpen";
             NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
             NSArray *kept = [defaults arrayForKey:KofuGradesKey] ?: @[];
             [defaults setObject:[kept arrayByAddingObject:grade] forKey:KofuGradesKey];
+        }
+        // Kofu was woken in the background for the grade: a few seconds
+        // kept, for the page to book the next notifications (the next deck's
+        // when this one is done) without Kofu being opened.
+        if (kofuGradedListener) {
+            UIApplication *app = UIApplication.sharedApplication;
+            __block UIBackgroundTaskIdentifier task = [app beginBackgroundTaskWithName:@"kofu.rebook" expirationHandler:^{
+                [app endBackgroundTask:task];
+                task = UIBackgroundTaskInvalid;
+            }];
+            kofuGradedListener();
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), dispatch_get_main_queue(), ^{
+                if (task != UIBackgroundTaskInvalid) [app endBackgroundTask:task];
+                task = UIBackgroundTaskInvalid;
+            });
         }
     }
     completion();
@@ -92,7 +113,10 @@ void kotoba_schedule_reviews(const char *json, void (*done)(bool granted)) {
             for (NSDictionary *item in items) {
                 UNMutableNotificationContent *content = [UNMutableNotificationContent new];
                 content.title = item[@"title"] ?: @"Review";
-                content.body = item[@"front"] ?: @"";
+                // The word, and how to see its answer in the notification (a
+                // tap opens the app on the card instead).
+                NSString *front = item[@"front"] ?: @"";
+                content.body = front.length ? [front stringByAppendingString:@"\nHold to reveal"] : @"Hold to reveal";
                 content.sound = UNNotificationSound.defaultSound;
                 content.categoryIdentifier = KofuCategory;
                 content.threadIdentifier = @"kofu-review";
@@ -161,6 +185,11 @@ char *kotoba_take_notification_grades(void) {
     return strdup(text.UTF8String);
 }
 
+/// Who to tell of grades given in notifications.
+void kotoba_on_notification_grade(void (*listener)(void)) {
+    kofuGradedListener = listener;
+}
+
 /// The card of the notification tapped (and forget it), or "" for none.
 char *kotoba_take_notification_open(void) {
     NSUserDefaults *defaults = NSUserDefaults.standardUserDefaults;
@@ -194,4 +223,21 @@ void kotoba_open_notification_settings(void) {
         if (@available(iOS 16.0, *)) page = UIApplicationOpenNotificationSettingsURLString;
         [UIApplication.sharedApplication openURL:[NSURL URLWithString:page] options:@{} completionHandler:nil];
     });
+}
+
+// Sound without a tap just before it: by default the web view plays audio
+// only straight after a tap, so a card's word recording, fetched after
+// "Show Answer" (slow right after a notification opened Kofu), stayed
+// silent. Set on every web view's configuration before it's created (Tauri
+// has no setting for it).
+static id (*kofuWebViewInit)(id, SEL, CGRect, WKWebViewConfiguration *);
+
+static id kofu_web_view_init(id self, SEL command, CGRect frame, WKWebViewConfiguration *configuration) {
+    configuration.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+    return kofuWebViewInit(self, command, frame, configuration);
+}
+
+__attribute__((constructor)) static void kofu_web_view_sound(void) {
+    Method init = class_getInstanceMethod(WKWebView.class, @selector(initWithFrame:configuration:));
+    if (init) kofuWebViewInit = (void *)method_setImplementation(init, (IMP)kofu_web_view_init);
 }

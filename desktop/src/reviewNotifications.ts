@@ -8,6 +8,7 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { syncCards } from "./cardSync";
 import { gradeAt, type ReviewState } from "./StudyMode";
 import { planDecks } from "./deckPlan";
 import { groupCards, planLeaves, type MinedCard } from "./MiningPage";
@@ -120,6 +121,16 @@ export async function applyNotificationGrades(): Promise<number> {
   return applied;
 }
 
+let soon = 0;
+
+/** Book the notifications again a few seconds from now (again later if
+ * called meanwhile): after grades in the study screen, so a card just
+ * reviewed in Kofu isn't sent as a notification too. */
+export function rebookSoon(delay = 3000): void {
+  window.clearTimeout(soon);
+  soon = window.setTimeout(() => void syncReviewNotifications(), delay);
+}
+
 let running: Promise<void> | null = null;
 
 /** Grades from notifications applied, then the notifications booked again
@@ -128,7 +139,9 @@ export function syncReviewNotifications(): Promise<void> {
   if (running) return running.then(() => syncReviewNotifications());
   running = (async () => {
     try {
-      await applyNotificationGrades();
+      // Answers given in notifications sent to the other devices right away,
+      // so their deck counts match.
+      if (await applyNotificationGrades()) await syncCards();
       const settings = notifySettings();
       if (!NOTIFY_DEVICE) return;
       if (!settings.enabled) {

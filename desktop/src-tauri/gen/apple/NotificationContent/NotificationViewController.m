@@ -10,12 +10,15 @@
 #import <UserNotificationsUI/UserNotificationsUI.h>
 #import <AVFoundation/AVFoundation.h>
 
-@interface NotificationViewController : UIViewController <UNNotificationContentExtension, AVAudioPlayerDelegate>
+@interface NotificationViewController : UIViewController <UNNotificationContentExtension, AVAudioPlayerDelegate, AVSpeechSynthesizerDelegate>
 @property (nonatomic, strong) UIStackView *stack;
 @property (nonatomic, strong) UILabel *front;
 @property (nonatomic, strong) UIStackView *answer;
 @property (nonatomic, strong) UILabel *hint;
-@property (nonatomic, strong) NSMutableArray<NSURL *> *sounds;
+/// What Show Answer plays, in order: recordings (NSData) or words for the
+/// phone's Japanese voice (NSString, for a card with no recording).
+@property (nonatomic, strong) NSMutableArray *sounds;
+@property (nonatomic, strong) AVSpeechSynthesizer *voice;
 @property (nonatomic, strong) NSMutableArray<NSURL *> *opened;
 @property (nonatomic, strong) AVAudioPlayer *player;
 @property (nonatomic, assign) BOOL revealed;
@@ -84,9 +87,11 @@ static UILabel *KofuLabel(CGFloat size, UIFontWeight weight, UIColor *color) {
         label.text = meaning;
         [self.answer addArrangedSubview:label];
     }
+    // The attachments read now, into memory: played from iOS's store, a
+    // recording stayed silent.
+    BOOL hasWord = NO;
     for (UNNotificationAttachment *attachment in notification.request.content.attachments) {
-        if (![attachment.URL startAccessingSecurityScopedResource]) continue;
-        [self.opened addObject:attachment.URL];
+        if ([attachment.URL startAccessingSecurityScopedResource]) [self.opened addObject:attachment.URL];
         if ([attachment.identifier isEqualToString:@"image"]) {
             UIImage *image = [UIImage imageWithContentsOfFile:attachment.URL.path];
             if (image) {
@@ -98,11 +103,19 @@ static UILabel *KofuLabel(CGFloat size, UIFontWeight weight, UIColor *color) {
                 [self.answer addArrangedSubview:view];
             }
         } else if ([attachment.identifier isEqualToString:@"word"]) {
-            [self.sounds insertObject:attachment.URL atIndex:0];
+            NSData *sound = [NSData dataWithContentsOfURL:attachment.URL];
+            if (sound.length) {
+                [self.sounds insertObject:sound atIndex:0];
+                hasWord = YES;
+            }
         } else if ([attachment.identifier isEqualToString:@"clip"]) {
-            [self.sounds addObject:attachment.URL];
+            NSData *sound = [NSData dataWithContentsOfURL:attachment.URL];
+            if (sound.length) [self.sounds addObject:sound];
         }
     }
+    // No recording of the word: the phone's voice says it (as in the app).
+    NSString *say = [info[@"reading"] length] ? info[@"reading"] : info[@"front"];
+    if (!hasWord && say.length) [self.sounds insertObject:say atIndex:0];
     NSString *sentence = info[@"sentence"];
     if (sentence.length) {
         UILabel *label = KofuLabel(17, UIFontWeightRegular, UIColor.whiteColor);
@@ -142,16 +155,30 @@ static UILabel *KofuLabel(CGFloat size, UIFontWeight weight, UIColor *color) {
 
 - (void)playNext {
     if (!self.sounds.count) return;
-    NSURL *url = self.sounds.firstObject;
+    id next = self.sounds.firstObject;
     [self.sounds removeObjectAtIndex:0];
     [[AVAudioSession sharedInstance] setCategory:AVAudioSessionCategoryPlayback error:nil];
     [[AVAudioSession sharedInstance] setActive:YES error:nil];
-    self.player = [[AVAudioPlayer alloc] initWithContentsOfURL:url error:nil];
+    if ([next isKindOfClass:NSString.class]) {
+        AVSpeechUtterance *words = [AVSpeechUtterance speechUtteranceWithString:next];
+        words.voice = [AVSpeechSynthesisVoice voiceWithLanguage:@"ja-JP"];
+        if (!self.voice) {
+            self.voice = [AVSpeechSynthesizer new];
+            self.voice.delegate = self;
+        }
+        [self.voice speakUtterance:words];
+        return;
+    }
+    self.player = [[AVAudioPlayer alloc] initWithData:next error:nil];
     self.player.delegate = self;
     if (![self.player play]) [self playNext];
 }
 
 - (void)audioPlayerDidFinishPlaying:(AVAudioPlayer *)player successfully:(BOOL)flag {
+    [self playNext];
+}
+
+- (void)speechSynthesizer:(AVSpeechSynthesizer *)synthesizer didFinishSpeechUtterance:(AVSpeechUtterance *)utterance {
     [self playNext];
 }
 
@@ -163,6 +190,7 @@ static UILabel *KofuLabel(CGFloat size, UIFontWeight weight, UIColor *color) {
         return;
     }
     [self.player stop];
+    [self.voice stopSpeakingAtBoundary:AVSpeechBoundaryImmediate];
     // A grade (or opening the app): the app keeps it.
     completion(UNNotificationContentExtensionResponseOptionDismissAndForwardAction);
 }

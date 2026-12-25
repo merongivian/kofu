@@ -1495,10 +1495,19 @@ export default function App() {
     const refresh = () => void syncCards().then(() => syncReviewNotifications());
     const back = () => {
       if (document.visibilityState === "visible") refresh();
+      // Leaving (locked, home): booked from what was just studied, so cards
+      // reviewed in Kofu don't come again as notifications.
+      else void syncReviewNotifications();
     };
     refresh();
     document.addEventListener("visibilitychange", back);
-    return () => document.removeEventListener("visibilitychange", back);
+    // A grade given in a notification (Kofu woken in the background for it):
+    // the next notifications booked with it, the next deck's if it finished one.
+    const graded = listen("notification-graded", () => void syncReviewNotifications());
+    return () => {
+      document.removeEventListener("visibilitychange", back);
+      void graded.then((stop) => stop());
+    };
   }, []);
 
   return (

@@ -10,7 +10,7 @@ import GlassSelect from "./GlassSelect";
 import CardEditor, { type DeckChoice } from "./CardEditor";
 import CardBrowse from "./CardBrowse";
 import MiningSettings from "./MiningSettings";
-import { syncReviewNotifications } from "./reviewNotifications";
+import { rebookSoon, syncReviewNotifications } from "./reviewNotifications";
 import { syncCards } from "./cardSync";
 import { createdTimes, markCreated, markOpened, planDecks, type PlanDeck } from "./deckPlan";
 
@@ -1168,7 +1168,9 @@ function CardBrowser({
         first={study.first}
         cards={studyCards.map(studyView)}
         onGrade={(id, rating, review) => {
-          invoke("set_mined_review", { id, rating, review }).catch((err) => onError(String(err)));
+          invoke("set_mined_review", { id, rating, review })
+            .then(() => rebookSoon())
+            .catch((err) => onError(String(err)));
         }}
         onEdit={() => {
           // A hand-made or film deck's list is its own level; nothing to
@@ -1570,7 +1572,15 @@ export default function MiningPage({ onError, onBackChange, openCard }: Props) {
     };
     void refresh();
     document.addEventListener("visibilitychange", back);
-    return () => document.removeEventListener("visibilitychange", back);
+    // While on screen: answers from the other devices (e.g. the iPhone's
+    // notifications) taken every minute, so the counts here follow.
+    const poll = window.setInterval(async () => {
+      if (document.visibilityState === "visible" && (await syncCards())) await loadCards();
+    }, 60_000);
+    return () => {
+      window.clearInterval(poll);
+      document.removeEventListener("visibilitychange", back);
+    };
   }, [loadCards]);
 
   const groups = useMemo(() => groupCards(cards, decks), [cards, decks]);

@@ -3084,6 +3084,28 @@ async fn take_notification_grades() -> Result<Vec<NotificationGrade>, String> {
     Ok(Vec::new())
 }
 
+/// A grade given in a review notification (Kofu woken in the background):
+/// the page told ("notification-graded"), to book the next notifications.
+fn notification_grades_setup(#[allow(unused_variables)] app: &tauri::AppHandle) {
+    #[cfg(target_os = "ios")]
+    {
+        use std::sync::OnceLock;
+        use tauri::Emitter;
+        static APP: OnceLock<tauri::AppHandle> = OnceLock::new();
+        unsafe extern "C" {
+            fn kotoba_on_notification_grade(listener: extern "C" fn());
+        }
+        extern "C" fn graded() {
+            if let Some(app) = APP.get() {
+                let _ = app.emit("notification-graded", ());
+            }
+        }
+        if APP.set(app.clone()).is_ok() {
+            unsafe { kotoba_on_notification_grade(graded) };
+        }
+    }
+}
+
 /// The card of the review notification tapped to open Kofu (taken once).
 #[tauri::command]
 async fn take_notification_open() -> Result<Option<String>, String> {
@@ -4175,6 +4197,7 @@ pub fn run() {
             let music_catalog = Arc::new(jp_tv_core::music_catalog::MusicCatalog::new()?);
             app.manage(vn::VnState::new(data_dir.clone())?);
             vn::setup(app.handle());
+            notification_grades_setup(app.handle());
             let youtube_music = Arc::new(jp_tv_core::youtube_music::YouTubeMusic::new()?);
             let settings = AppSettings::load(&data_dir.join("settings.json"));
             let japan = JapanCatalog::open(japan_catalog::cache_path(&data_dir));
