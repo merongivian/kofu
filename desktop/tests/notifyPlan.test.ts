@@ -351,6 +351,66 @@ test("studying: types turned off and skipped decks don't matter (those rows are 
   assert.deepEqual(s.keys, ["m"]);
 });
 
+// Deck I'm studying, Nonstop: the deck keeps sending as its cards come due,
+// until another deck is studied.
+const studyingNonstop = order({ mode: "studying", studySend: "nonstop" });
+
+test("studying: One pass unless set otherwise", () => {
+  assert.equal(DEFAULT_ORDER.studySend, "once");
+  const b = deck("b", "custom", 5);
+  let s = run([b], studying, emptyState(), { studied: { key: "b", at: NOW } });
+  s = run([finish(b)], studying, s.state, {});
+  s = run([finish(b)], studying, s.state, {}, NOW + 4 * DAY);
+  assert.deepEqual(s.keys, []);
+});
+
+test("studying nonstop: caught up, nothing now; cards coming due send it again", () => {
+  const b = deck("b", "custom", 5);
+  let s = run([b], studyingNonstop, emptyState(), { studied: { key: "b", at: NOW } });
+  assert.deepEqual(s.keys, ["b"]);
+  s = run([finish(b)], studyingNonstop, s.state, {});
+  assert.deepEqual(s.keys, []);
+  assert.equal(s.state.run?.done, false);
+  s = run([finish(b)], studyingNonstop, s.state, {}, NOW + 4 * DAY);
+  assert.deepEqual(s.keys, ["b"]);
+});
+
+test("studying nonstop: another deck studied takes over for good", () => {
+  const a = deck("a", "custom", 9);
+  const b = deck("b", "custom", 5);
+  let s = run([a, b], studyingNonstop, emptyState(), { studied: { key: "a", at: NOW - 1000 } });
+  s = run([a, b], studyingNonstop, s.state, { studied: { key: "b", at: NOW } });
+  assert.deepEqual(s.keys, ["b"]);
+  s = run([a, finish(b)], studyingNonstop, s.state, { studied: { key: "b", at: NOW } }, NOW + 4 * DAY);
+  assert.deepEqual(s.keys, ["b"]);
+});
+
+test("studying nonstop: the deck deleted: nothing, and over", () => {
+  const b = deck("b", "custom", 5);
+  let s = run([b], studyingNonstop, emptyState(), { studied: { key: "b", at: NOW } });
+  s = run([], studyingNonstop, s.state, {});
+  assert.deepEqual(s.keys, []);
+  assert.equal(s.state.run?.done, true);
+});
+
+test("studying: switching One pass to Nonstop brings back a run that was over", () => {
+  const b = deck("b", "custom", 5);
+  let s = run([b], studying, emptyState(), { studied: { key: "b", at: NOW } });
+  s = run([finish(b)], studying, s.state, {});
+  assert.equal(s.state.run?.done, true);
+  s = run([finish(b)], studyingNonstop, s.state, {}, NOW + 4 * DAY);
+  assert.deepEqual(s.keys, ["b"]);
+});
+
+test("studying: deck order's Send doesn't change it", () => {
+  const b = deck("b", "custom", 5);
+  const o = order({ mode: "studying", send: "nonstop", studySend: "once" });
+  let s = run([b], o, emptyState(), { studied: { key: "b", at: NOW } });
+  s = run([finish(b)], o, s.state, {});
+  s = run([finish(b)], o, s.state, {}, NOW + 4 * DAY);
+  assert.deepEqual(s.keys, []);
+});
+
 test("switching back to deck order: as if studying never happened", () => {
   const decks = [deck("a", "custom", 9), deck("b", "custom", 5)];
   let s = run(decks, studying, emptyState(), { studied: { key: "b", at: NOW } });
@@ -457,6 +517,8 @@ test("later reviews only in nonstop deck order", () => {
   assert.equal(sendsLaterReviews(DEFAULT_ORDER), true);
   assert.equal(sendsLaterReviews({ ...DEFAULT_ORDER, send: "once" }), false);
   assert.equal(sendsLaterReviews({ ...DEFAULT_ORDER, mode: "studying" }), false);
+  assert.equal(sendsLaterReviews({ ...DEFAULT_ORDER, mode: "studying", studySend: "nonstop" }), true);
+  assert.equal(sendsLaterReviews({ ...DEFAULT_ORDER, mode: "studying", send: "once", studySend: "nonstop" }), true);
 });
 
 // --- Edits (Next, Skip) and changing the settings afterwards -------------------

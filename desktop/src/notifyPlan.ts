@@ -13,8 +13,9 @@
  * - Nonstop: finished decks come back when cards are due. One pass: a deck
  *   sent and finished doesn't, until a deck is opened in the app.
  *
- * Deck I'm studying: only the deck a card was last studied in, in the app,
- * until it's caught up; studying again starts it again.
+ * Deck I'm studying: only the deck a card was last studied in, in the app.
+ * One pass: until it's caught up; studying again starts it again. Nonstop:
+ * it keeps coming back as its cards are due, until another deck is studied.
  */
 
 import type { PlanCard } from "./deckPlan";
@@ -40,6 +41,8 @@ export type NotifyDeck = {
 export type DeckOrder = {
   mode: "order" | "studying";
   send: "nonstop" | "once";
+  /** Send, for Deck I'm studying (its own, so each mode keeps its choice). */
+  studySend: "nonstop" | "once";
   /** In order; a type left out comes last, on, newest first. */
   kinds: { kind: DeckKind; on: boolean; newestFirst: boolean }[];
   openingMakesNext: boolean;
@@ -48,6 +51,7 @@ export type DeckOrder = {
 export const DEFAULT_ORDER: DeckOrder = {
   mode: "order",
   send: "nonstop",
+  studySend: "once",
   kinds: KINDS.map(({ kind }) => ({ kind, on: true, newestFirst: kind !== "custom" })),
   openingMakesNext: true,
 };
@@ -113,8 +117,12 @@ export function nextDecks(
       state.run = { key: studied.key, start: studied.at, done: false };
     }
     const deck = state.run && byKey.get(state.run.key);
-    if (state.run && (!deck || finished(deck, now))) state.run.done = true;
-    return { decks: deck && state.run && !state.run.done ? [deck] : [], state };
+    if (state.run) {
+      // Nonstop: over only when the deck is gone (even one a pass ended).
+      state.run.done = order.studySend === "nonstop" ? !deck : state.run.done || !deck || finished(deck, now);
+    }
+    const sending = deck && state.run && !state.run.done && !finished(deck, now);
+    return { decks: sending ? [deck] : [], state };
   }
 
   const types = kindsOf(order);
@@ -198,7 +206,8 @@ export function deckStatus(deck: NotifyDeck, now = Date.now()): { count: number;
 
 /** Reviews that come due later are booked at their time only when the
  * notifications go on (nonstop deck order); a run or a pass ends instead. */
-export const sendsLaterReviews = (order: DeckOrder) => order.mode === "order" && order.send === "nonstop";
+export const sendsLaterReviews = (order: DeckOrder) =>
+  (order.mode === "order" ? order.send : order.studySend) === "nonstop";
 
 type SendCard = PlanCard & { review?: unknown };
 

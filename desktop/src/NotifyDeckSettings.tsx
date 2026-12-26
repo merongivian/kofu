@@ -69,9 +69,11 @@ export function NotifyDeckRows({
   const now = first
     ? (names[first.key] ?? "Deck")
     : order.mode === "studying"
-      ? run?.done
-        ? "Done"
-        : "Study a deck to start"
+      ? !run
+        ? "Study a deck to start"
+        : run.done
+          ? "Done"
+          : "Nothing due"
       : "Nothing due";
   return (
     <>
@@ -91,20 +93,23 @@ export function NotifyDeckRows({
         <span>Up next</span>
         <span className="form-value form-link">{now}</span>
       </button>
+      <div className="form-row">
+        <span>Send</span>
+        <GlassSelect
+          className="form-select"
+          value={order.mode === "order" ? order.send : order.studySend}
+          aria-label="Send"
+          onChange={(event) => {
+            const value = event.target.value as DeckOrder["send"];
+            onChange(order.mode === "order" ? { ...order, send: value } : { ...order, studySend: value });
+          }}
+        >
+          <option value="nonstop">Nonstop</option>
+          <option value="once">One pass</option>
+        </GlassSelect>
+      </div>
       {order.mode === "order" && (
         <>
-          <div className="form-row">
-            <span>Send</span>
-            <GlassSelect
-              className="form-select"
-              value={order.send}
-              aria-label="Send"
-              onChange={(event) => onChange({ ...order, send: event.target.value as DeckOrder["send"] })}
-            >
-              <option value="nonstop">Nonstop</option>
-              <option value="once">One pass</option>
-            </GlassSelect>
-          </div>
           <button className="form-row form-button" onClick={() => onOpen("decks")}>
             <span>Decks</span>
             <span className="form-value form-link">{decksSummary(order)}</span>
@@ -311,7 +316,13 @@ export function NotifyUpNextPage({
         </section>
       ) : (
         <p className="form-note">
-          {studying ? (notifyState().run?.done ? "Done. Study a deck to start again." : "Study a deck to start.") : "Nothing due."}
+          {studying
+            ? !notifyState().run
+              ? "Study a deck to start."
+              : notifyState().run?.done
+                ? "Done. Study a deck to start again."
+                : "Nothing due."
+            : "Nothing due."}
         </p>
       )}
       {more > 0 && <p className="form-note up-next-more">and {more} more {more === 1 ? "deck" : "decks"}</p>}
