@@ -12,7 +12,16 @@ import { syncCards } from "./cardSync";
 import { gradeAt } from "./StudyMode";
 import { getPlan } from "./deckPlan";
 import { groupCards, planLeaves, type MinedCard } from "./MiningPage";
-import { cardsToSend, DEFAULT_ORDER, emptyState, nextDecks, sendsLaterReviews, type DeckOrder, type NotifyDeck, type NotifyState } from "./notifyPlan";
+import {
+  DEFAULT_ORDER,
+  emptyState,
+  fillSlots,
+  laterDecks,
+  nextDecks,
+  type DeckOrder,
+  type NotifyDeck,
+  type NotifyState,
+} from "./notifyPlan";
 
 /** Notifications are for the iPhone only (the one in your pocket); iPad
  * and Mac don't send them. */
@@ -132,14 +141,11 @@ export function syncReviewNotifications(): Promise<void> {
         invoke<MinedCard[]>("list_mined_cards"),
         invoke<string[]>("list_mined_decks"),
       ]);
-      const deckCards = currentDeck(cards, decks);
-      const times = slots(settings, MAX);
-      const title = `Review · ${deckName(deckCards[0]) ?? "Kofu"}`;
-      const items = cardsToSend(deckCards, times, sendsLaterReviews(settings.order)).map(({ card, at }) => ({
+      const items = bookings(cards, decks).items.map(({ card, at }) => ({
         id: `${card.id}-${at}`,
         card: card.id,
         at: Math.round(at / 1000),
-        title,
+        title: `Review · ${deckName(card) ?? "Kofu"}`,
         front: card.word ?? card.text,
         reading: card.word ? (card.reading ?? null) : null,
         meaning: card.definition ?? card.details?.definitions[0]?.text ?? null,
@@ -186,6 +192,33 @@ export function notifyDecks(cards: MinedCard[], decks: string[]): { all: NotifyD
   });
   saveNotifyState(out.state);
   return { all, order: out.decks };
+}
+
+/** The deck Deck I'm studying would send from (being studied, its run not
+ * over), whatever Send from is now; null if none. */
+export function studyingDeck(all: NotifyDeck[]): string | null {
+  const plan = getPlan();
+  const { state } = nextDecks(all, { ...notifySettings().order, mode: "studying" }, notifyState(), {
+    opened: plan.opened ?? null,
+    studied: plan.studied ?? null,
+  });
+  return state.run && !state.run.done ? state.run.key : null;
+}
+
+/** What's booked: the decks in order filling the times, one deck after
+ * another, then reviews coming due in decks that come back. */
+export function bookings(cards: MinedCard[], decks: string[]) {
+  const settings = notifySettings();
+  const { all, order } = notifyDecks(cards, decks);
+  const byId = new Map(cards.map((card) => [card.id, card]));
+  const own = (deck: NotifyDeck) => ({
+    key: deck.key,
+    cards: deck.cards.map((card) => byId.get((card as MinedCard).id)).filter((card): card is MinedCard => !!card),
+  });
+  const items = settings.enabled
+    ? fillSlots(order.map(own), laterDecks(all, settings.order, notifyState()).map(own), slots(settings, MAX))
+    : [];
+  return { all, order, items };
 }
 
 /** The same, the cards and decks loaded (Settings' Up next). */

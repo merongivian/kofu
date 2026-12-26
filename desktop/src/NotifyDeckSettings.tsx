@@ -17,9 +17,9 @@ import {
   type DeckOrder,
   type NotifyDeck,
 } from "./notifyPlan";
-import { loadNotifyDecks, notifyState, saveNotifyState, syncReviewNotifications } from "./reviewNotifications";
+import { loadNotifyDecks, notifyState, saveNotifyState, studyingDeck, syncReviewNotifications } from "./reviewNotifications";
 
-export type NotifyPage = "main" | "decks" | "up-next";
+export type NotifyPage = "main" | "decks" | "up-next" | "pick" | "pick-order" | "study";
 
 const labelOf = (kind: DeckKind) => KINDS.find((k) => k.kind === kind)?.label ?? kind;
 
@@ -65,6 +65,8 @@ export function NotifyDeckRows({
   data: { all: NotifyDeck[]; order: NotifyDeck[] } | null;
 }) {
   const first = data?.order[0];
+  // Picked decks still there (a deleted one isn't counted).
+  const pickedCount = order.picked.filter((key) => !data || data.all.some((deck) => deck.key === key)).length;
   const run = notifyState().run;
   const now = first
     ? (names[first.key] ?? "Deck")
@@ -83,36 +85,63 @@ export function NotifyDeckRows({
           className="form-select"
           value={order.mode}
           aria-label="Send from"
-          onChange={(event) => onChange({ ...order, mode: event.target.value as DeckOrder["mode"] })}
+          onChange={(event) => {
+            const mode = event.target.value as DeckOrder["mode"];
+            // Picked decks: chosen only once decks are picked (Done); Back
+            // leaves Send from as it was.
+            if (mode === "picked") onOpen("pick");
+            // Deck I'm studying with no deck being studied: pick one first
+            // (Back leaves it as it was, too).
+            else if (mode === "studying" && !studyingDeck(data?.all ?? [])) onOpen("study");
+            else onChange({ ...order, mode });
+          }}
         >
           <option value="order">Deck order</option>
+          <option value="picked">Picked decks</option>
           <option value="studying">Deck I'm studying</option>
         </GlassSelect>
       </div>
-      <button className="form-row form-button" onClick={() => onOpen("up-next")}>
-        <span>Up next</span>
-        <span className="form-value form-link">{now}</span>
-      </button>
+      {order.mode === "studying" && (
+        <button className="form-row form-button" onClick={() => onOpen("study")}>
+          <span>Deck</span>
+          <span className="form-value form-link">{run && !run.done ? (names[run.key] ?? "Deck") : "Choose…"}</span>
+        </button>
+      )}
+      {order.mode !== "studying" && (
+        <button className="form-row form-button" onClick={() => onOpen("up-next")}>
+          <span>Up next</span>
+          <span className="form-value form-link">{now}</span>
+        </button>
+      )}
       <div className="form-row">
         <span>Send</span>
         <GlassSelect
           className="form-select"
-          value={order.mode === "order" ? order.send : order.studySend}
+          value={order.mode === "studying" ? order.studySend : order.send}
           aria-label="Send"
           onChange={(event) => {
             const value = event.target.value as DeckOrder["send"];
-            onChange(order.mode === "order" ? { ...order, send: value } : { ...order, studySend: value });
+            onChange(order.mode === "studying" ? { ...order, studySend: value } : { ...order, send: value });
           }}
         >
           <option value="nonstop">Nonstop</option>
           <option value="once">One pass</option>
         </GlassSelect>
       </div>
-      {order.mode === "order" && (
+      {order.mode !== "studying" && (
         <>
-          <button className="form-row form-button" onClick={() => onOpen("decks")}>
+          <button
+            className="form-row form-button"
+            onClick={() => onOpen(order.mode === "picked" ? "pick" : "decks")}
+          >
             <span>Decks</span>
-            <span className="form-value form-link">{decksSummary(order)}</span>
+            <span className="form-value form-link">
+              {order.mode === "picked"
+                ? pickedCount
+                  ? `${pickedCount} ${pickedCount === 1 ? "deck" : "decks"}`
+                  : "None"
+                : decksSummary(order)}
+            </span>
           </button>
           <label className="form-row">
             <span>Opening a deck makes it next</span>
@@ -251,6 +280,242 @@ export function NotifyDecksPage({
   );
 }
 
+/** Picked decks › Order: the decks ticked, dragged into order (like Decks'
+ * types). Works on the draft; Done keeps it. */
+export function PickedOrderPage({
+  names,
+  data,
+  list,
+  onChange,
+}: {
+  names: Record<string, string>;
+  data: { all: NotifyDeck[]; order: NotifyDeck[] } | null;
+  list: string[];
+  onChange: (list: string[]) => void;
+}) {
+  const byKey = new Map((data?.all ?? []).map((deck) => [deck.key, deck]));
+  const listRef = useRef<HTMLDivElement>(null);
+  const [dragging, setDragging] = useState<string | null>(null);
+  const [draft, setDraft] = useState<string[] | null>(null);
+  const shown = (draft ?? list).filter((key) => byKey.has(key));
+  const onMove = (event: React.PointerEvent) => {
+    if (!dragging || !listRef.current) return;
+    const rows = [...listRef.current.querySelectorAll<HTMLElement>("[data-key]")];
+    const at = rows.findIndex((row) => {
+      const box = row.getBoundingClientRect();
+      return event.clientY < box.top + box.height / 2;
+    });
+    const without = shown.filter((key) => key !== dragging);
+    const index = at < 0 ? without.length : Math.min(at, without.length);
+    setDraft([...without.slice(0, index), dragging, ...without.slice(index)]);
+  };
+  const onUp = () => {
+    if (draft) onChange(draft);
+    setDragging(null);
+    setDraft(null);
+  };
+  if (!data) return null;
+  return (
+    <section className="form-group" ref={listRef} onPointerMove={onMove} onPointerUp={onUp} onPointerCancel={onUp}>
+      {shown.map((key) => {
+        const status = deckStatus(byKey.get(key)!);
+        return (
+          <div key={key} data-key={key} className={`form-row form-order-row${dragging === key ? " dragging" : ""}`}>
+            <span
+              className="form-drag"
+              aria-label={`Move ${names[key] ?? "deck"}`}
+              role="button"
+              tabIndex={0}
+              onPointerDown={(event) => {
+                try {
+                  listRef.current?.setPointerCapture(event.pointerId);
+                } catch {
+                  // Already lifted: the moves still reach the list.
+                }
+                setDragging(key);
+              }}
+              onKeyDown={(event) => {
+                const step = event.key === "ArrowUp" ? -1 : event.key === "ArrowDown" ? 1 : 0;
+                const from = shown.indexOf(key);
+                const to = from + step;
+                if (!step || to < 0 || to >= shown.length) return;
+                event.preventDefault();
+                const next = [...shown];
+                [next[from], next[to]] = [next[to], next[from]];
+                onChange(next);
+              }}
+            >
+              <svg viewBox="0 0 16 16" width="16" height="16" aria-hidden="true">
+                <path d="M2 4.5h12M2 8h12M2 11.5h12" stroke="currentColor" strokeWidth="1.6" strokeLinecap="round" />
+              </svg>
+            </span>
+            <div className="form-order-main">
+              <span className="up-next-name">{names[key] ?? "Deck"}</span>
+              <span className="form-value">{status.count ? `${status.count} ${status.label}` : "done"}</span>
+            </div>
+          </div>
+        );
+      })}
+    </section>
+  );
+}
+
+/** Picked decks: tick decks (several); ticked ones go to the end of the
+ * draft. Order, then Done (in the header), keep it. */
+export function PickDecksPage({
+  names,
+  data,
+  list,
+  onChange,
+}: {
+  names: Record<string, string>;
+  data: { all: NotifyDeck[]; order: NotifyDeck[] } | null;
+  list: string[];
+  onChange: (list: string[]) => void;
+}) {
+  const picked = new Set(list);
+  return (
+    <DeckPicker
+      names={names}
+      data={data}
+      picked={picked}
+      onToggle={(keys, on) =>
+        onChange(on ? [...list, ...keys.filter((key) => !picked.has(key))] : list.filter((key) => !keys.includes(key)))
+      }
+    />
+  );
+}
+
+/** Deck I'm studying › Deck: one deck, picked here as if studied in the app. */
+export function StudyDeckPage({
+  names,
+  data,
+  onPick,
+}: {
+  names: Record<string, string>;
+  data: { all: NotifyDeck[]; order: NotifyDeck[] } | null;
+  onPick: (key: string) => void;
+}) {
+  const run = notifyState().run;
+  const current = run && !run.done ? run.key : null;
+  return (
+    <DeckPicker
+      names={names}
+      data={data}
+      single
+      picked={new Set(current ? [current] : [])}
+      onToggle={(keys, on) => on && keys[0] && onPick(keys[0])}
+    />
+  );
+}
+
+/** Every deck by type, shows opened to their episodes or chapters, ticked
+ * when picked (`single`: one at a time, no "All"). */
+function DeckPicker({
+  names,
+  data,
+  picked,
+  onToggle: toggle,
+  single = false,
+}: {
+  names: Record<string, string>;
+  data: { all: NotifyDeck[]; order: NotifyDeck[] } | null;
+  picked: Set<string>;
+  onToggle: (keys: string[], on: boolean) => void;
+  single?: boolean;
+}) {
+  const [expanded, setExpanded] = useState<Set<string>>(new Set());
+  if (!data) return null;
+  const sorter = (a: string, b: string) => a.localeCompare(b, undefined, { numeric: true, sensitivity: "base" });
+  const nameOf = (key: string) => names[key] ?? "Deck";
+  return (
+    <>
+      {KINDS.map(({ kind, label }) => {
+        const decks = data.all.filter((deck) => deck.kind === kind);
+        if (!decks.length) return null;
+        // A show's episodes (keys "show#season#episode") go under it.
+        const groups = new Map<string, NotifyDeck[]>();
+        for (const deck of decks) {
+          const group = deck.key.includes("#") ? deck.key.slice(0, deck.key.indexOf("#")) : deck.key;
+          groups.set(group, [...(groups.get(group) ?? []), deck]);
+        }
+        const rows = [...groups.entries()]
+          .map(([group, items]) => ({
+            group,
+            items: items.sort((a, b) => sorter(nameOf(a.key), nameOf(b.key))),
+            title: items.length > 1 || items[0].key.includes("#") ? nameOf(items[0].key).split(" · ")[0] : nameOf(items[0].key),
+          }))
+          .sort((a, b) => sorter(a.title, b.title));
+        return (
+          <div key={kind}>
+            <h3 className="form-heading">{label}</h3>
+            <section className="form-group">
+              {rows.map(({ group, items, title }) => {
+                if (items.length === 1 && !items[0].key.includes("#")) {
+                  const key = items[0].key;
+                  return (
+                    <button key={key} className="form-row form-button" aria-pressed={picked.has(key)} onClick={() => toggle([key], !picked.has(key))}>
+                      <span className="up-next-name">{title}</span>
+                      {picked.has(key) && <span className="form-check" aria-hidden="true">✓</span>}
+                    </button>
+                  );
+                }
+                const keys = items.map((deck) => deck.key);
+                const count = keys.filter((key) => picked.has(key)).length;
+                const isOpen = expanded.has(group);
+                return (
+                  <div key={group}>
+                    <button
+                      className="form-row form-button"
+                      aria-expanded={isOpen}
+                      onClick={() =>
+                        setExpanded((now) => {
+                          const next = new Set(now);
+                          if (next.has(group)) next.delete(group);
+                          else next.add(group);
+                          return next;
+                        })
+                      }
+                    >
+                      <span className="up-next-name">{title}</span>
+                      <span className="form-value">
+                        {count ? (single ? "✓" : `${count} of ${keys.length}`) : keys.length}
+                        <span className={`form-chevron${isOpen ? " open" : ""}`} aria-hidden="true">›</span>
+                      </span>
+                    </button>
+                    {isOpen && (
+                      <>
+                        {!single && (
+                          <button className="form-row form-button form-sub" onClick={() => toggle(keys, count < keys.length)}>
+                            <span>All</span>
+                            {count === keys.length && <span className="form-check" aria-hidden="true">✓</span>}
+                          </button>
+                        )}
+                        {items.map((deck) => (
+                          <button
+                            key={deck.key}
+                            className="form-row form-button form-sub"
+                            aria-pressed={picked.has(deck.key)}
+                            onClick={() => toggle([deck.key], !picked.has(deck.key))}
+                          >
+                            <span className="up-next-name">{nameOf(deck.key).split(" · ").slice(1).join(" · ") || nameOf(deck.key)}</span>
+                            {picked.has(deck.key) && <span className="form-check" aria-hidden="true">✓</span>}
+                          </button>
+                        ))}
+                      </>
+                    )}
+                  </div>
+                );
+              })}
+            </section>
+          </div>
+        );
+      })}
+      {!data.all.length && <p className="form-note">No decks yet.</p>}
+    </>
+  );
+}
+
 const UP_NEXT = 5;
 const SWIPE = 150;
 
@@ -293,7 +558,7 @@ export function NotifyUpNextPage({
                   studying ? null : (
                     <>
                       {index > 0 && (
-                        <button className="swipe-action next" onClick={() => edit((state) => sendNext(state, deck))}>
+                        <button className="swipe-action next" onClick={() => edit((state) => sendNext(state, deck, Date.now(), order.mode === "picked"))}>
                           Next
                         </button>
                       )}
@@ -308,7 +573,6 @@ export function NotifyUpNextPage({
                 <span className="up-next-name">{names[deck.key] ?? "Deck"}</span>
                 <span className="form-value">
                   {status.count} {status.label}
-                  {index === 0 ? " · now" : ""}
                 </span>
               </SwipeRow>
             );

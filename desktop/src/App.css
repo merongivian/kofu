@@ -10092,3 +10092,45 @@ kbd {
   font-size: 15px;
   cursor: pointer;
 }
+
+/* Picked decks: the list and Add Decks. */
+.swipe-row-main .form-drag-inline {
+  width: 28px;
+  margin-left: -6px;
+  flex: 0 0 28px;
+}
+
+.swipe-action.remove {
+  background: #d9434b;
+}
+
+[data-key].dragging .swipe-row-main {
+  background: #161c27;
+}
+
+.form-row.form-add > span {
+  color: var(--accent);
+}
+
+.form-row.form-sub {
+  padding-left: 32px;
+}
+
+.form-chevron {
+  display: inline-block;
+  margin-left: 8px;
+  transition: transform 0.18s ease;
+}
+
+.form-chevron.open {
+  transform: rotate(90deg);
+}
+
+.form-group > [data-key]:first-child > .swipe-row {
+  border-top: 0;
+}
+
+/* Settings header's Order / Done (picking decks). */
+.mining-settings .card-editor-save.settings-action {
+  visibility: visible;
+}

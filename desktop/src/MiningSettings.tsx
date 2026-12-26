@@ -5,11 +5,15 @@ import GlassSelect from "./GlassSelect";
 import {
   NotifyDeckRows,
   NotifyDecksPage,
+  PickDecksPage,
+  StudyDeckPage,
+  PickedOrderPage,
   NotifyUpNextPage,
   useNotifyDecks,
   type NotifyPage,
 } from "./NotifyDeckSettings";
 import { type DeckOrder } from "./notifyPlan";
+import { markStudied } from "./deckPlan";
 import {
   clearSyncError,
   lastError,
@@ -129,8 +133,36 @@ export default function MiningSettings({
     });
   };
   const changeOrder = (order: DeckOrder) => change({ order });
-  const pageTitle = page === "main" ? "Settings" : page === "decks" ? "Decks" : "Up next";
-  const back = () => (page === "main" ? onClose() : setPage("main"));
+  const pageTitle =
+    page === "main"
+      ? "Settings"
+      : page === "decks"
+        ? "Decks"
+        : page === "pick"
+          ? "Pick Decks"
+          : page === "pick-order"
+            ? "Order"
+          : page === "study"
+            ? "Deck"
+            : "Up next";
+  // Picked decks: the decks ticked and their order, kept only with Done.
+  const [draft, setDraft] = useState<string[]>([]);
+  const open = (next: NotifyPage) => {
+    if (next === "pick") setDraft(settings.order.picked.filter((key) => !decks || decks.all.some((deck) => deck.key === key)));
+    setPage(next);
+  };
+  const finishPicking = () => {
+    changeOrder({ ...settings.order, mode: "picked", picked: draft });
+    setPage("main");
+  };
+  // Back from picking: nothing kept (Send from stays as it was).
+  const back = () => (page === "main" ? onClose() : setPage(page === "pick-order" ? "pick" : "main"));
+  const action =
+    page === "pick" && draft.length > 1
+      ? { label: "Order", run: () => setPage("pick-order") }
+      : (page === "pick" && draft.length === 1) || page === "pick-order"
+        ? { label: "Done", run: finishPicking }
+        : null;
   return (
     <div
       className="card-editor-layer"
@@ -155,11 +187,40 @@ export default function MiningSettings({
             <span className="card-editor-cancel">{page === "main" ? "Done" : "Back"}</span>
           </button>
           <strong>{pageTitle}</strong>
-          <span className="card-editor-save" aria-hidden="true" />
+          {action ? (
+            <button className="card-editor-save settings-action" onClick={action.run}>
+              {action.label}
+            </button>
+          ) : (
+            <span className="card-editor-save" aria-hidden="true" />
+          )}
         </header>
         {page === "decks" ? (
           <div className="card-editor-body">
             <NotifyDecksPage order={settings.order} onChange={changeOrder} />
+          </div>
+        ) : page === "pick" ? (
+          <div className="card-editor-body">
+            <PickDecksPage names={deckNames} data={decks} list={draft} onChange={setDraft} />
+          </div>
+        ) : page === "pick-order" ? (
+          <div className="card-editor-body">
+            <PickedOrderPage names={deckNames} data={decks} list={draft} onChange={setDraft} />
+          </div>
+        ) : page === "study" ? (
+          <div className="card-editor-body">
+            <StudyDeckPage
+              names={deckNames}
+              data={decks}
+              onPick={(key) => {
+                // As if a card of it were studied in the app: a new run (and
+                // Send from becomes Deck I'm studying, if it wasn't).
+                markStudied(key);
+                setPage("main");
+                if (settings.order.mode !== "studying") changeOrder({ ...settings.order, mode: "studying" });
+                else void syncReviewNotifications().then(refresh);
+              }}
+            />
           </div>
         ) : page === "up-next" ? (
           <div className="card-editor-body">
@@ -281,7 +342,7 @@ export default function MiningSettings({
                     <NotifyDeckRows
                       order={settings.order}
                       onChange={changeOrder}
-                      onOpen={setPage}
+                      onOpen={open}
                       names={deckNames}
                       data={decks}
                     />

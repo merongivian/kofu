@@ -6,6 +6,8 @@ import assert from "node:assert/strict";
 import {
   DEFAULT_ORDER,
   cardsToSend,
+  fillSlots,
+  laterDecks,
   sendsLaterReviews,
   deckStatus,
   emptyState,
@@ -418,6 +420,121 @@ test("switching back to deck order: as if studying never happened", () => {
   assert.deepEqual(s.keys, ["a", "b"]);
 });
 
+// --- Picked decks: a list made by hand -------------------------------------------
+
+const picked = (list: string[], patch: Partial<DeckOrder> = {}) => order({ mode: "picked", picked: list, ...patch });
+
+test("picked: nothing picked by default, nothing sent", () => {
+  assert.deepEqual(DEFAULT_ORDER.picked, []);
+  assert.deepEqual(run([deck("a", "custom", 9)], picked([])).keys, []);
+});
+
+test("picked: the list's order, not types or dates", () => {
+  const decks = [deck("own", "custom", 9), deck("v", "video", 1), deck("m", "manga", 5)];
+  assert.deepEqual(run(decks, picked(["m", "own", "v"])).keys, ["m", "own", "v"]);
+});
+
+test("picked: decks not on the list never sent, even opened", () => {
+  const decks = [deck("a", "custom", 9), deck("b", "custom", 5)];
+  const s = run(decks, picked(["a"]), emptyState(), { opened: { key: "b", at: NOW } });
+  assert.deepEqual(s.keys, ["a"]);
+});
+
+test("picked: a deck stays until finished, then the next one down, around to the top", () => {
+  const [a, b, c] = [deck("a", "custom", 9), deck("b", "video", 5), deck("c", "manga", 1)];
+  const o = picked(["a", "b", "c"]);
+  let s = run([a, b, c], o);
+  assert.deepEqual(s.keys, ["a", "b", "c"]);
+  s = run([a, b, c], o, s.state);
+  assert.deepEqual(s.keys, ["a", "b", "c"]);
+  s = run([finish(a), b, c], o, s.state);
+  assert.deepEqual(s.keys, ["b", "c"]);
+  s = run([finish(a), b, finish(c)], o, s.state);
+  assert.deepEqual(s.keys, ["b"]);
+  // b done, a has a card due again (nonstop): back around to the top.
+  s = run([deck("a", "custom", 9, "xd"), finish(b), finish(c)], o, s.state);
+  assert.deepEqual(s.keys, ["a"]);
+});
+
+test("picked: after the current one, carries on below it, then wraps", () => {
+  const decks = [deck("a", "custom", 9), deck("b", "custom", 5), deck("c", "custom", 1)];
+  const o = picked(["a", "b", "c"]);
+  let s = run(decks, o, emptyState(), { opened: { key: "b", at: NOW } });
+  assert.deepEqual(s.keys, ["b", "c", "a"]);
+  s = run([decks[0], finish(decks[1]), decks[2]], o, s.state);
+  assert.deepEqual(s.keys, ["c", "a"]);
+});
+
+test("picked: one pass goes down the list once; opening a listed deck starts again", () => {
+  const [a, b] = [deck("a", "custom", 9), deck("b", "custom", 5)];
+  const o = picked(["a", "b"], { send: "once" });
+  let s = run([a, b], o);
+  s = run([finish(a), b], o, s.state);
+  assert.deepEqual(s.keys, ["b"]);
+  s = run([finish(a), finish(b)], o, s.state);
+  assert.deepEqual(s.keys, []);
+  s = run([a, b].map(finish), o, s.state, {}, NOW + 4 * DAY);
+  assert.deepEqual(s.keys, []);
+  s = run([a, b].map(finish), o, s.state, { opened: { key: "a", at: NOW + 4 * DAY } }, NOW + 4 * DAY);
+  assert.deepEqual(s.keys, ["a", "b"]);
+});
+
+test("picked: opening a listed deck makes it next, unless turned off", () => {
+  const decks = [deck("a", "custom", 9), deck("b", "custom", 5)];
+  assert.deepEqual(run(decks, picked(["a", "b"]), emptyState(), { opened: { key: "b", at: NOW } }).keys, ["b", "a"]);
+  const off = picked(["a", "b"], { openingMakesNext: false });
+  assert.deepEqual(run(decks, off, emptyState(), { opened: { key: "b", at: NOW } }).keys, ["a", "b"]);
+});
+
+test("picked: a deleted deck on the list is passed over", () => {
+  const decks = [deck("a", "custom", 9), deck("c", "custom", 1)];
+  assert.deepEqual(run(decks, picked(["gone", "c", "a"])).keys, ["c", "a"]);
+});
+
+test("picked: reordering keeps the current deck first, the rest in the new order", () => {
+  const decks = [deck("a", "custom", 9), deck("b", "custom", 5), deck("c", "custom", 1)];
+  let s = run(decks, picked(["a", "b", "c"]));
+  s = run(decks, picked(["c", "b", "a"]), s.state);
+  assert.deepEqual(s.keys, ["a", "c", "b"]);
+});
+
+test("picked: removing the current deck from the list moves on", () => {
+  const decks = [deck("a", "custom", 9), deck("b", "custom", 5)];
+  let s = run(decks, picked(["a", "b"]));
+  s = run(decks, picked(["b"]), s.state);
+  assert.deepEqual(s.keys, ["b"]);
+});
+
+test("picked: Skip and Next work as in deck order", () => {
+  const decks = [deck("a", "custom", 9), deck("b", "custom", 5), deck("c", "custom", 1)];
+  const o = picked(["a", "b", "c"]);
+  let s = run(decks, o);
+  s = run(decks, o, skipDeck(s.state, "a"));
+  assert.deepEqual(s.keys, ["b", "c"]);
+  s = run(decks, o, sendNext(s.state, decks[2], NOW + 1000, true), {}, NOW + 1000);
+  assert.deepEqual(s.keys, ["c", "b"]);
+});
+
+test("picked: types turned off don't matter (the list is the choice)", () => {
+  const o = picked(["m"], { kinds: DEFAULT_ORDER.kinds.map((k) => ({ ...k, on: false })) });
+  assert.deepEqual(run([deck("m", "manga", 1)], o).keys, ["m"]);
+});
+
+test("picked: a state saved before picked decks existed still works", () => {
+  const old = { current: null, last: {}, pass: null, run: null, skipped: [] } as unknown as NotifyState;
+  assert.deepEqual(run([deck("a", "custom", 9)], picked(["a"]), old).keys, ["a"]);
+});
+
+test("picked then back to deck order: deck order carries on as it was", () => {
+  const decks = [deck("a", "custom", 9), deck("b", "custom", 5), deck("c", "custom", 1)];
+  let s = run(decks);
+  assert.deepEqual(s.keys, ["a", "b", "c"]);
+  s = run(decks, picked(["c"]), s.state);
+  assert.deepEqual(s.keys, ["c"]);
+  s = run(decks, order(), s.state);
+  assert.equal(s.keys.length, 3);
+});
+
 // --- Pure ------------------------------------------------------------------------
 
 test("the state given isn't changed", () => {
@@ -519,6 +636,8 @@ test("later reviews only in nonstop deck order", () => {
   assert.equal(sendsLaterReviews({ ...DEFAULT_ORDER, mode: "studying" }), false);
   assert.equal(sendsLaterReviews({ ...DEFAULT_ORDER, mode: "studying", studySend: "nonstop" }), true);
   assert.equal(sendsLaterReviews({ ...DEFAULT_ORDER, mode: "studying", send: "once", studySend: "nonstop" }), true);
+  assert.equal(sendsLaterReviews({ ...DEFAULT_ORDER, mode: "picked" }), true);
+  assert.equal(sendsLaterReviews({ ...DEFAULT_ORDER, mode: "picked", send: "once" }), false);
 });
 
 // --- Edits (Next, Skip) and changing the settings afterwards -------------------
@@ -547,4 +666,135 @@ test("skipped decks stay skipped when the settings change", () => {
   let s = run(decks, order({ mode: "studying" }), state, { studied: { key: "a", at: NOW } });
   s = run(decks, order(), s.state);
   assert.deepEqual(s.keys, ["b", "v"]);
+});
+
+// --- Each way of picking keeps its own bookmark ------------------------------------
+
+test("bookmarks: Picked decks and back to deck order: deck order carries on with its own deck", () => {
+  const decks = [deck("a", "custom", 9), deck("b", "custom", 5), deck("c", "custom", 1)];
+  let s = run(decks);
+  assert.deepEqual(s.keys[0], "a");
+  s = run(decks, picked(["c", "b"]), s.state);
+  assert.deepEqual(s.keys[0], "c");
+  s = run(decks, order(), s.state);
+  assert.deepEqual(s.keys, ["a", "b", "c"]);
+});
+
+test("bookmarks: back to Picked decks carries on with its own deck", () => {
+  const decks = [deck("a", "custom", 9), deck("b", "custom", 5), deck("c", "custom", 1)];
+  const o = picked(["a", "b", "c"]);
+  let s = run(decks, o, emptyState(), { opened: { key: "b", at: NOW } });
+  assert.equal(s.keys[0], "b");
+  s = run(decks, order(), s.state);
+  assert.equal(s.keys[0], "a");
+  s = run(decks, o, s.state);
+  assert.equal(s.keys[0], "b");
+});
+
+test("bookmarks: Next in Picked decks doesn't move deck order's deck", () => {
+  const decks = [deck("a", "custom", 9), deck("b", "custom", 5), deck("c", "custom", 1)];
+  const o = picked(["a", "b", "c"]);
+  let s = run(decks, o);
+  s = run(decks, o, sendNext(s.state, decks[2], NOW + 1000, true), {}, NOW + 1000);
+  assert.equal(s.keys[0], "c");
+  s = run(decks, order(), s.state, {}, NOW + 1000);
+  assert.equal(s.keys[0], "a");
+});
+
+test("bookmarks: a pass in Picked decks doesn't end deck order's pass", () => {
+  const [a, b] = [deck("a", "custom", 9), deck("b", "custom", 5)];
+  let s = run([a, b], picked(["a"], { send: "once" }));
+  s = run([finish(a), b], picked(["a"], { send: "once" }), s.state);
+  assert.deepEqual(s.keys, []);
+  s = run([deck("a", "custom", 9, "d"), b], order({ send: "once" }), s.state);
+  assert.deepEqual(s.keys, ["a", "b"]);
+});
+
+// --- Filling the notifications: the next decks once a deck runs out ---------------
+
+const tagged = (out: { deck: string; card: { id: string }; at: number }[]) =>
+  out.map((item) => [item.deck, item.card.id, (item.at - NOW) / HOUR]);
+
+test("fill: the first deck's cards, then the next deck's in the slots left", () => {
+  const out = fillSlots(
+    [
+      { key: "A", cards: [card("a1", null, 1), card("a2", null, 2)] },
+      { key: "B", cards: [card("b1", null, 1)] },
+    ],
+    [],
+    hours(5),
+  );
+  assert.deepEqual(tagged(out), [["A", "a1", 1], ["A", "a2", 2], ["B", "b1", 3]]);
+});
+
+test("fill: never more than there are slots", () => {
+  const many = (k: string) => ({ key: k, cards: Array.from({ length: 4 }, (_, i) => card(`${k}${i}`, null, i)) });
+  assert.equal(fillSlots([many("A"), many("B")], [], hours(6)).length, 6);
+});
+
+test("fill: a card in learning keeps its time; the next deck fills around it", () => {
+  const out = fillSlots(
+    [
+      { key: "A", cards: [card("learn", dueIn(2.5 * HOUR, 1))] },
+      { key: "B", cards: [card("b1", null, 1), card("b2", null, 2)] },
+    ],
+    [],
+    hours(4),
+  );
+  assert.deepEqual(tagged(out), [["B", "b1", 1], ["B", "b2", 2], ["A", "learn", 3]]);
+});
+
+test("fill: reviews not due yet only from the decks that come back, at or after their time", () => {
+  const back = { key: "C", cards: [card("c-later", dueIn(2.5 * HOUR))] };
+  const out = fillSlots([{ key: "A", cards: [card("a1", null)] }], [back], hours(5));
+  assert.deepEqual(tagged(out), [["A", "a1", 1], ["C", "c-later", 3]]);
+  // Not a deck that comes back: not booked.
+  const none = fillSlots([{ key: "A", cards: [card("a1", null), card("a-later", dueIn(2.5 * HOUR))] }], [], hours(5));
+  assert.deepEqual(tagged(none), [["A", "a1", 1]]);
+});
+
+test("fill: a later review whose slot is taken goes to the next free one", () => {
+  const out = fillSlots(
+    [{ key: "A", cards: [card("a1", null, 1), card("a2", null, 2), card("a3", null, 3)] }],
+    [{ key: "C", cards: [card("c-later", dueIn(1.5 * HOUR))] }],
+    hours(5),
+  );
+  assert.deepEqual(tagged(out), [["A", "a1", 1], ["A", "a2", 2], ["A", "a3", 3], ["C", "c-later", 4]]);
+});
+
+test("fill: a card is booked once, even when its deck is in both lists", () => {
+  const A = { key: "A", cards: [card("a1", null), card("a-later", dueIn(2.5 * HOUR))] };
+  const out = fillSlots([A], [A], hours(5));
+  assert.deepEqual(tagged(out), [["A", "a1", 1], ["A", "a-later", 3]]);
+});
+
+test("fill: nothing to send, nothing booked", () => {
+  assert.deepEqual(fillSlots([], [], hours(5)), []);
+});
+
+// --- Which decks come back when their cards are due ---------------------------------
+
+test("come back: deck order nonstop: types on, not skipped, finished ones too", () => {
+  const decks = [deck("a", "custom", 9, "x"), deck("m", "manga", 1, "x"), deck("v", "video", 2, "x")];
+  const o = order({ kinds: DEFAULT_ORDER.kinds.map((k) => (k.kind === "manga" ? { ...k, on: false } : k)) });
+  const out = laterDecks(decks, o, { ...emptyState(), skipped: ["v"] }).map((d) => d.key);
+  assert.deepEqual(out, ["a"]);
+});
+
+test("come back: one pass: none", () => {
+  assert.deepEqual(laterDecks([deck("a", "custom", 9, "x")], order({ send: "once" }), emptyState()), []);
+  assert.deepEqual(laterDecks([deck("a", "custom", 9, "x")], picked(["a"], { send: "once" }), emptyState()), []);
+});
+
+test("come back: Picked decks: only the decks on the list", () => {
+  const decks = [deck("a", "custom", 9, "x"), deck("b", "custom", 5, "x")];
+  assert.deepEqual(laterDecks(decks, picked(["b"]), emptyState()).map((d) => d.key), ["b"]);
+});
+
+test("come back: studying: the deck studied when nonstop, none when one pass", () => {
+  const decks = [deck("a", "custom", 9, "x"), deck("b", "custom", 5, "x")];
+  const state = { ...emptyState(), run: { key: "b", start: NOW, done: false } };
+  assert.deepEqual(laterDecks(decks, studyingNonstop, state).map((d) => d.key), ["b"]);
+  assert.deepEqual(laterDecks(decks, studying, state), []);
+  assert.deepEqual(laterDecks(decks, studyingNonstop, { ...state, run: { ...state.run, done: true } }), []);
 });

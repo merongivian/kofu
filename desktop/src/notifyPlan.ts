@@ -13,6 +13,9 @@
  * - Nonstop: finished decks come back when cards are due. One pass: a deck
  *   sent and finished doesn't, until a deck is opened in the app.
  *
+ * Picked decks: the decks on a list made by hand, top to bottom, the same
+ * way (each until finished, then the next one down, around to the top).
+ *
  * Deck I'm studying: only the deck a card was last studied in, in the app.
  * One pass: until it's caught up; studying again starts it again. Nonstop:
  * it keeps coming back as its cards are due, until another deck is studied.
@@ -39,13 +42,15 @@ export type NotifyDeck = {
 };
 
 export type DeckOrder = {
-  mode: "order" | "studying";
+  mode: "order" | "picked" | "studying";
   send: "nonstop" | "once";
   /** Send, for Deck I'm studying (its own, so each mode keeps its choice). */
   studySend: "nonstop" | "once";
   /** In order; a type left out comes last, on, newest first. */
   kinds: { kind: DeckKind; on: boolean; newestFirst: boolean }[];
   openingMakesNext: boolean;
+  /** Picked decks: their keys, in order. */
+  picked: string[];
 };
 
 export const DEFAULT_ORDER: DeckOrder = {
@@ -54,6 +59,7 @@ export const DEFAULT_ORDER: DeckOrder = {
   studySend: "once",
   kinds: KINDS.map(({ kind }) => ({ kind, on: true, newestFirst: kind !== "custom" })),
   openingMakesNext: true,
+  picked: [],
 };
 
 type Stamp = { key: string; at: number };
@@ -64,6 +70,11 @@ export type NotifyState = {
   current: Stamp | null;
   /** Each type's deck sent last, to carry on after it. */
   last: Partial<Record<DeckKind, { key: string; created: number }>>;
+  /** Picked decks: the one sent last, to carry on below it. */
+  lastPicked?: string | null;
+  /** Picked decks' own deck being sent and pass (deck order's stay put). */
+  currentPicked?: Stamp | null;
+  passPicked?: { start: number; done: string[] } | null;
   /** One pass: since when, and the decks sent and finished in it. */
   pass: { start: number; done: string[] } | null;
   /** Deck I'm studying: the run, and whether it's over. */
@@ -127,6 +138,15 @@ export function nextDecks(
 
   const types = kindsOf(order);
   const on = new Set(types.filter((k) => k.on).map((k) => k.kind));
+  const isPicked = order.mode === "picked";
+  const listed = new Set(order.picked);
+  // Picked decks keeps its own bookmark and pass, so switching back and
+  // forth leaves each where it was.
+  const own = { current: state.current, pass: state.pass };
+  if (isPicked) {
+    state.current = state.currentPicked ?? null;
+    state.pass = state.passPicked ?? null;
+  }
   const skipped = new Set(state.skipped);
 
   // One pass: a new one when a deck is opened after it began.
@@ -142,10 +162,16 @@ export function nextDecks(
   }
   const done = new Set(state.pass && order.send === "once" ? state.pass.done : []);
   const sendable = (deck: NotifyDeck | undefined): deck is NotifyDeck =>
-    !!deck && on.has(deck.kind) && !skipped.has(deck.key) && !done.has(deck.key) && !finished(deck, now);
+    !!deck && (isPicked ? listed.has(deck.key) : on.has(deck.kind)) && !skipped.has(deck.key) && !done.has(deck.key) && !finished(deck, now);
 
   // Each type's decks, from the one it was left on (itself included).
   const inOrder = () => {
+    if (isPicked) {
+      // The list from the deck sent last (itself included), around to the top.
+      const list = order.picked.map((key) => byKey.get(key)).filter((deck): deck is NotifyDeck => !!deck);
+      const from = Math.max(0, list.findIndex((deck) => deck.key === state.lastPicked));
+      return [...list.slice(from), ...list.slice(0, from)].filter(sendable);
+    }
     const list: NotifyDeck[] = [];
     for (const type of types.filter((k) => k.on)) {
       const sign = type.newestFirst ? -1 : 1;
@@ -173,20 +199,89 @@ export function nextDecks(
     pick = inOrder()[0];
     state.current = pick ? { key: pick.key, at: now } : null;
   }
-  if (pick) state.last[pick.kind] = { key: pick.key, created: pick.created };
+  if (pick && isPicked) state.lastPicked = pick.key;
+  else if (pick) state.last[pick.kind] = { key: pick.key, created: pick.created };
   const ordered = inOrder();
-
-  return { decks: pick ? [pick, ...ordered.filter((deck) => deck !== pick)] : [], state };
+  const result = pick ? [pick, ...ordered.filter((deck) => deck !== pick)] : [];
+  if (isPicked) {
+    state.currentPicked = state.current;
+    state.passPicked = state.pass;
+    state.current = own.current;
+    state.pass = own.pass;
+  }
+  return { decks: result, state };
 }
 
-/** Up next's Next: this deck sent now (no longer skipped). */
-export function sendNext(state: NotifyState, deck: NotifyDeck, now = Date.now()): NotifyState {
+/** Up next's Next: this deck sent now (no longer skipped); `picked`: in
+ * Picked decks (its own bookmark). */
+export function sendNext(state: NotifyState, deck: NotifyDeck, now = Date.now(), picked = false): NotifyState {
+  const skipped = state.skipped.filter((key) => key !== deck.key);
+  if (picked) return { ...state, currentPicked: { key: deck.key, at: now }, lastPicked: deck.key, skipped };
   return {
     ...state,
     current: { key: deck.key, at: now },
     last: { ...state.last, [deck.kind]: { key: deck.key, created: deck.created } },
-    skipped: state.skipped.filter((key) => key !== deck.key),
+    skipped,
   };
+}
+
+/** Decks whose reviews are booked when they come due later (they come
+ * back): none in one pass; the deck studied, the picked ones, or the types
+ * on, not skipped. */
+export function laterDecks(decks: NotifyDeck[], order: DeckOrder, state: NotifyState): NotifyDeck[] {
+  if (order.mode === "studying") {
+    const run = state.run;
+    if (order.studySend !== "nonstop" || !run || run.done) return [];
+    return decks.filter((deck) => deck.key === run.key);
+  }
+  if (order.send === "once") return [];
+  const skipped = new Set(state.skipped);
+  if (order.mode === "picked") {
+    const byKey = new Map(decks.map((deck) => [deck.key, deck]));
+    return order.picked
+      .map((key) => byKey.get(key))
+      .filter((deck): deck is NotifyDeck => !!deck && !skipped.has(deck.key));
+  }
+  const on = new Set(kindsOf(order).filter((k) => k.on).map((k) => k.kind));
+  return decks.filter((deck) => on.has(deck.kind) && !skipped.has(deck.key));
+}
+
+/** The notifications booked at `times`: the decks to send now in order,
+ * each in the slots the ones before left (cards in learning at their time),
+ * then reviews coming due in the decks that come back, at the first free
+ * slot from their time. */
+export function fillSlots<T extends SendCard & { id: string }>(
+  now: { key: string; cards: T[] }[],
+  later: { key: string; cards: T[] }[],
+  times: number[],
+): { deck: string; card: T; at: number }[] {
+  let free = [...times].sort((a, b) => a - b);
+  const out: { deck: string; card: T; at: number }[] = [];
+  const booked = new Set<string>();
+  for (const deck of now) {
+    if (!free.length) break;
+    const cards = deck.cards.filter((card) => !booked.has(card.id));
+    for (const { card, at } of cardsToSend(cards, free, false)) {
+      out.push({ deck: deck.key, card, at });
+      booked.add(card.id);
+    }
+    const taken = new Set(out.map((item) => item.at));
+    free = free.filter((at) => !taken.has(at));
+  }
+  const first = times.length ? Math.min(...times) : 0;
+  const coming = later
+    .flatMap((deck) => deck.cards.map((card) => ({ deck: deck.key, card })))
+    .filter(({ card }) => !booked.has(card.id) && stateOf(card) === 2 && dueOf(card) > first)
+    .sort((a, b) => dueOf(a.card) - dueOf(b.card));
+  for (const { deck, card } of coming) {
+    if (booked.has(card.id)) continue;
+    const at = free.find((time) => time >= dueOf(card));
+    if (at === undefined) continue;
+    out.push({ deck, card, at });
+    booked.add(card.id);
+    free = free.filter((time) => time !== at);
+  }
+  return out.sort((a, b) => a.at - b.at);
 }
 
 /** Up next's Skip: never sent until Undo. */
@@ -207,7 +302,7 @@ export function deckStatus(deck: NotifyDeck, now = Date.now()): { count: number;
 /** Reviews that come due later are booked at their time only when the
  * notifications go on (nonstop deck order); a run or a pass ends instead. */
 export const sendsLaterReviews = (order: DeckOrder) =>
-  (order.mode === "order" ? order.send : order.studySend) === "nonstop";
+  (order.mode === "studying" ? order.studySend : order.send) === "nonstop";
 
 type SendCard = PlanCard & { review?: unknown };
 
