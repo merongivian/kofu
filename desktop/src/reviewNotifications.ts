@@ -9,9 +9,10 @@
 
 import { invoke } from "@tauri-apps/api/core";
 import { syncCards } from "./cardSync";
-import { gradeAt, type ReviewState } from "./StudyMode";
-import { planDecks } from "./deckPlan";
+import { gradeAt } from "./StudyMode";
+import { getPlan } from "./deckPlan";
 import { groupCards, planLeaves, type MinedCard } from "./MiningPage";
+import { cardsToSend, DEFAULT_ORDER, emptyState, nextDecks, sendsLaterReviews, type DeckOrder, type NotifyDeck, type NotifyState } from "./notifyPlan";
 
 /** Notifications are for the iPhone only (the one in your pocket); iPad
  * and Mac don't send them. */
@@ -24,16 +25,25 @@ export type NotifySettings = {
   /** "HH:MM": none before this time, or after `until`. */
   from: string;
   until: string;
+  /** Which decks, in what order (notifyPlan.ts). */
+  order: DeckOrder;
 };
 
 const KEY = "mining.notifications";
-export const DEFAULT_NOTIFY: NotifySettings = { enabled: false, interval: 60, from: "09:00", until: "22:00" };
+export const DEFAULT_NOTIFY: NotifySettings = {
+  enabled: false,
+  interval: 60,
+  from: "09:00",
+  until: "22:00",
+  order: DEFAULT_ORDER,
+};
 /** iOS keeps at most 64 pending notifications per app. */
 const MAX = 60;
 
 export function notifySettings(): NotifySettings {
   try {
-    return { ...DEFAULT_NOTIFY, ...(JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<NotifySettings>) };
+    const saved = JSON.parse(localStorage.getItem(KEY) ?? "{}") as Partial<NotifySettings>;
+    return { ...DEFAULT_NOTIFY, ...saved, order: { ...DEFAULT_ORDER, ...saved.order } };
   } catch {
     return DEFAULT_NOTIFY;
   }
@@ -72,36 +82,6 @@ export function slots(settings: NotifySettings, count: number, now = new Date())
   return times;
 }
 
-const dueOf = (card: MinedCard) => {
-  const review = card.review as ReviewState | null | undefined;
-  return review?.dueAt ? Date.parse(review.dueAt) : 0;
-};
-
-/** The deck's cards in the order to send: those due (and in learning)
- * first, soonest due first, then new ones in the order they were added.
- * Cards not due yet are sent when they will be. */
-function cardsToSend(cards: MinedCard[], times: number[]): { card: MinedCard; at: number }[] {
-  const reviews = cards
-    .filter((card) => ((card.review as ReviewState | null | undefined)?.state ?? 0) !== 0)
-    .sort((a, b) => dueOf(a) - dueOf(b));
-  const fresh = cards
-    .filter((card) => ((card.review as ReviewState | null | undefined)?.state ?? 0) === 0)
-    .sort((a, b) => a.created_at - b.created_at);
-  const out: { card: MinedCard; at: number }[] = [];
-  let review = 0;
-  let next = 0;
-  for (const at of times) {
-    if (review < reviews.length && dueOf(reviews[review]) <= at) out.push({ card: reviews[review++], at });
-    else if (next < fresh.length) out.push({ card: fresh[next++], at });
-    else if (review < reviews.length) {
-      // Only reviews not due yet left: the next one, at its time.
-      const card = reviews[review++];
-      const when = times.find((time) => time >= dueOf(card));
-      if (when !== undefined && !out.some((item) => item.at === when)) out.push({ card, at: when });
-    }
-  }
-  return out.sort((a, b) => a.at - b.at);
-}
 
 /** The grades given in notifications, applied at the time they were given
  * (oldest first, so each builds on the one before). Returns how many. */
@@ -155,7 +135,7 @@ export function syncReviewNotifications(): Promise<void> {
       const deckCards = currentDeck(cards, decks);
       const times = slots(settings, MAX);
       const title = `Review · ${deckName(deckCards[0]) ?? "Kofu"}`;
-      const items = cardsToSend(deckCards, times).map(({ card, at }) => ({
+      const items = cardsToSend(deckCards, times, sendsLaterReviews(settings.order)).map(({ card, at }) => ({
         id: `${card.id}-${at}`,
         card: card.id,
         at: Math.round(at / 1000),
@@ -180,9 +160,46 @@ export function syncReviewNotifications(): Promise<void> {
   return running;
 }
 
-/** The cards of the deck to study now (the notifications'). */
+const STATE = "notify.state";
+
+/** What the deck order remembers (the deck being sent, skipped ones…). */
+export function notifyState(): NotifyState {
+  try {
+    return { ...emptyState(), ...(JSON.parse(localStorage.getItem(STATE) ?? "{}") as Partial<NotifyState>) };
+  } catch {
+    return emptyState();
+  }
+}
+
+export function saveNotifyState(state: NotifyState) {
+  localStorage.setItem(STATE, JSON.stringify(state));
+}
+
+/** Every deck, and the ones to send in order (the first: now), from the
+ * settings and what was opened and studied in the app. */
+export function notifyDecks(cards: MinedCard[], decks: string[]): { all: NotifyDeck[]; order: NotifyDeck[] } {
+  const all = planLeaves(groupCards(cards, decks));
+  const plan = getPlan();
+  const out = nextDecks(all, notifySettings().order, notifyState(), {
+    opened: plan.opened ?? null,
+    studied: plan.studied ?? null,
+  });
+  saveNotifyState(out.state);
+  return { all, order: out.decks };
+}
+
+/** The same, the cards and decks loaded (Settings' Up next). */
+export async function loadNotifyDecks(): Promise<{ all: NotifyDeck[]; order: NotifyDeck[] }> {
+  const [cards, decks] = await Promise.all([
+    invoke<MinedCard[]>("list_mined_cards"),
+    invoke<string[]>("list_mined_decks"),
+  ]);
+  return notifyDecks(cards, decks);
+}
+
+/** The cards of the deck to send now. */
 export function currentDeck(cards: MinedCard[], decks: string[]): MinedCard[] {
-  const deck = planDecks(planLeaves(groupCards(cards, decks)))[0];
+  const deck = notifyDecks(cards, decks).order[0];
   const ids = new Set((deck?.cards ?? []).map((card) => (card as MinedCard).id));
   return cards.filter((card) => ids.has(card.id));
 }

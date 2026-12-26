@@ -12,7 +12,7 @@ import CardBrowse from "./CardBrowse";
 import MiningSettings from "./MiningSettings";
 import { rebookSoon, syncReviewNotifications } from "./reviewNotifications";
 import { syncCards } from "./cardSync";
-import { createdTimes, markCreated, markOpened, planDecks, type PlanDeck } from "./deckPlan";
+import { createdTimes, markCreated, markOpenedByHand, markStudied, planDecks, type PlanDeck } from "./deckPlan";
 
 export type MinedCard = {
   id: string;
@@ -271,6 +271,7 @@ export function planLeaves(groups: ShowGroup[]): PlanDeck[] {
       leaves.push({
         key: showKey(group),
         own: !!group.custom,
+        kind: group.custom ? "custom" : deckKind(group),
         created: made[group.title.toLowerCase()] ?? firstCard(group.cards),
         cards: group.cards,
       });
@@ -282,6 +283,7 @@ export function planLeaves(groups: ShowGroup[]): PlanDeck[] {
         leaves.push({
           key: `${showKey(group)}#${season.season ?? ""}#${episode.key}`,
           own: !!episode.custom,
+          kind: episode.custom ? "custom" : deckKind(group),
           created: made[path] ?? firstCard(episode.cards),
           cards: episode.cards,
         });
@@ -781,7 +783,7 @@ function CardBrowser({
     // notifications').
     const key = choiceKey(all, path);
     const leaf = planLeaves(all).find((deck) => deck.key === key);
-    markOpened(key, !!leaf?.own);
+    markOpenedByHand(key, !!leaf?.own);
     void syncReviewNotifications();
     setStudy({ title: name, path });
   };
@@ -1142,7 +1144,13 @@ function CardBrowser({
     )}
     {/* iPhone: ⚙ at the right end of the app's top bar (the decks list). */}
     {!study && !group && headerSlot && createPortal(settingsButton, headerSlot)}
-    {settingsOpen && <MiningSettings onClose={() => setSettingsOpen(false)} onSynced={() => void onChanged()} />}
+    {settingsOpen && (
+      <MiningSettings
+        onClose={() => setSettingsOpen(false)}
+        onSynced={() => void onChanged()}
+        deckNames={Object.fromEntries(choices.map((choice) => [choice.key, choice.label]))}
+      />
+    )}
     {addingDeck && (
       <AddDeckDialog
         taken={group && season ? season.episodes.map((e) => e.title ?? "") : all.map((g) => g.title)}
@@ -1168,6 +1176,8 @@ function CardBrowser({
         first={study.first}
         cards={studyCards.map(studyView)}
         onGrade={(id, rating, review) => {
+          // Studied in the app: this deck's notifications (Deck I'm studying).
+          markStudied(choiceKey(all, study.path));
           invoke("set_mined_review", { id, rating, review })
             .then(() => rebookSoon())
             .catch((err) => onError(String(err)));

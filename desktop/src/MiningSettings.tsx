@@ -3,6 +3,14 @@ import { useEffect, useState } from "react";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import GlassSelect from "./GlassSelect";
 import {
+  NotifyDeckRows,
+  NotifyDecksPage,
+  NotifyUpNextPage,
+  useNotifyDecks,
+  type NotifyPage,
+} from "./NotifyDeckSettings";
+import { type DeckOrder } from "./notifyPlan";
+import {
   clearSyncError,
   lastError,
   syncCards,
@@ -44,10 +52,18 @@ function ago(seconds: number): string {
 export default function MiningSettings({
   onClose,
   onSynced,
+  deckNames,
 }: {
   onClose: () => void;
   onSynced: () => void;
+  /** Each deck's name by its key (Up next). */
+  deckNames: Record<string, string>;
 }) {
+  // A page inside Settings (Decks, Up next, one type's order), ‹ back to it.
+  const [page, setPage] = useState<NotifyPage>("main");
+  const [bump, setBump] = useState(0);
+  const decks = useNotifyDecks(bump);
+  const refresh = () => setBump((n) => n + 1);
   // Sync: the folder shared with the other devices.
   const [sync, setSync] = useState<SyncStatus | null>(null);
   const [syncing, setSyncing] = useState(false);
@@ -107,8 +123,14 @@ export default function MiningSettings({
     setSettings(merged);
     saveNotifySettings(merged);
     // Booked again (asking iOS's permission the first time); off if denied.
-    void syncReviewNotifications().then(() => setSettings(notifySettings()));
+    void syncReviewNotifications().then(() => {
+      setSettings(notifySettings());
+      refresh();
+    });
   };
+  const changeOrder = (order: DeckOrder) => change({ order });
+  const pageTitle = page === "main" ? "Settings" : page === "decks" ? "Decks" : "Up next";
+  const back = () => (page === "main" ? onClose() : setPage("main"));
   return (
     <div
       className="card-editor-layer"
@@ -123,18 +145,27 @@ export default function MiningSettings({
         <header className="card-editor-head">
           <button
             className="study-back card-editor-back"
-            onClick={onClose}
+            onClick={back}
             aria-label="Back"
             data-swipe-back
           >
             <span className="card-editor-chevron" aria-hidden="true">
               ‹
             </span>
-            <span className="card-editor-cancel">Done</span>
+            <span className="card-editor-cancel">{page === "main" ? "Done" : "Back"}</span>
           </button>
-          <strong>Settings</strong>
+          <strong>{pageTitle}</strong>
           <span className="card-editor-save" aria-hidden="true" />
         </header>
+        {page === "decks" ? (
+          <div className="card-editor-body">
+            <NotifyDecksPage order={settings.order} onChange={changeOrder} />
+          </div>
+        ) : page === "up-next" ? (
+          <div className="card-editor-body">
+            <NotifyUpNextPage order={settings.order} names={deckNames} data={decks} onChanged={refresh} />
+          </div>
+        ) : (
         <div className="card-editor-body">
           <h3 className="form-heading">Sync</h3>
           <p className="form-note">
@@ -243,9 +274,24 @@ export default function MiningSettings({
                   </>
                 )}
               </section>
+              {settings.enabled && (
+                <>
+                  <h3 className="form-heading">Decks</h3>
+                  <section className="form-group">
+                    <NotifyDeckRows
+                      order={settings.order}
+                      onChange={changeOrder}
+                      onOpen={setPage}
+                      names={deckNames}
+                      data={decks}
+                    />
+                  </section>
+                </>
+              )}
             </>
           )}
         </div>
+        )}
       </div>
     </div>
   );

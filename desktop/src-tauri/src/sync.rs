@@ -59,6 +59,11 @@ pub struct Plan {
     pub active: Option<Stamped>,
     #[serde(default, rename = "lastOwn")]
     pub last_own: Option<Stamped>,
+    /// The deck last opened by hand, and the one last studied in.
+    #[serde(default)]
+    pub opened: Option<Stamped>,
+    #[serde(default)]
+    pub studied: Option<Stamped>,
     /// When each hand-made deck was made (path in lower case → ms).
     #[serde(default)]
     pub created: BTreeMap<String, u64>,
@@ -75,6 +80,8 @@ impl Plan {
         };
         newer(&mut self.active, &other.active);
         newer(&mut self.last_own, &other.last_own);
+        newer(&mut self.opened, &other.opened);
+        newer(&mut self.studied, &other.studied);
         for (path, at) in &other.created {
             let entry = self.created.entry(path.clone()).or_insert(*at);
             *entry = (*entry).min(*at);

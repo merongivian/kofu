@@ -15,7 +15,9 @@
  * Finished decks come last (they come back when cards are due again).
  */
 
-import type { ReviewState } from "./StudyMode";
+import { toDo, type DeckKind } from "./notifyPlan";
+
+export { toDo };
 
 export type PlanCard = { review?: unknown; created_at: number };
 
@@ -24,6 +26,8 @@ export type PlanDeck = {
   key: string;
   /** Made by hand (Add Deck). */
   own: boolean;
+  /** Which filter it falls under (My decks, Video, Manga…). */
+  kind: DeckKind;
   /** When it was made, in milliseconds. */
   created: number;
   cards: PlanCard[];
@@ -34,6 +38,10 @@ export type PlanDeck = {
 export type Plan = {
   active: { key: string; own: boolean; at: number } | null;
   lastOwn: { key: string; own: boolean; at: number } | null;
+  /** The deck last opened by hand (not by this order), and the one a card
+   * was last studied in, in the app: for review notifications. */
+  opened?: { key: string; at: number } | null;
+  studied?: { key: string; at: number } | null;
   /** When each hand-made deck was made (path in lower case → ms). */
   created: Record<string, number>;
 };
@@ -43,7 +51,14 @@ const PLAN = "decks.plan";
 export function getPlan(): Plan {
   try {
     const saved = JSON.parse(localStorage.getItem(PLAN) ?? "null") as Plan | null;
-    if (saved) return { active: saved.active ?? null, lastOwn: saved.lastOwn ?? null, created: saved.created ?? {} };
+    if (saved)
+      return {
+        active: saved.active ?? null,
+        lastOwn: saved.lastOwn ?? null,
+        opened: saved.opened ?? null,
+        studied: saved.studied ?? null,
+        created: saved.created ?? {},
+      };
   } catch {
     // Unreadable: start again.
   }
@@ -67,18 +82,6 @@ export function setPlan(plan: Plan) {
   localStorage.setItem(PLAN, JSON.stringify(plan));
 }
 
-/** Cards still to do now: new, in learning (or relearning), or due. */
-export function toDo(cards: PlanCard[], now = Date.now()): number {
-  let count = 0;
-  for (const card of cards) {
-    const review = card.review as ReviewState | null | undefined;
-    const state = review?.state ?? 0;
-    if (state === 0 || state === 1 || state === 3) count++;
-    else if (review?.dueAt && Date.parse(review.dueAt) <= now) count++;
-  }
-  return count;
-}
-
 export const isFinished = (deck: PlanDeck, now = Date.now()) => toDo(deck.cards, now) === 0;
 
 /** A deck opened by hand: it's the one now. */
@@ -87,6 +90,21 @@ export function markOpened(key: string, own: boolean) {
   const at = Date.now();
   plan.active = { key, own, at };
   if (own) plan.lastOwn = { key, own, at };
+  setPlan(plan);
+}
+
+/** A deck opened by hand (not picked by this order). */
+export function markOpenedByHand(key: string, own: boolean) {
+  markOpened(key, own);
+  const plan = getPlan();
+  plan.opened = { key, at: Date.now() };
+  setPlan(plan);
+}
+
+/** A card studied in the app, in this deck. */
+export function markStudied(key: string) {
+  const plan = getPlan();
+  plan.studied = { key, at: Date.now() };
   setPlan(plan);
 }
 
